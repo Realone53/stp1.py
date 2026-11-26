@@ -1,0 +1,360 @@
+# QSE configuration (generated from qse/config.py defaults).
+# Copy to config/config.yaml. Secrets come from the environment / .env (see .env.example).
+# Values shown are the defaults; delete any key you do not want to override.
+binance:
+  rest_base_url: https://fapi.binance.com
+  ws_public_url: wss://fstream.binance.com/public
+  ws_market_url: wss://fstream.binance.com/market
+  api_key: ${BINANCE_API_KEY:-}
+  request_timeout_s: 10.0
+  max_weight_per_min: 2400
+  weight_safety_fraction: 0.7
+  futures_data_max_per_5min: 1000
+  futures_data_safety_fraction: 0.5
+  ws_max_streams_per_conn: 200
+  ws_max_msgs_per_sec: 4.0
+  ws_proactive_reconnect_s: 82800.0
+  ws_stale_timeout_s: 30.0
+  ws_open_timeout_s: 15.0
+  ws_ping_interval_s: 60.0
+  ws_max_backoff_s: 60.0
+  depth_snapshot_limit: 1000
+  depth_stream_speed: 100ms
+  use_l2_book: true
+  use_agg_trades: true
+  backfill_limits:
+    1m: 1000
+    5m: 1000
+    15m: 600
+    1h: 500
+    4h: 300
+  derivatives_poll_s: 300.0
+  circuit_failure_threshold: 5
+  circuit_reset_s: 60.0
+  max_retries: 4
+scanner:
+  top_n: 20
+  fast_interval_s: 60.0
+  full_interval_s: 300.0
+  stage2_candidates: 60
+  min_quote_volume_24h: 30000000.0
+  max_spread_bps: 6.0
+  min_book_depth_usd: 75000.0
+  min_listing_age_days: 3.0
+  exclude_symbols:
+  - USDCUSDT
+  - BTCDOMUSDT
+  - FDUSDUSDT
+  - TUSDUSDT
+  - USDPUSDT
+  - DEFIUSDT
+  exclude_underlying_types:
+  - INDEX
+  context_symbols:
+  - BTCUSDT
+  - ETHUSDT
+  hysteresis_margin: 0.06
+  min_tenure_s: 900.0
+  min_atr_pct_15m: 0.12
+  max_atr_pct_15m: 3.5
+  weights:
+    liquidity: 0.24
+    rvol: 0.16
+    volatility: 0.12
+    momentum: 0.14
+    anomaly: 0.1
+    expansion: 0.08
+    preparation: 0.08
+    depth: 0.04
+    spread: 0.04
+analysis:
+  buffer_capacity:
+    1m: 1500
+    5m: 1200
+    15m: 700
+    1h: 600
+    4h: 400
+  min_bars:
+    1m: 120
+    5m: 300
+    15m: 150
+    1h: 120
+    4h: 60
+  analysis_window_5m: 300
+  eval_delay_s: 1.5
+  internal_swing_len: 2
+  external_swing_len: 5
+  external_min_prominence_atr: 1.0
+  break_min_close_atr: 0.03
+  displacement_body_atr: 1.0
+  displacement_range_atr: 1.5
+  follow_through_bars: 3
+  range_max_width_atr: 7.0
+  range_min_touches: 2
+  eq_tolerance_atr: 0.12
+  sweep_lookback_bars: 4
+  sweep_max_depth_atr: 1.6
+  fvg_min_atr: 0.15
+  fvg_lookback_bars: 150
+  liq_leverages:
+  - 10.0
+  - 25.0
+  - 50.0
+  - 100.0
+  liq_leverage_weights:
+  - 0.35
+  - 0.3
+  - 0.2
+  - 0.15
+  large_trade_percentile: 99.0
+  large_trade_min_usd: 25000.0
+  absorption_delta_z: 1.5
+  wall_multiple: 6.0
+  wall_min_usd: 40000.0
+  wall_band_pct: 1.2
+  wall_scan_interval_s: 2.0
+  footprint_step_bps: 2.0
+  profile_window_1m: 1440
+  profile_bins: 120
+  value_area_fraction: 0.7
+  level_cluster_tol_atr: 0.25
+  adx_trend: 22.0
+  adx_strong: 30.0
+  compression_bbw_pct: 15.0
+  high_vol_atr_pct: 85.0
+  low_vol_atr_pct: 15.0
+strategies:
+  long:
+    enabled:
+    - liquidity_sweep_reclaim
+    - structure_shift_retrace
+    - breakout_retest
+    - trend_pullback
+    - fvg_continuation
+    - orderflow_absorption
+    - range_reversal
+    - compression_breakout
+    - flag_continuation
+    - vwap_reclaim
+    - demand_supply_reaction
+    - pattern_breakout
+    score_offset: 0.0
+  short:
+    enabled:
+    - liquidity_sweep_reclaim
+    - structure_shift_retrace
+    - breakout_retest
+    - trend_pullback
+    - fvg_continuation
+    - orderflow_absorption
+    - range_reversal
+    - compression_breakout
+    - flag_continuation
+    - vwap_reclaim
+    - demand_supply_reaction
+    - pattern_breakout
+    score_offset: 0.0
+  expiry_bars: {}
+  confirmation_override: {}
+  regime_fit_override: {}
+  max_confirmation_wait_1m: 12
+  conflict_margin: 10.0
+planning:
+  entry:
+    max_zone_width_atr: 0.6
+    min_zone_width_atr: 0.08
+    arm_distance_atr: 0.9
+    min_arm_gap_atr: 0.2
+    chase_max_frac_tp1: 0.35
+    chase_max_r: 0.45
+    market_max_slippage_bps: 8.0
+    allow_market_entries: false
+    market_max_beyond_zone_atr: 0.15
+    front_run_ticks: 2
+  stop:
+    noise_buffer_atr: 0.3
+    min_stop_atr5: 1.1
+    min_stop_atr1: 2.0
+    max_stop_atr5: 3.0
+    max_zone_push_atr: 0.6
+    max_stop_pct: 3.5
+    min_buffer_spread_mult: 2.0
+    round_number_avoid_atr: 0.05
+  targets:
+    min_rr_tp1_net: 0.65
+    front_run_atr: 0.08
+    max_targets: 3
+    min_spacing_atr: 0.6
+    min_spacing_frac: 0.5
+    min_reach_tp1: 0.3
+    min_reach_tp3: 0.12
+    obstacle_strength: 0.68
+    holding_horizon_bars: 36
+    fractions:
+      '1':
+      - 1.0
+      '2':
+      - 0.6
+      - 0.4
+      '3':
+      - 0.5
+      - 0.3
+      - 0.2
+  risk:
+    maker_fee: 0.0002
+    taker_fee: 0.0005
+    base_slippage_bps: 1.0
+    stop_slippage_atr1: 0.15
+    account_risk_pct: 1.0
+    account_equity: 0.0
+    min_ev_r: 0.05
+    min_tp1_net_pct: 0.12
+    min_tp1_cost_multiple: 3.0
+    move_stop_to_be_after_tp1: true
+    max_hold_bars_5m: 48
+    max_leverage_display: 20.0
+scoring:
+  weights:
+    structure: 20.0
+    liquidity: 15.0
+    order_flow: 20.0
+    volume: 10.0
+    mtf: 10.0
+    entry: 10.0
+    momentum: 5.0
+    rr: 10.0
+  saturation: 1.0
+  grade_thresholds:
+    A+: 82.0
+    A: 72.0
+    B: 60.0
+    C: 50.0
+  bar_level_flow_cap: 0.8
+  feature_reuse_discount: 0.5
+  correlated_groups:
+  - - structure
+    - momentum
+    - 0.35
+  - - order_flow
+    - volume
+    - 0.3
+  min_negative_floor: -0.5
+  regime_threshold_adjust:
+    STRONG_BULLISH_TREND: -1.0
+    STRONG_BEARISH_TREND: -1.0
+    WEAK_BULLISH_TREND: 0.0
+    WEAK_BEARISH_TREND: 0.0
+    SIDEWAYS: 1.0
+    ACCUMULATION: 0.0
+    DISTRIBUTION: 0.0
+    TRANSITIONAL: 3.0
+  vol_threshold_adjust:
+    HIGH_VOLATILITY: 3.0
+    LOW_VOLATILITY: 1.0
+    VOLATILITY_COMPRESSION: 0.0
+    VOLATILITY_EXPANSION: 1.0
+    NORMAL_VOLATILITY: 0.0
+  target_signals_per_day:
+  - 25.0
+  - 40.0
+  frequency_adjust_max: 3.0
+portfolio:
+  max_active_signals: 10
+  max_per_direction: 6
+  corr_threshold: 0.7
+  max_correlated_risk_r: 3.0
+  daily_loss_limit_r: 6.0
+  consecutive_loss_threshold: 3
+  consecutive_loss_threshold_bump: 4.0
+  consecutive_loss_risk_mult: 0.5
+  cooldown_after_stop_min: 30.0
+  cooldown_after_close_min: 10.0
+  cooldown_after_cancel_min: 10.0
+  replace_margin: 8.0
+  opposite_replace_margin: 6.0
+  close_on_opposite_filled: true
+  corr_window_bars: 288
+market_risk:
+  btc_symbol: BTCUSDT
+  eth_symbol: ETHUSDT
+  shock_z: 3.0
+  shock_ret15_pct: 1.2
+  fatal_shock_z: 4.5
+  alt_corr_threshold: 0.55
+  funding_extreme: 0.0008
+  funding_elevated: 0.0003
+  ls_ratio_extreme: 2.8
+  liquidation_cascade_usd: 2000000.0
+  events_file: config/events.yaml
+  stale_data_s: 90.0
+telegram:
+  enabled: true
+  bot_token: ${TELEGRAM_BOT_TOKEN}
+  chat_id: ${TELEGRAM_CHAT_ID}
+  admin_chat_id: ${TELEGRAM_ADMIN_CHAT_ID:-}
+  api_base: https://api.telegram.org
+  edit_on_update: true
+  reply_on_events:
+  - ENTRY_FILLED
+  - TP1_HIT
+  - TP2_HIT
+  - TP3_HIT
+  - STOPPED
+  - CLOSED
+  min_interval_s: 1.1
+  timeout_s: 15.0
+  max_attempts: 6
+  dry_run: false
+database:
+  path: data/qse.sqlite3
+health:
+  http_enabled: true
+  host: 127.0.0.1
+  port: 8787
+  log_interval_s: 60.0
+  max_event_loop_lag_s: 2.0
+  degraded_symbol_fraction: 0.5
+logging:
+  level: INFO
+  json_format: true
+  file: logs/qse.log
+  max_bytes: 20000000
+  backup_count: 5
+backtest:
+  cache_dir: data_cache
+  archive_base_url: https://data.binance.vision
+  archive_list_url: https://s3-ap-northeast-1.amazonaws.com/data.binance.vision
+  start: ''
+  end: ''
+  symbols: []
+  universe_mode: archive_top
+  pool_size: 40
+  top_n: 20
+  warmup_days: 4
+  workers: 0
+  score_floor: 48.0
+  limit_trade_through_ticks: 1
+  limit_trade_through_bps: 0.5
+  market_slippage_bps: 2.0
+  use_book_depth: false
+  output_dir: reports
+  walk_forward:
+    train_days: 10
+    test_days: 5
+    score_thresholds:
+    - 56.0
+    - 60.0
+    - 64.0
+    - 68.0
+    min_rr_values:
+    - 0.9
+    - 1.2
+    min_trades_train: 20
+learning:
+  models_dir: models
+  min_samples: 30
+  prior_strength: 20.0
+  max_weight_adjust: 0.2
+  drift_delta: 0.12
+  drift_lambda: 10.0
+  min_brier_improvement: 0.0

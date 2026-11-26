@@ -1,0 +1,13 @@
+# Scheduled macro events (Binance does not provide them). Copy to config/events.yaml and maintain it.
+# New signals are blocked from `before_min` minutes before until `after_min` minutes after each event.
+events:
+  - name: "US CPI"
+    time: "2026-12-10T13:30:00Z"
+    impact: high
+    before_min: 15
+    after_min: 30
+  - name: "FOMC rate decision"
+    time: "2026-12-16T19:00:00Z"
+    impact: high
+    before_min: 30
+    after_min: 60

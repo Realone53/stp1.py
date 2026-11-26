@@ -1,0 +1,128 @@
+"""Telegram message formatting (HTML parse mode)."""
+
+from __future__ import annotations
+
+import html
+
+from qse.models import ExecutionType, SignalState
+from qse.signals.state import Signal
+from qse.utils.timeutil import fmt_hm, fmt_ts
+
+STATUS_TEXT = {
+    SignalState.ENTRY_ARMED: "⏳ ARMED — waiting for entry",
+    SignalState.ENTRY_TRIGGERED: "⚡ TRIGGERED — market entry",
+    SignalState.ENTRY_FILLED: "✅ ENTRY FILLED",
+    SignalState.PARTIAL_EXIT: "🟡 PARTIAL EXIT",
+    SignalState.TP1_HIT: "🎯 TP1 HIT — stop to break-even",
+    SignalState.TP2_HIT: "🎯 TP2 HIT — stop to TP1",
+    SignalState.TP3_HIT: "🏁 TP3 HIT — closed",
+    SignalState.CLOSED: "🏁 CLOSED",
+    SignalState.STOPPED: "🛑 STOPPED OUT",
+    SignalState.INVALIDATED: "❌ INVALIDATED",
+    SignalState.EXPIRED: "⌛ EXPIRED — entry not reached",
+    SignalState.CANCELLED: "🚫 CANCELLED",
+    SignalState.MISSED: "💨 MISSED — moved without a fill (await new retest)",
+}
+
+
+def esc(s: str) -> str:
+    return html.escape(str(s), quote=False)
+
+
+def px(sig: Signal, p: float | None) -> str:
+    if p is None:
+        return "-"
+    dec = sig.plan.setup.meta.get("decimals")
+    if dec is None:
+        tick = sig.plan.setup.meta.get("tick", 0.0) or 0.0
+        dec = 0
+        if 0 < tick < 1:
+            s = f"{tick:.10f}".rstrip("0")
+            dec = len(s.split(".")[1]) if "." in s else 0
+        elif tick == 0:
+            dec = 2 if p >= 10 else 6
+    return f"{p:,.{dec}f}"
+
+
+def signal_message(sig: Signal, status_line: str | None = None) -> str:
+    p = sig.plan
+    s = p.setup
+    e = p.entry
+    st = p.stop
+    r = p.risk
+    sc = p.score
+    long_ = p.direction.sign > 0
+    head = "🚀 QUANT SIGNAL — LONG" if long_ else "🔻 QUANT SIGNAL — SHORT"
+    lines: list[str] = []
+    if status_line:
+        lines += [f"<b>STATUS: {esc(status_line)}</b>", ""]
+    lines += [f"<b>{head}</b>", ""]
+    lines.append(f"Symbol: #{esc(p.symbol)}")
+    lines.append("Timeframe: 5m")
+    lines.append(f"Market Regime: {esc(p.regime_label)}")
+    label = s.label + (" + " + s.meta["also"][0] if s.meta.get("also") else "")
+    lines.append(f"Strategy: {esc(label)}")
+    lines.append("")
+    if sc is not None:
+        lines.append(f"Quality Score: <b>{sc.total:.0f}/100</b> ({sc.grade.value})")
+    if r.calibration_n > 0:
+        lines.append(f"Confidence: CALIBRATED (n={r.calibration_n}, P(TP1)={r.p_tp1 * 100:.0f}%)")
+    else:
+        lines.append(f"Confidence: PRIOR — uncalibrated (driftless P(TP1)≈{r.p_tp1 * 100:.0f}%)")
+    lines += ["", "<b>📍 ENTRY PLAN</b>"]
+    lines.append(f"Preferred Entry: {px(sig, e.preferred)}")
+    lines.append(f"Entry Zone: {px(sig, e.zone_low)} – {px(sig, e.zone_high)}")
+    if e.alternative is not None:
+        lines.append(f"Alternative Entry: {px(sig, e.alternative)}")
+    lines.append(f"Execution: {e.execution.value}")
+    lines.append(f"Entry Trigger: {esc(e.trigger)}")
+    if e.execution is ExecutionType.LIMIT:
+        lines.append(f"Valid Until: {fmt_hm(sig.expiry_ts)}")
+    lines += ["", "<b>🛑 STOP LOSS</b>"]
+    lines.append(f"{px(sig, st.price)}  ({'-' if long_ else '+'}{st.pct:.2f}%, {st.atr_multiple:.1f} ATR)")
+    lines.append(f"Structural Invalidation: {px(sig, s.structural_invalidation)}")
+    lines.append(f"Basis: {esc(st.reason)}")
+    lev = r.leverage_needed
+    lines.append(f"Sizing: {r.risk_multiplier * 100:.0f}% of base risk → notional ≈ {lev:.1f}× equity per {sig.meta.get('risk_pct', 1.0):g}% account risk")
+    lines += ["", "<b>🎯 TAKE PROFIT</b>"]
+    for i, t in enumerate(p.targets):
+        lines.append(f"TP{i + 1}: {px(sig, t.price)} ({'+' if long_ else '-'}{t.pct:.2f}%) — {t.rr_gross:.2f}R — {esc(t.reason)}")
+    if r.rr_net:
+        lines.append("Net R/R (fees+slippage): " + " / ".join(f"{x:.2f}R" for x in r.rr_net))
+    plan_bits = []
+    for i, f in enumerate(r.tp_fractions):
+        plan_bits.append(f"TP{i + 1} {f * 100:.0f}%")
+    if plan_bits:
+        lines.append("Exits: " + " · ".join(plan_bits) + (" · SL→BE after TP1" if len(p.targets) > 1 else ""))
+    if r.calibration_n > 0:
+        lines.append(f"Expected Value: {r.expected_value_r:+.2f}R (calibrated)")
+    else:
+        lines.append("Expected Value: n/a until the model is calibrated on outcomes")
+    if sc is not None:
+        lines += ["", "<b>📊 MARKET EVIDENCE</b>"]
+        for text, pts in sc.positives[:6]:
+            lines.append(f"• {esc(text)}")
+        if sc.negatives:
+            lines += ["", "<b>⚖️ RISKS</b>"]
+            for text, pts in sc.negatives[:3]:
+                lines.append(f"• {esc(text)}")
+    lines += ["", "<b>⚠️ INVALIDATION</b>"]
+    lines.append(f"5m close {'below' if long_ else 'above'} {px(sig, s.structural_invalidation)} ({esc(s.invalidation_reason)}).")
+    lines += ["", f"Signal ID: <code>{esc(sig.id)}</code>", f"Generated At: {fmt_ts(sig.published_ts or sig.created_ts)}"]
+    return "\n".join(lines)
+
+
+def status_line(sig: Signal, reason: str = "") -> str:
+    base = STATUS_TEXT.get(sig.state, sig.state.value)
+    extra = ""
+    if sig.state is SignalState.ENTRY_FILLED and sig.fill_price is not None:
+        extra = f" @ {px(sig, sig.fill_price)}"
+    if sig.realized_r is not None and sig.state.is_terminal:
+        extra += f" | result {sig.realized_r:+.2f}R"
+    if reason and sig.state in (SignalState.INVALIDATED, SignalState.CANCELLED, SignalState.CLOSED, SignalState.PARTIAL_EXIT):
+        extra += f" — {reason}"
+    return base + extra
+
+
+def event_reply(sig: Signal, reason: str) -> str:
+    return f"{esc(status_line(sig, reason))}\n#{esc(sig.symbol)} · <code>{esc(sig.id)}</code>"

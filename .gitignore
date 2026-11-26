@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.env
+data/
+data_cache/
+logs/
+models/
+reports/*/records.jsonl.gz
+.pytest_cache/
+*.sqlite3*

@@ -1,0 +1,136 @@
+"""Risk Engine: fee/slippage/funding-adjusted R:R, hit probabilities, expected value,
+profit factor estimate and position sizing.
+
+Probabilities come from a ``ProbabilityModel``: by default a transparent prior
+(driftless first-passage odds + a small, bounded edge for score), replaced by a
+calibrated model trained on backtest/live outcomes when one is installed (see
+``qse.learning``). The source is always reported (``prior`` vs ``calibrated(n=..)``).
+"""
+
+from __future__ import annotations
+
+from typing import Protocol
+
+from qse.config import AppConfig
+from qse.core.context import AnalysisContext
+from qse.models import EntryPlan, RiskMetrics, Setup, StopPlan, TargetLevel
+from qse.planning.costs import entry_fee_rate, funding_cost, stop_slippage
+from qse.utils.mathx import clamp
+
+
+class ProbabilityModel(Protocol):
+    """Maps trade features to hit probabilities. ``n_train == 0`` means "uncalibrated prior"."""
+
+    def predict(self, feats: dict, prior_p1: float, prior_next: list[float]) -> tuple[float, list[float], int]: ...
+
+
+class PriorModel:
+    """No-data model: returns the structural priors unchanged (no assumed edge)."""
+
+    def predict(self, feats: dict, prior_p1: float, prior_next: list[float]) -> tuple[float, list[float], int]:
+        return prior_p1, list(prior_next), 0
+
+
+class RiskEngine:
+    def __init__(self, cfg: AppConfig, model: ProbabilityModel | None = None) -> None:
+        self.cfg = cfg
+        self.rc = cfg.planning.risk
+        self.model: ProbabilityModel = model or PriorModel()
+
+    def cost_fn(self, ctx: AnalysisContext, setup: Setup, entry: EntryPlan, stop: StopPlan):
+        """Return f(target_price, k) -> net R:R for a target, using this trade's cost model."""
+        rc = self.rc
+        e = entry.preferred
+        d = setup.direction.sign
+        fee_in = e * entry_fee_rate(rc, entry.execution)
+        slip_in = entry.expected_slippage
+        hold_ms = rc.max_hold_bars_5m * 300_000 // 2
+        fund = funding_cost(ctx, setup.direction, e, hold_ms)
+        sl_fee = stop.price * rc.taker_fee
+        sl_slip = stop_slippage(ctx, rc)
+        risk_net = stop.distance + fee_in + slip_in + sl_fee + sl_slip + fund
+
+        def f(tp: float, k: int) -> float:
+            reward = abs(tp - e) - fee_in - slip_in - tp * rc.maker_fee - fund
+            return reward / risk_net if risk_net > 0 else 0.0
+
+        return f
+
+    def evaluate(self, ctx: AnalysisContext, setup: Setup, entry: EntryPlan, stop: StopPlan, targets: list[TargetLevel],
+                 score: float, risk_multiplier: float = 1.0, feats: dict | None = None) -> RiskMetrics:
+        rc = self.rc
+        e = entry.preferred
+        fee_in = e * entry_fee_rate(rc, entry.execution)
+        slip_in = entry.expected_slippage
+        hold_ms = rc.max_hold_bars_5m * 300_000 // 2
+        fund = funding_cost(ctx, setup.direction, e, hold_ms)
+        sl_fee = stop.price * rc.taker_fee
+        sl_slip = stop_slippage(ctx, rc)
+        risk_net = stop.distance + fee_in + slip_in + sl_fee + sl_slip + fund
+        rr_g = [t.rr_gross for t in targets]
+        rr_n = [t.rr_net for t in targets]
+        n = len(targets)
+        fr = list(self.cfg.planning.targets.fractions.get(n, [1.0 / n] * n)) if n else []
+        # ---- probabilities
+        D = [abs(t.price - e) for t in targets]
+        R = stop.distance
+        # driftless first-passage odds: no edge is assumed until a calibrated model exists
+        prior1 = clamp(R / (R + D[0]), 0.05, 0.90) if D else 0.0
+        reach = targets[0].reach_prob if targets else 1.0
+        prior1 = min(prior1, 0.5 * prior1 + 0.5 * reach) if reach < prior1 else prior1
+        p_next_prior: list[float] = []
+        for k in range(1, n):
+            if k == 1:
+                pr = D[0] / D[1]  # from TP1 to TP2 with stop at break-even
+            else:
+                pr = (D[k - 1] - D[k - 2]) / (D[k] - D[k - 2])  # from TP2 to TP3 with stop at TP1
+            pr = clamp(pr * 0.5 + 0.5 * min(1.0, targets[k].reach_prob / max(targets[k - 1].reach_prob, 1e-6)), 0.05, 0.95)
+            p_next_prior.append(pr)
+        f = dict(feats or {})
+        f.setdefault("rr1", rr_n[0] if rr_n else 0.0)
+        f.setdefault("n_targets", n)
+        p1, p_next, n_cal = self.model.predict(f, prior1, p_next_prior)
+        p1 = clamp(p1, 0.02, 0.98)
+        # ---- expected value in R (net), with partial exits and stop management
+        be_r = -(fee_in + slip_in + e * rc.maker_fee) / risk_net if (risk_net > 0 and rc.move_stop_to_be_after_tp1) else -1.0
+        ev, win = expected_value(rr_n, fr, p1, p_next, be_r)
+        gross_win = p1 * max(win, 0.0)
+        gross_loss = (1.0 - p1) * 1.0
+        pf = gross_win / gross_loss if gross_loss > 0 else float("inf")
+        tp1_net_pct = (rr_n[0] * risk_net) / e * 100.0 if rr_n else 0.0
+        stop_pct_net = risk_net / e * 100.0
+        notional_pct = rc.account_risk_pct * risk_multiplier / stop_pct_net * 100.0 if stop_pct_net > 0 else 0.0
+        src = f"calibrated(n={n_cal})" if n_cal > 0 else "prior"
+        return RiskMetrics(
+            entry_fee=fee_in, exit_fee_tp=(targets[0].price * rc.maker_fee if targets else 0.0), exit_fee_sl=sl_fee,
+            slippage_entry=slip_in, slippage_stop=sl_slip, funding_cost=fund, risk_net=risk_net, rr_gross=rr_g, rr_net=rr_n,
+            tp_fractions=fr, p_tp1=p1, p_next=p_next, prob_source=src, expected_value_r=ev, profit_factor_est=pf,
+            tp1_net_return_pct=tp1_net_pct, position_notional_pct=notional_pct, leverage_needed=notional_pct / 100.0,
+            risk_multiplier=risk_multiplier, calibration_n=n_cal, p_tp1_prior=prior1, p_next_prior=p_next_prior,
+        )
+
+    def round_trip_cost(self, entry: EntryPlan, stop: StopPlan, tp1: float) -> float:
+        rc = self.rc
+        return entry.preferred * entry_fee_rate(rc, entry.execution) + entry.expected_slippage + tp1 * rc.maker_fee
+
+
+def expected_value(rr_net: list[float], fractions: list[float], p1: float, p_next: list[float], be_r: float) -> tuple[float, float]:
+    """EV in R with partial exits: TP1 (stop -> break-even), TP2 (stop -> TP1), TP3.
+
+    Returns (ev, win) where ``win`` is the expected R conditional on reaching TP1.
+    """
+    n = len(rr_net)
+    if n == 0:
+        return -1.0, 0.0
+    f1 = fractions[0]
+    if n == 1:
+        win = rr_net[0]
+    elif n == 2:
+        q2 = p_next[0]
+        win = f1 * rr_net[0] + (1 - f1) * (q2 * rr_net[1] + (1 - q2) * be_r)
+    else:
+        q2, q3 = p_next[0], p_next[1]
+        f2, f3 = fractions[1], fractions[2]
+        after2 = q3 * rr_net[2] + (1 - q3) * rr_net[0]
+        win = f1 * rr_net[0] + q2 * (f2 * rr_net[1] + f3 * after2) + (1 - q2) * (f2 + f3) * be_r
+    return -(1.0 - p1) + p1 * win, win
