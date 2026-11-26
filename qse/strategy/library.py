@@ -14,8 +14,6 @@ from __future__ import annotations
 
 import math
 
-import numpy as np
-
 from qse.analysis.liquidity import inducement_between
 from qse.analysis.structure import rejection
 from qse.core.context import AnalysisContext
@@ -319,7 +317,6 @@ class TrendPullback(Strategy):
         n = len(v)
         k = max(1, ctx.now_idx - sh.idx)
         pb_vol = float(vol[-min(k, n - 1) :].mean()) if k < n else float(vol[-5:].mean())
-        imp_bars = max(1, sh.idx - sl.idx)
         seg = vol[max(0, sl.idx - v.base) : max(0, sh.idx - v.base) + 1]
         imp_vol = float(seg.mean()) if seg.size else pb_vol
         ev = [
@@ -634,7 +631,7 @@ class DemandSupplyReaction(Strategy):
     default_expiry_bars = 5
 
     def detect(self, ctx: AnalysisContext) -> Setup | None:
-        d, a = self.d, ctx.atr5
+        d = self.d
         v = ctx.v5
         ext2 = float(v.l[-2:].min()) if d > 0 else float(v.h[-2:].max())
         best = None

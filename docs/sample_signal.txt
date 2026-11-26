@@ -1,0 +1,49 @@
+🚀 QUANT SIGNAL — LONG
+
+Symbol: #BTCUSDT
+Timeframe: 5m
+Market Regime: BULLISH TREND
+Strategy: BULLISH FVG CONTINUATION
+
+Quality Score: 71/100 (B)
+Confidence: PRIOR — uncalibrated (driftless P(TP1)≈45%)
+
+📍 ENTRY PLAN
+Preferred Entry: 60,764.8
+Entry Zone: 60,721.9 – 60,807.7
+Alternative Entry: 60,739.1
+Execution: LIMIT
+Entry Trigger: price in FVG + 1m bullish reaction
+Valid Until: 16:00 UTC
+
+🛑 STOP LOSS
+60,607.8  (-0.26%, 1.1 ATR)
+Structural Invalidation: 60,719.6
+Basis: 5m close through the FVG low 60719.6, + noise buffer 0.30 ATR, widened to market-noise floor
+Sizing: 100% of base risk → notional ≈ 2.9× equity per 1% account risk
+
+🎯 TAKE PROFIT
+TP1: 60,959.7 (+0.32%) — 1.24R — 15m swing high, 1h swing high, 4h swing high
+TP2: 61,176.8 (+0.68%) — 2.62R — 5m bearish order block
+TP3: 61,588.4 (+1.36%) — 5.25R — 15m swing high, 5m swing high, LONDON session high
+Net R/R (fees+slippage): 0.82R / 1.87R / 3.85R
+Exits: TP1 50% · TP2 30% · TP3 20% · SL→BE after TP1
+Expected Value: n/a until the model is calibrated on outcomes
+
+📊 MARKET EVIDENCE
+• Fresh bullish FVG (0.6 ATR, 38% filled)
+• Delta flipped in trade direction at the zone
+• Displacement broke structure (CHOCH, external)
+• HTF 15m bullish, 1h bullish, 4h bullish
+• Entry zone confluence 1.00 (15m swing high, 24h VAH, 5m EMA50)
+• TP1 reach probability 80% (volatility & obstacles)
+
+⚖️ RISKS
+• Poor 1h location (premium/discount)
+• Price 0.98 ATR from preferred entry
+
+⚠️ INVALIDATION
+5m close below 60,719.6 (5m close through the FVG low).
+
+Signal ID: BTC-L-AD449BBF05
+Generated At: 2026-11-22 15:30 UTC

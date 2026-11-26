@@ -31,7 +31,7 @@ def test_signal_persistence_roundtrip(tmp_path):
         await db.init()
         tr = SignalTracker(AppConfig())
         sig = tr.create(make_plan(), T0)
-        ev = tr.publish(sig, T0, "armed")
+        tr.publish(sig, T0, "armed")
         sig.telegram_msg_id = 42
         await db.save_signal(sig, sig.events)
         tr.on_bar(sig, T0, 100.3, 100.35, 99.9, 100.2)

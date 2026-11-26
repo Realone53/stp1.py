@@ -41,7 +41,6 @@ class RiskEngine:
         """Return f(target_price, k) -> net R:R for a target, using this trade's cost model."""
         rc = self.rc
         e = entry.preferred
-        d = setup.direction.sign
         fee_in = e * entry_fee_rate(rc, entry.execution)
         slip_in = entry.expected_slippage
         hold_ms = rc.max_hold_bars_5m * 300_000 // 2

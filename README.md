@@ -1,1 +1,298 @@
-stp1.py
+# QSE — Binance USDT-M Futures 5m Quant Signal Engine
+
+Binance USDT-M perpetual piyasasında **dinamik TOP-20** evreni sürekli tarayan, 5 dakikalık grafikte
+LONG/SHORT işlem planları (giriş bölgesi, yapısal stop, likidite/yapı tabanlı hedefler, maliyet-sonrası
+R/R ve beklenti) üreten ve yalnızca **işlem yapılabilir** sinyalleri Telegram'a gönderen çok katmanlı bir
+analiz platformu.
+
+> **Sistem emir göndermez.** Sinyal üretimi ile emir iletimi tamamen ayrıdır; bu depoda Binance'e emir
+> gönderen bir execution modülü **yoktur** ve API anahtarı gerektirmez (yalnızca halka açık piyasa verisi).
+
+> **Performans iddiası yoktur.** Başarı oranı, beklenti ve tüm metrikler yalnızca `backtest` komutu ile
+> gerçek arşiv verisinden ölçülür ve `reports/` altında raporlanır. Bu depodaki ölçülmüş sonuçlar ve
+> yorumları için bkz. [Performans ölçüm raporu](#performans-ölçüm-raporu).
+
+---
+
+## İçindekiler
+
+1. [Mimari ve veri akışı](#mimari-ve-veri-akışı)
+2. [Veri kaynakları: gerçek / yaklaşık / tahmini / harici](#veri-kaynakları)
+3. [Modüller](#modüller)
+4. [Karar motoru](#karar-motoru)
+5. [Sinyal yaşam döngüsü](#sinyal-yaşam-döngüsü)
+6. [Telegram mesajı](#telegram-mesajı)
+7. [Kurulum ve çalıştırma](#kurulum-ve-çalıştırma)
+8. [Backtest metodolojisi](#backtest-metodolojisi)
+9. [Öğrenme, kalibrasyon, drift ve rollback](#öğrenme-kalibrasyon-drift-ve-rollback)
+10. [Test sonuçları](#test-sonuçları)
+11. [Performans ölçüm raporu](#performans-ölçüm-raporu)
+12. [Bilinen sınırlamalar](#bilinen-sınırlamalar)
+
+---
+
+## Mimari ve veri akışı
+
+```
+                 ┌──────────────────────── Binance USDT-M (yalnızca public) ───────────────────────┐
+                 │ REST fapi (exchangeInfo, klines, depth, tickers, OI/LS)   WS /market  WS /public │
+                 └───────────────┬───────────────────────────────────────────────┬────────────────┘
+                     weight limiter + /futures/data limiter          routed streams (kline, aggTrade,
+                     retry/backoff, 429/418, circuit breaker         markPrice, ticker, forceOrder |
+                                 │                                    depth, bookTicker), reconnect,
+                                 ▼                                    heartbeat, stale, resubscribe
+                       ┌────────────────────┐   gap → REST backfill   ┌───────────────────────────┐
+                       │ MarketDataEngine   │◄────────────────────────┤ WSManager                 │
+                       │ SymbolData x N     │   seq gap → book resync └───────────────────────────┘
+                       │ BarSeries 1m..4h   │  (ring buffer + artımlı indikatörler)
+                       │ FlowAggregator     │  (aggTrade → 1m flow bar + footprint)
+                       │ LocalOrderBook+Wall│  (U/u/pu doğrulama, duvar takibi)
+                       └─────────┬──────────┘
+            Scanner (TOP-N, histerezis) │ her 5m kapanış (+1m/HTF bekleme)
+                                 ▼
+ ┌──────────────────────────── ContextBuilder (live = backtest) ─────────────────────────────┐
+ │ Structure(5m int/ext,15m,1h,4h) · Liquidity · OrderFlow · VolumeProfile · Levels/S&R ·     │
+ │ Patterns · Regime · MTF · MarketRisk(BTC/ETH şok, funding, OI, L/S, likidasyon, takvim)   │
+ └─────────────────────────────────────────┬─────────────────────────────────────────────────┘
+                                           ▼
+ ┌──────────────────────────────── SignalPipeline ───────────────────────────────────────────┐
+ │ LONG engine ║ SHORT engine (12 strateji, rejim uyumu) → 1m mikro teyit                     │
+ │ → Entry → Stop → TakeProfit → Risk (ücret, slipaj, funding, EV, olasılık modeli)           │
+ │ → Evidence (strateji + bağlam + yürütme + R/R) → Scorer (dedupe, korelasyon kontrolü)      │
+ │ → Adaptif eşik → Fatal gate'ler → LONG/SHORT çakışma çözümü → sıralı TradePlan'lar         │
+ └─────────────────────────────────────────┬─────────────────────────────────────────────────┘
+                                           ▼
+ SignalManager: dedup/replace · ters sinyal · Portfolio (korelasyon, limitler, günlük zarar,
+ ardışık kayıp) · yayın (yalnızca işlem yapılabilir) · tick bazlı takip · SQLite (atomik) ·
+ Telegram (gönder/düzenle/yanıtla) · drift monitörü → model rollback · HealthMonitor (/health)
+```
+
+Aynı `ContextBuilder → SignalPipeline → SignalTracker` zinciri **hem canlıda hem backtest'te** kullanılır;
+backtest yalnızca veriyi zaman sırasıyla besler (lookahead yok).
+
+## Veri kaynakları
+
+Kodlamaya başlamadan önce yapılan teknik doğrulama sonucu (ayrıca her `Evidence` nesnesi `DataQuality`
+etiketi taşır, mesajlarda ve skorlamada bu ayrım korunur):
+
+| Veri | Kaynak | Niteliği |
+|---|---|---|
+| OHLCV + **taker buy volume** | REST `/fapi/v1/klines`, WS `kline_*` | **Gerçek** (borsa toplulaştırmalı) |
+| Bar delta / CVD (kline) | `2·takerBuy − volume` | **Gerçek, bar çözünürlüğü** (`REAL_BAR`) — OHLCV tahmini *değildir* |
+| Agresif alım/satım, büyük işlemler, footprint | WS `aggTrade` (canlı) / arşiv `aggTrades` | **Gerçek tick** (`REAL_TICK`); aggTrade id boşluğu ⇒ bar `incomplete` |
+| L2 emir defteri | WS `depth@100ms` + REST snapshot | **Gerçek ama niyet** (`REAL_BOOK`), gerçekleşmiş işlem değildir |
+| Duvar (wall) çekilme/yığılma/tüketilme | L2 + işlem fiyatlarından türetilir | Türetilmiş |
+| Spoofing | çekilen duvar sezgisi | **Yalnızca şüphe**; manipülasyon tespiti olarak sunulmaz |
+| Book ticker / spread | WS `bookTicker` | Gerçek |
+| Mark price, funding, sonraki funding | WS `!markPrice@arr@1s` | Gerçek |
+| Open interest, top/global L/S | REST `/futures/data/*` (5m) / arşiv `metrics` | Gerçek, 5 dk çözünürlük |
+| Likidasyonlar | WS `!forceOrder@arr` | **Gerçek ama örneklenmiş** (`SAMPLED`: sembol başına saniyede en büyük 1 emir) |
+| Likidasyon kümeleri (heatmap) | OI artışı × varsayılan kaldıraç dağılımı | **Tahmini** (`ESTIMATED`), hedef adayı olarak düşük ağırlık |
+| Volume profile | canlı: footprint'ten; backtest: 1m bar aralığına dağıtım | Gerçek / **yaklaşık** (`APPROX`) |
+| Tarihsel L2 | arşiv `bookDepth` (±1..5% derinlik) | **Kaba** (`COARSE_BOOK`); duvar türetilemez |
+| Makro ekonomik olaylar | Binance sağlamaz | **Harici**: kullanıcı takvimi `config/events.yaml` |
+| Bakım / API kesintisi | exchangeInfo `status`, WS/REST sağlığı | Gerçek / türetilmiş (degraded mode) |
+
+WebSocket uç noktaları (Binance 2026-04-23'te eski `/ws` ve `/stream` yollarını kapattı):
+`wss://fstream.binance.com/public/stream?streams=…` (depth, bookTicker) ve
+`wss://fstream.binance.com/market/stream?streams=…` (aggTrade, kline, markPrice, ticker, forceOrder).
+Bağlantı başına ≤200 stream (Binance sınırı 1024), saniyede ≤4 kontrol mesajı (sınır 10), 23 saatte bir
+proaktif yeniden bağlanma (24 saat sınırı).
+
+## Modüller
+
+| # | Modül | Dosya |
+|---|---|---|
+| 1 | Exchange Manager (REST, weight limiter, retry, circuit breaker) | `qse/exchange/rest.py`, `limits.py` |
+| 2 | Market Data Engine | `qse/data/market_data.py` |
+| 3 | WebSocket Manager (routed, multiplex, reconnect, stale, resubscribe) | `qse/exchange/ws.py` |
+| 4 | Data Normalization | `qse/data/normalize.py`, `bars.py`, `flow.py` |
+| 5 | Market Structure Engine | `qse/analysis/structure.py`, `swings.py` |
+| 6 | Liquidity Engine | `qse/analysis/liquidity.py` |
+| 7 | Order Flow Engine | `qse/analysis/order_flow.py`, `qse/data/order_book.py` |
+| 8 | Volume Profile Engine | `qse/analysis/volume_profile.py` |
+| 9 | Technical Analysis Engine (artımlı) | `qse/analysis/indicators.py` |
+| 10 | Pattern Recognition Engine | `qse/analysis/patterns.py` |
+| 11 | Market Regime Engine | `qse/analysis/regime.py` |
+| 12 | Multi-Timeframe Engine | `qse/analysis/mtf.py` |
+| 13 | Strategy Engine (LONG ║ SHORT) | `qse/strategy/engines.py`, `library.py`, `base.py` |
+| 14 | Entry Optimization Engine | `qse/planning/entry.py` |
+| 15 | Stop Loss Engine | `qse/planning/stop.py` |
+| 16 | Take Profit Engine | `qse/planning/targets.py` |
+| 17 | Risk Engine (maliyet, EV, olasılık) | `qse/planning/risk.py`, `costs.py` |
+| 18 | Scoring Engine + Fatal gates + Adaptif eşik | `qse/scoring/*` |
+| 19 | Signal State Manager | `qse/signals/state.py`, `lifecycle.py`, `manager.py` |
+| 20 | Portfolio Correlation Manager | `qse/signals/portfolio.py` |
+| 21 | Telegram Manager | `qse/notify/telegram.py`, `formatter.py` |
+| 22 | Database Manager (SQLite WAL, atomik) | `qse/storage/database.py`, `serde.py` |
+| 23 | Backtest Engine (+ walk-forward) | `qse/backtest/*` |
+| 24 | Performance Analytics | `qse/analytics/*` |
+| 25 | Health Monitoring | `qse/monitoring/health.py` |
+| 26 | Configuration Manager | `qse/config.py` |
+| + | 1m mikro teyit, piyasa riski, öğrenme/kalibrasyon/drift | `analysis/microstructure.py`, `analysis/market_risk.py`, `qse/learning/*` |
+
+## Karar motoru
+
+**Analiz.** Kırılımlar kapanış bazlıdır (fitil = sweep, kırılım değil) ve kırılan seviyeye uzaklık, gövde,
+RVOL, gerçek taker delta, takip (follow-through), başarısızlık ve retest davranışıyla derecelendirilir.
+BOS/CHoCH/MSS iç ve dış yapıda ayrı; range, sıkışma/genişleme, failed breakout, reclaim, acceptance/
+rejection, trend yorgunluğu (RSI/CVD diverjansı, küçülen itki bacakları) hesaplanır. Likidite: swing/EQH/
+EQL/PDH/PDL/seans/HTF havuzları, sweep (+reclaim, failed sweep), inducement, FVG/IFVG, likidite boşluğu,
+tahmini likidasyon kümeleri. S/R motoru tüm kaynakları bölgelere kümeler; güç: kaynak çeşitliliği (kategori
+başına azalan getiri), zaman dilimi, tepki sayısı ve büyüklüğü, güncellik, kırılım-retest polarite dönüşümü.
+
+**12 strateji (her yön için bağımsız örnek):** liquidity sweep + reclaim / failed breakdown, CHoCH/MSS
+retrace, breakout retest, trend pullback (EMA/VWAP, HL/LH), FVG continuation, absorption/exhaustion,
+range reversal, compression/squeeze breakout, bull/bear flag-pennant, VWAP reclaim/rejection,
+demand/supply (OB, breaker), formasyon kırılımları (double top/bottom, H&S, wedge, triangle, channel,
+rounded, trendline). Her strateji kendi POI'sini, yapısal iptal seviyesini, tetikleyicisini, teyit
+politikasını (REQUIRED/PREFERRED/NONE) ve geçerlilik süresini tanımlar. Rejim uyum tablosu stratejiyi
+rejime göre ağırlıklandırır; güçlü trendde karşı-trend işlemler yapısal kayma (CHoCH/MSS) olmadan elenir.
+
+**Giriş:** POI → konflüans ile daraltma (≤0.6 ATR) → stile göre tercih edilen fiyat (seviye önü, FVG CE,
+OB proksimal, en güçlü konflüans) → canlı L2 duvarının önüne konumlama → alternatif (daha derin) giriş →
+yürütme tipi. İlk engel yetersiz alan bırakıyorsa daha derin giriş denenir. Fiyat kaçtıysa sinyal
+**yayınlanmaz**, retest beklenir.
+**Stop:** yapısal iptal seviyesi + gürültü tamponu (ATR, medyan fitil, spread, stop slipajı); bitişik
+S/R bölgesinin, likidite havuzunun ve yuvarlak sayının ötesine itilir; gürültü tabanından dar olamaz;
+izin verilen azami mesafeyi aşan yapısal stop **işlemi reddeder** (stop genişletilip kötü R/R gizlenmez).
+**Hedefler:** önündeki likidite havuzları, sert S/R bölgeleri (yapı/hacim/OB/likidite kategorisi), hedef
+ipuçları (ölçülen hareket, range kenarı), tahmini likidasyon kümeleri. TP1 güçlü bir engelin *önüne*
+konur, asla arkasına konmaz; erişim olasılığı (yansıma ilkesi, ATR-sigma, rejim kayması, aradaki engeller,
+mıknatıs etkisi) hesaplanır; 1–3 hedef, zorla üçüncü hedef üretilmez.
+**Risk:** maker/taker ücret, giriş/stop slipajı, funding → brüt/net R/R, TP1 net getiri, kısmi çıkışlı
+EV (TP1→BE, TP2→TP1), PF tahmini, pozisyon büyüklüğü etkisi.
+
+**Skor (0–100):** ağırlıklar Structure 20, Liquidity 15, Order Flow 20, Volume 10, MTF 10, Entry 10,
+Momentum 5, R/R 10. Aynı bilgi (aynı `key`) bir kez sayılır, aynı ham özelliği kullanan kanıtlar
+geometrik indirimle sayılır, korele grup çiftleri (structure/momentum, order_flow/volume) kısmen
+indirgenir, tick verisi yoksa order-flow grubu tavanlanır. Her sinyalde katkı veren ve zayıflatan kanıtlar
+listelenir. Notlar: A+ ≥82, A ≥72, B ≥ adaptif eşik (taban 60), C ≥50, altı REJECT. C/REJECT asla
+gönderilmez.
+**Fatal gate'ler (telafi edilemez):** veri boşluğu/bayatlığı, spread/hacim, imkânsız giriş, TP1 net R/R ve
+net getiri tabanı, maliyet katı, yapısal stop yokluğu, makro olay, borsa/veri bozulması, aşırı BTC şoku
+(korelasyonlu altcoinlerde), fiyatın stop ötesinde veya TP1'de olması. Kalibre olasılık modeli varken EV
+de bir gate'tir.
+
+## Sinyal yaşam döngüsü
+
+`RAW_CANDIDATE → ANALYZING → SETUP_VALIDATED → ENTRY_ARMED → ENTRY_TRIGGERED → ENTRY_FILLED → TP1_HIT →
+TP2_HIT → TP3_HIT/CLOSED`, alternatifler `INVALIDATED, EXPIRED, CANCELLED, MISSED, STOPPED, PARTIAL_EXIT`.
+Geçişler doğrulanır (izinsiz geçiş = hata), her geçiş olay olarak SQLite'a atomik yazılır.
+
+- Kurulum doğrulanır ama **yayınlanmaz**; fiyat girişe yaklaşınca (arm mesafesi), limit seviyesinde değilken
+  (anlık ters seçilim dolumu yok), retest gerekliliği yoksa ve gerekiyorsa 1m teyit (azami bekleme süreli)
+  geldiğinde yayınlanır.
+- 5m kapanışta yapısal iptal, ters MSS, rejim değişimi (uyum <0.3) bekleyen sinyali iptal eder; dolmuş
+  pozisyonda ters MSS kârda %50 azaltma + BE, zararda çıkış.
+- Aynı sembol/yönde daha güçlü kurulum (marj ≥8) dolmamış sinyalin yerini alır; ters yönde daha güçlü
+  kurulum dolmamış sinyali iptal eder, dolmuş pozisyonu (A/A+) kapatır. Telegram mesajı **düzenlenir** ve
+  önemli olaylar yanıt olarak bildirilir.
+- Yeniden başlatmada aktif sinyaller DB'den geri yüklenir; sembolü TOP-20'den düşse bile takibi sürer.
+
+## Telegram mesajı
+
+```
+🚀 QUANT SIGNAL — LONG
+Symbol: #BTCUSDT          Timeframe: 5m
+Market Regime: BULLISH TREND
+Strategy: LIQUIDITY SWEEP + RECLAIM
+Quality Score: 74/100 (A)
+Confidence: CALIBRATED (n=812, P(TP1)=55%)   |  veya: PRIOR — uncalibrated
+📍 ENTRY PLAN  Preferred / Zone / Alternative / Execution / Trigger / Valid Until
+🛑 STOP LOSS   fiyat (%, ATR) · Structural Invalidation · Basis · Sizing
+🎯 TAKE PROFIT TP1..TP3 (%, brüt R, gerekçe) · Net R/R · Exits · Expected Value
+📊 MARKET EVIDENCE / ⚖️ RISKS / ⚠️ INVALIDATION · Signal ID · Generated At
+```
+Gerçek örnek çıktı testlerde üretilir (`tests/test_notify_storage.py`). Model kalibre değilken EV
+gösterilmez ("n/a until the model is calibrated") ve güven "PRIOR — uncalibrated" yazılır.
+
+## Kurulum ve çalıştırma
+
+Gereksinim: Python ≥ 3.11 (3.13 ile test edildi), Binance'e erişimi olan bir ağ (bazı bölgeler/bulut IP'leri
+HTTP 451 alır).
+
+```bash
+pip install -r requirements.txt
+cp .env.example .env                       # TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+cp config/config.example.yaml config/config.yaml   # isteğe bağlı; varsayılanlar koddadır
+cp config/events.example.yaml config/events.yaml   # makro olay takvimi
+
+# 1) Gerçek arşiv verisiyle backtest + walk-forward + kalibrasyon (önerilen ilk adım)
+python main.py backtest --start 2026-10-01 --end 2026-11-25 --out reports/run1
+#    --symbols BTCUSDT,ETHUSDT,...  ile sabit evren; varsayılan: hayatta kalma yanlılığı kontrollü arşiv TOP havuzu
+
+# 2) Canlı motor (yalnızca sinyal; emir göndermez)
+python main.py --config config/config.yaml live
+#    sağlık:  curl http://127.0.0.1:8787/health
+
+# Diğer
+python main.py scan                         # tek seferlik TOP-N taraması
+python main.py report --records reports/run1/records.jsonl.gz --start ... --end ... --out reports/run1b
+python main.py model list | rollback | activate <version> | prior
+pytest -q                                   # testler
+```
+
+Mevcut bir projeden geçiş yapıyorsanız API anahtarlarınızı, token ve chat ID'lerinizi `.env` içinde tutun;
+motor bunları **değiştirmez**, diske geri yazmaz ve loglarda maskeler (`safe_dump`, log maskesi).
+Önerilen işletim: systemd/pm2 altında `Restart=always`; WAL modlu SQLite `data/qse.sqlite3`; dönen loglar
+`logs/qse.log`. Telegram yalnızca geçerli sinyalleri alır; operasyon uyarıları için ayrı `TELEGRAM_ADMIN_CHAT_ID`
+kullanılabilir.
+
+## Backtest metodolojisi
+
+- **Veri:** data.binance.vision (gerçek Binance arşivi): 1m/5m/15m/1h/4h kline (yerel, yeniden
+  örnekleme yok), 5m metrics (OI, L/S), funding, isteğe bağlı bookDepth.
+- **Lookahead yok:** barlar kapanış zamanı sırasıyla oynatılır; HTF barı yalnızca kapandıktan sonra
+  görünür; metrics bir periyot gecikmeli serbest bırakılır; günlük TOP-N **önceki günün** istatistiklerinden.
+- **Survivorship:** havuz, S3 listesindeki *tüm* sembollerden (sonradan delist olanlar dahil) önceki ayın
+  hacmine göre seçilir.
+- **Gerçekçi dolum:** LIMIT için 1 tick / 0.5 bps **trade-through** şartı; yayın anında limit seviyesine
+  dayanmış fiyatla yayın yapılmaz; MARKET bir sonraki 1m açılış + slipaj.
+- **Maliyetler:** maker %0.02, taker %0.05, stop slipajı (ATR1m tabanlı), giriş slipajı, funding
+  (mevcutsa).
+- **Aynı mumda TP ve SL:** 1m alt zaman dilimiyle çözülür; 1m barda da belirsizse iki yol da simüle edilir,
+  **kötü olan** sonuç alınır.
+- **Faz 2 (portföy):** eşik, aynı sembol dedup, ters sinyal, cooldown, eşzamanlı sinyal limiti,
+  korelasyon ağırlıklı maruziyet, günlük zarar limiti, ardışık kayıp kısıtlaması.
+- **Walk-forward:** 10 gün eğitim / 5 gün test kayan pencereler; eşik, min net R/R ve EV gate'i eğitimde
+  (asgari işlem sayısıyla, `beklenti·√n` amacıyla) seçilir, test penceresinde değiştirilmeden uygulanır;
+  **yalnızca OOS sonuçları** sistemin beklenen performansı olarak raporlanır. Kalibrasyon modeli de
+  yalnızca eğitim penceresinde *kapanmış* sonuçlarla eğitilir ve OOS'ta prior'ı geçemezse kullanılmaz.
+
+## Öğrenme, kalibrasyon, drift ve rollback
+
+- Meta-model: L2 düzenlemeli lojistik regresyon; hedef "TP1 stoptan önce"; yapısal prior
+  (`R/(R+D)`, kayma yok) offset olarak girer, model yalnızca **prior üzerindeki kaldıracı** öğrenir.
+  TP2|TP1, TP3|TP2 için strateji bazında Beta-binomial büzülmeli kaldıraçlar.
+- Versiyonlama: `models/calibration-<ver>.json` + `models/registry.json`; doğrulama (Brier/AUC, holdout)
+  geçmezse model **aktive edilmez**. `python main.py model rollback` ile geri alma.
+- Canlı drift: strateji başına ve global tek-yönlü CUSUM (`p_tahmin − y`); alarm ⇒ otomatik rollback +
+  ops uyarısı. Yetersiz örneklemle karar verilmez (`min_samples`).
+- Adaptif eşik: rejim/volatilite ayarı, yön ofseti, günlük sinyal hedefi (25–40) bandına göre ±3 puanı
+  aşmayan frekans ayarı, ardışık kayıp kısıtlaması. Parametreler başarısız işlem sonrası rastgele değişmez.
+
+## Test sonuçları
+
+`pytest -q` — bkz. aşağıdaki son çalıştırma özeti (bu bölüm her sürümde güncellenir).
+
+TEST_RESULTS_PLACEHOLDER
+
+Kapsam: indikatörlerin pandas referansıyla birebir doğrulanması; bar tamponu (boşluk/sıra/geçersiz bar
+reddi, mutlak indeksler, lookahead-free HTF erişimi); swing/BOS/CHoCH/sweep/FVG sentetik senaryolar;
+order book snapshot+diff senkronu, `pu` uyuşmazlığında resync, duvarın çekilmesi/tüketilmesi; aggTrade
+akışı ile vektörize üretici eşitliği ve id boşluğu tespiti; durum makinesi (trade-through dolum, BE,
+belirsiz barda kötü yol, MISSED, EXPIRED, short ayna, yayın kuralları); skor dedupe/korelasyon; EV;
+lojistik model; CUSUM; gerçek veride pipeline değişmezleri (stop iptal seviyesinin ötesinde, hedef sırası,
+net<brüt R/R, TP1 sert engelin ötesinde değil); Telegram biçimi ve HTML kaçışı; SQLite kalıcılık +
+yeniden başlatma kurtarma; Faz 2 portföy kuralları; **canlı uçtan uca test**: yerel sahte Binance
+(gerçek arşiv kline'larını REST + yönlendirmeli WS üzerinden oynatır, sıra boşluğu enjekte eder) ve sahte
+Telegram ile `LiveApp`'in tam çalıştırılması.
+
+## Performans ölçüm raporu
+
+PERFORMANCE_PLACEHOLDER
+
+## Bilinen sınırlamalar
+
+LIMITATIONS_PLACEHOLDER

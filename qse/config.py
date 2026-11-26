@@ -55,7 +55,7 @@ class BinanceConfig(_Base):
     use_l2_book: bool = True
     use_agg_trades: bool = True
     backfill_limits: dict[str, int] = Field(
-        default_factory=lambda: {"1m": 1000, "5m": 1000, "15m": 600, "1h": 500, "4h": 300}
+        default_factory=lambda: {"1m": 1500, "5m": 1000, "15m": 600, "1h": 500, "4h": 300}
     )
     derivatives_poll_s: float = 300.0
     circuit_failure_threshold: int = 5
@@ -277,7 +277,7 @@ class ScoringConfig(_Base):
             "rr": 10.0,
         }
     )
-    saturation: float = 1.0  # group raw sum 1.0 -> 76% of the group's weight
+    saturation: float = 0.6  # group raw sum 0.6 -> 76% of the group's weight (B~top 10-15% of candidates)
     grade_thresholds: dict[str, float] = Field(
         default_factory=lambda: {"A+": 82.0, "A": 72.0, "B": 60.0, "C": 50.0}
     )
@@ -396,8 +396,8 @@ class LoggingConfig(_Base):
 class WalkForwardConfig(_Base):
     train_days: int = 10
     test_days: int = 5
-    score_thresholds: list[float] = Field(default_factory=lambda: [56.0, 60.0, 64.0, 68.0])
-    min_rr_values: list[float] = Field(default_factory=lambda: [0.9, 1.2])
+    score_thresholds: list[float] = Field(default_factory=lambda: [54.0, 58.0, 62.0, 66.0, 70.0])
+    min_rr_values: list[float] = Field(default_factory=lambda: [0.65, 0.9, 1.2])
     min_trades_train: int = 20
 
 
@@ -425,6 +425,7 @@ class BacktestConfig(_Base):
 class LearningConfig(_Base):
     models_dir: str = "models"
     min_samples: int = 30
+    l2: float = 25.0
     prior_strength: float = 20.0
     max_weight_adjust: float = 0.2
     drift_delta: float = 0.12  # CUSUM k (tolerated optimism)

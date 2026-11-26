@@ -240,7 +240,6 @@ class LiquidityEngine:
         src = day_view if day_view is not None and len(day_view) else view
         st, sh, sl = src.t, src.h, src.l
         mask_prev = (st >= today - DAY_MS) & (st < today)
-        mask_today = st >= today
         if mask_prev.any():
             pdh, pdl = float(sh[mask_prev].max()), float(sl[mask_prev].min())
             t0 = int(np.searchsorted(view.t, today))

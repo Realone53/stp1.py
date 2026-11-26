@@ -1,5 +1,3 @@
-import numpy as np
-
 from qse.analysis.liquidity import LiquidityEngine
 from qse.analysis.structure import StructureEngine, acceptance, rejection
 from qse.analysis.swings import find_swings

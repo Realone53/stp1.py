@@ -91,7 +91,6 @@ def test_live_engine_end_to_end(fixture_data, tmp_path):
     assert not errs.records, [(r.getMessage(), getattr(r, "data", None)) for r in errs.records][:5]
     assert app.eval_stats["evaluations"] >= 60, app.eval_stats
     assert "BTCUSDT" in app.top
-    btc = app.md.books.get("BTCUSDT")
     assert fx.depth_snapshots > snaps_before, "sequence gap must trigger an order-book resync"
     assert app.md.symbols["BTCUSDT"].flow is not None and len(app.md.symbols["BTCUSDT"].flow.bars) > 100
     assert health["ws"] and health["evaluator"]["evaluations"] >= 1

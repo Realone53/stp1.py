@@ -7,9 +7,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
-from qse.analytics.report import load_records, write_report
+from qse.analytics.report import load_records, save_records, write_report
 from qse.backtest.engine import CandidateRecord, PortfolioSimulator, load_closes, run_phase1
 from qse.backtest.walkforward import model_quality, to_trades, walk_forward
 from qse.config import AppConfig
@@ -27,7 +25,7 @@ def calibrate_and_register(cfg: AppConfig, records: list[CandidateRecord], end_m
     hold = [r for r in records if r.published_ts is not None and r.published_ts >= split]
     version = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     try:
-        model = train_model(train, version, prior_strength=cfg.learning.prior_strength)
+        model = train_model(train, version, l2=cfg.learning.l2, prior_strength=cfg.learning.prior_strength)
     except ValueError as e:
         return {"error": str(e)}
     q_train = model_quality(model, train)
@@ -48,6 +46,7 @@ def run(cfg: AppConfig, start: str, end: str, symbols: list[str] | None, out_dir
         stats: dict[str, Any] = {"loaded_from": records_path}
     else:
         records, stats = run_phase1(cfg, start_ms, end_ms, symbols, workers)
+        save_records(out_dir, records)  # persist immediately: phase 1 is the expensive part
     syms = sorted({r.symbol for r in records})
     closes = load_closes(cfg, syms, start_ms, end_ms)
     sim = PortfolioSimulator(cfg, closes)
@@ -73,8 +72,3 @@ def run(cfg: AppConfig, start: str, end: str, symbols: list[str] | None, out_dir
     log.info("report written", extra={"data": {"path": str(path)}})
     return path
 
-
-def quick_stats(records: list[CandidateRecord]) -> dict[str, float]:
-    fil = [r for r in records if r.fill_ts is not None and r.realized_r is not None]
-    rs = np.array([r.realized_r for r in fil])
-    return {"n": float(rs.size), "mean_r": float(rs.mean()) if rs.size else 0.0}

@@ -123,7 +123,7 @@ class OrderFlowEngine:
         n = len(view)
         base = view.base
         now_idx = base + n - 1
-        v, tb, c, o, h, l = view.v, view.tb, view.c, view.o, view.h, view.l
+        v, tb, c = view.v, view.tb, view.c
         a = view.atr_last()
         delta = 2.0 * tb - v
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -218,7 +218,7 @@ class OrderFlowEngine:
         if n < 30 or not (a > 0):
             return []
         base = view.base
-        o, h, l, c, v = view.o, view.h, view.l, view.c, view.v
+        o, h, l, c = view.o, view.h, view.l, view.c
         vz = view.col("vol_z")
         sd = float(np.std(delta[-60:-1])) if n > 61 else float(np.std(delta[:-1]))
         if sd <= 0:

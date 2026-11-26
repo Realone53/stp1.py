@@ -194,7 +194,6 @@ class LevelEngine:
     # ------------------------------------------------------------------
     def build(self, view5: BarView, s5: StructureState, htf: dict[str, tuple[BarView, StructureState]],
               liq: LiquidityMap, vol: VolumeState, book: BookFeatures | None, day_view: BarView | None) -> LevelMap:
-        cfg = self.cfg
         n = len(view5)
         price = float(view5.c[-1])
         a = view5.atr_last()

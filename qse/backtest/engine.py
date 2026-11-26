@@ -31,6 +31,7 @@ from qse.config import AppConfig
 from qse.core.context import ContextBuilder
 from qse.core.pipeline import SignalPipeline
 from qse.data.symbol_data import SymbolData
+from qse.learning.features import features_from_record
 from qse.models import ExecutionType, SignalState, SymbolInfo, Timeframe
 from qse.planning.risk import ProbabilityModel, expected_value
 from qse.signals.lifecycle import SignalTracker
@@ -433,9 +434,8 @@ class PortfolioSimulator:
             if min_rr is not None and (not rec.rr_net or rec.rr_net[0] < min_rr):
                 continue
             if model is not None:
-                p1, n = model.p_tp1(rec.strategy, rec.regime, rec.direction, rec.score, rec.p_tp1_prior)
+                p1, pn, n = model.predict(features_from_record(rec), rec.p_tp1_prior, list(rec.p_next_prior))
                 if n > 0:
-                    pn = [model.p_next(rec.strategy, rec.regime, k + 2, q)[0] for k, q in enumerate(rec.p_next_prior)]
                     ev, _ = expected_value(rec.rr_net, rec.fractions, p1, pn, rec.be_r)
                     if ev < cfg.planning.risk.min_ev_r:
                         continue

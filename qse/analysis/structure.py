@@ -168,7 +168,7 @@ class StructureEngine:
         cfg = self.cfg
         n = len(view)
         base = view.base
-        o, h, l, c, v, tb, t = view.o, view.h, view.l, view.c, view.v, view.tb, view.t
+        h, l, c = view.h, view.l, view.c
         atr = view.atr
         vol_sma = view.col("vol_sma20")
         events: list[StructureEvent] = []

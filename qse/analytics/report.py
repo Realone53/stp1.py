@@ -87,10 +87,20 @@ def write_report(out_dir: str, title: str, meta: dict[str, Any], full_trades: li
         for t in full_trades:
             w.writerow([t.id, t.symbol, t.direction, t.strategy, t.regime, t.published_ts, t.fill_ts, t.close_ts, t.state, t.tp_hit,
                         round(t.r, 4), round(t.mae_r, 3), round(t.mfe_r, 3)])
-    with gzip.open(out / "records.jsonl.gz", "wt", encoding="utf-8") as fh:
+    save_records(out_dir, records)
+    return path
+
+
+def save_records(out_dir: str, records: list) -> Path:
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    p = out / "records.jsonl.gz"
+    tmp = out / "records.jsonl.gz.part"
+    with gzip.open(tmp, "wt", encoding="utf-8") as fh:
         for r in records:
             fh.write(json.dumps(asdict(r)) + "\n")
-    return path
+    tmp.replace(p)
+    return p
 
 
 def load_records(path: str) -> list:

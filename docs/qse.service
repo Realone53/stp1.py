@@ -1,0 +1,19 @@
+# Example systemd unit (adjust paths/user). Install: sudo cp docs/qse.service /etc/systemd/system/ && sudo systemctl enable --now qse
+[Unit]
+Description=QSE Binance Futures Quant Signal Engine
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qse
+WorkingDirectory=/opt/qse
+EnvironmentFile=/opt/qse/.env
+ExecStart=/opt/qse/.venv/bin/python main.py --config config/config.yaml live
+Restart=always
+RestartSec=10
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

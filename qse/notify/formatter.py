@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import math
 
 from qse.models import ExecutionType, SignalState
 from qse.signals.state import Signal
@@ -64,7 +65,7 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
     lines.append(f"Strategy: {esc(label)}")
     lines.append("")
     if sc is not None:
-        lines.append(f"Quality Score: <b>{sc.total:.0f}/100</b> ({sc.grade.value})")
+        lines.append(f"Quality Score: <b>{math.floor(sc.total)}/100</b> ({sc.grade.value})")
     if r.calibration_n > 0:
         lines.append(f"Confidence: CALIBRATED (n={r.calibration_n}, P(TP1)={r.p_tp1 * 100:.0f}%)")
     else:

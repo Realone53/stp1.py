@@ -129,8 +129,8 @@ class WSManager:
             if c.ws is not None:
                 try:
                     await c.ws.close()  # type: ignore[attr-defined]
-                except Exception:
-                    pass
+                except Exception as e:  # closing an already-broken socket during shutdown
+                    log.debug("ws close during shutdown failed: %r", e)
         tasks = [c.task for c in self.conns if c.task is not None]
         for t in tasks:
             t.cancel()

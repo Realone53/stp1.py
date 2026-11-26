@@ -79,7 +79,7 @@ def walk_forward(cfg: AppConfig, records: list[CandidateRecord], start_ms: int, 
         try:
             # outcomes must be known at the end of the train window (no leakage of later closes)
             known = [r for r in train_recs if r.close_ts is not None and r.close_ts < tr1]
-            model = train_model(known, f"wf{fold_i}", l2=3.0, prior_strength=cfg.learning.prior_strength)
+            model = train_model(known, f"wf{fold_i}", l2=cfg.learning.l2, prior_strength=cfg.learning.prior_strength)
             mq = {"train": model_quality(model, known), "test": model_quality(model, test_recs)}
             # validation gate: the model must beat the prior out of sample, else it is not used
             if not (mq["test"].get("brier_model", 1) <= mq["test"].get("brier_prior", 0) - cfg.learning.min_brier_improvement):
