@@ -1,0 +1,51 @@
+{
+ "active": "20261127-000920",
+ "history": [
+  {
+   "version": "20261127-000920",
+   "created": 1795738161,
+   "validation": {
+    "train": {
+     "n": 26603,
+     "brier_model": 0.22803613697033664,
+     "brier_prior": 0.23090685191135674,
+     "auc_model": 0.6210810013758871,
+     "auc_prior": 0.6079607503331401,
+     "mean_pred": 0.39138443032740666,
+     "base_rate": 0.39138443032740666
+    },
+    "holdout": {
+     "n": 7832,
+     "brier_model": 0.22970998046640018,
+     "brier_prior": 0.23164430733609687,
+     "auc_model": 0.6159421054771422,
+     "auc_prior": 0.6135158954350189,
+     "mean_pred": 0.4002157015109411,
+     "base_rate": 0.3969611848825332
+    },
+    "split": "2026-11-14",
+    "passed": true,
+    "holdout_policy_with_model": {
+     "signals": 18,
+     "filled": 12,
+     "win_rate": 0.5833333333333334,
+     "profit_factor": 1.2522102118310818,
+     "expectancy_r": 0.10317798103253285,
+     "net_r": 1.2381357723903943,
+     "max_drawdown_r": 1.9977173720002985
+    },
+    "holdout_policy_without_model": {
+     "signals": 419,
+     "filled": 285,
+     "win_rate": 0.3473684210526316,
+     "profit_factor": 0.7430676316345934,
+     "expectancy_r": -0.12954879001046093,
+     "net_r": -36.921405152981364,
+     "max_drawdown_r": 53.49472372711996
+    }
+   },
+   "activated": true,
+   "previous_active": null
+  }
+ ]
+}

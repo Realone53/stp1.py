@@ -1,6 +1,7 @@
 # QSE configuration (generated from qse/config.py defaults).
 # Copy to config/config.yaml. Secrets come from the environment / .env (see .env.example).
 # Values shown are the defaults; delete any key you do not want to override.
+# telegram.publish_mode: calibrated_only (default) | always | shadow  -- see README "Performans ölçüm raporu".
 binance:
   rest_base_url: https://fapi.binance.com
   ws_public_url: wss://fstream.binance.com/public
@@ -23,7 +24,7 @@ binance:
   use_l2_book: true
   use_agg_trades: true
   backfill_limits:
-    1m: 1000
+    1m: 1500
     5m: 1000
     15m: 600
     1h: 500
@@ -207,7 +208,7 @@ planning:
     stop_slippage_atr1: 0.15
     account_risk_pct: 1.0
     account_equity: 0.0
-    min_ev_r: 0.05
+    min_ev_r: 0.0
     min_tp1_net_pct: 0.12
     min_tp1_cost_multiple: 3.0
     move_stop_to_be_after_tp1: true
@@ -223,7 +224,7 @@ scoring:
     entry: 10.0
     momentum: 5.0
     rr: 10.0
-  saturation: 1.0
+  saturation: 0.6
   grade_thresholds:
     A+: 82.0
     A: 72.0
@@ -305,6 +306,7 @@ telegram:
   timeout_s: 15.0
   max_attempts: 6
   dry_run: false
+  publish_mode: calibrated_only
 database:
   path: data/qse.sqlite3
 health:
@@ -342,17 +344,20 @@ backtest:
     train_days: 10
     test_days: 5
     score_thresholds:
-    - 56.0
-    - 60.0
-    - 64.0
-    - 68.0
+    - 54.0
+    - 58.0
+    - 62.0
+    - 66.0
+    - 70.0
     min_rr_values:
+    - 0.65
     - 0.9
     - 1.2
     min_trades_train: 20
 learning:
   models_dir: models
   min_samples: 30
+  l2: 25.0
   prior_strength: 20.0
   max_weight_adjust: 0.2
   drift_delta: 0.12

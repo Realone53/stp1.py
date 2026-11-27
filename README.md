@@ -204,7 +204,7 @@ Confidence: CALIBRATED (n=812, P(TP1)=55%)   |  veya: PRIOR — uncalibrated
 🎯 TAKE PROFIT TP1..TP3 (%, brüt R, gerekçe) · Net R/R · Exits · Expected Value
 📊 MARKET EVIDENCE / ⚖️ RISKS / ⚠️ INVALIDATION · Signal ID · Generated At
 ```
-Gerçek örnek çıktı testlerde üretilir (`tests/test_notify_storage.py`). Model kalibre değilken EV
+Gerçek arşiv verisinden pipeline'ın ürettiği bir örnek: [`docs/sample_signal.txt`](docs/sample_signal.txt); biçim testleri `tests/test_notify_storage.py`. Model kalibre değilken EV
 gösterilmez ("n/a until the model is calibrated") ve güven "PRIOR — uncalibrated" yazılır.
 
 ## Kurulum ve çalıştırma
@@ -276,7 +276,11 @@ kullanılabilir.
 
 `pytest -q` — bkz. aşağıdaki son çalıştırma özeti (bu bölüm her sürümde güncellenir).
 
-TEST_RESULTS_PLACEHOLDER
+```
+$ pytest -q
+.................................                                        [100%]
+33 passed in 20.89s          (Python 3.13, 4 vCPU)
+```
 
 Kapsam: indikatörlerin pandas referansıyla birebir doğrulanması; bar tamponu (boşluk/sıra/geçersiz bar
 reddi, mutlak indeksler, lookahead-free HTF erişimi); swing/BOS/CHoCH/sweep/FVG sentetik senaryolar;
@@ -291,8 +295,78 @@ Telegram ile `LiveApp`'in tam çalıştırılması.
 
 ## Performans ölçüm raporu
 
-PERFORMANCE_PLACEHOLDER
+Tam rapor: [`reports/wf_v1/report.md`](reports/wf_v1/report.md) (+ `summary.json`, `trades_full.csv`).
+Yeniden üretmek için: `python main.py backtest --start 2026-10-01 --end 2026-11-25 --out reports/wf_v1`
+(havuz 30, günlük TOP-20; ilk çalıştırmada ~200 MB arşiv indirmesi; 4 çekirdekte Faz 1 ~13 dk).
+
+**Kapsam:** 2026-10-01 → 2026-11-25 (8 hafta), hayatta kalma yanlılığı kontrollü 30 sembollük havuz
+(BTC, ETH, SOL, XRP, DOGE, BNB, ZEC, HYPE, NEAR, SUI, ENA, 1000PEPE … ve arşivde yer alan TradFi
+perpetual'ları), 85.586 aday, 52.788 yayınlanabilir, **34.529 dolmuş** aday işlem (Faz 1).
+
+| Politika | Dönem | Sinyal | Dolan | Win | PF | Beklenti (R/işlem) | 95% GA | Net R |
+|---|---|---|---|---|---|---|---|---|
+| Tüm adaylar (eşiksiz, teşhis) | tam | — | 34.529 | 0.39* | — | **−0.19** | — | — |
+| Varsayılan eşik (B=60), EV kapısı yok | tam (in-sample) | 2.081 (~37/gün) | 1.359 | 0.37 | 0.75 | **−0.129** | — | −174.7 |
+| Walk-forward, parametre aramalı | OOS (45 gün) | 431 | 265 | 0.32 | 0.70 | **−0.169** | [−0.29, −0.04] | −44.8 |
+| Canlı politika (eşik + kalibre EV kapısı) | OOS (45 gün) | 1.494 | 969 | 0.37 | 0.72 | **−0.143** | [−0.21, −0.08] | −138.7 |
+| Holdout, nihai model **olmadan** | son 11 gün | 419 | 285 | 0.35 | 0.74 | **−0.130** | — | −36.9 |
+| Holdout, nihai model EV ≥ 0 kapısıyla | son 11 gün | 18 | 12 | 0.58 | 1.25 | +0.103 | n çok küçük | +1.2 |
+
+\*TP1 isabet oranı. R = net risk birimi (ücret, slipaj, funding dahil); 1R = hesabın `account_risk_pct`'i.
+
+**Yorum (dürüst sonuç):**
+- Strateji kütüphanesinin ürettiği adaylar bu dönemde **maliyet sonrası negatif beklentiye** sahip;
+  brüt (maliyetsiz) beklenti ≈ 0. 5m BTC/ETH'de ATR ≈ %0.2–0.3 olduğundan komisyon+slipaj 1R hedefin
+  %25–40'ını tüketiyor; geniş yapısal stoplu (≥2 ATR) işlemler maliyet payı düştüğü için daha az kötü.
+- Kalite skoru ile sonuç arasında anlamlı monoton ilişki **bulunmadı** (korelasyon ≈ 0.05); bu yüzden
+  skor tek başına seçim aracı olarak kullanılmamalı. Kısa (10 günlük) walk-forward pencerelerinde
+  katman modelleri iç doğrulamayı çoğunlukla geçemedi; parametre aramalı OOS da negatif.
+- Büyük veride (26.603 dolmuş işlem) eğitilen meta-model holdout'ta prior'ı geçti (Brier 0.2297 vs
+  0.2316) ve **iyi kalibre**: holdout'ta tahmin edilen EV kovaları gerçekleşenle örtüşüyor (−0.37→−0.33,
+  −0.25→−0.19, −0.15→−0.12, +0.02→+0.04, +0.08→+0.09). EV ≥ 0 kapısı holdout'ta sinyal sayısını
+  ~38/günden ~1.6/güne düşürüp sonucu −0.13R'den +0.10R'ye taşıdı — **ancak n=12, istatistiksel olarak
+  anlamlı değildir.**
+- Bu nedenle varsayılan canlı davranış: yalnızca doğrulanmış kalibrasyon modeli aktifken ve kalibre net
+  EV ≥ 0 iken Telegram'a yayın (`telegram.publish_mode: calibrated_only`); model yoksa **gölge mod**
+  (sinyaller izlenir, SQLite'a yazılır, gönderilmez). Depoya doğrulanmış model
+  (`models/calibration-20261127-000920.json`) dahil edildi.
+- Günlük 25–40 sinyal hedefi bu veride **pozitif EV ile karşılanamıyor**; `publish_mode: always` ve
+  varsayılan eşikle ~37 sinyal/gün üretilir fakat ölçülen beklenti negatiftir. Gerçek parayla kullanmadan
+  önce: daha uzun dönem backtest, gölge modda canlı (tick + L2 kanıtlı) sonuç toplama, sonra yeniden
+  kalibrasyon önerilir. Bu çıktılar yatırım tavsiyesi değildir.
+
+Ek teşhisler (Faz 1, ilk %60 / son %40 dönem — her iki yarıda tutarlı): MARKET/momentum girişleri en
+kötü (≈ −0.40R, küçük örneklem ön testinde) → varsayılan kapalı; yayın anında dolan limitler en kötü
+(ters seçilim) → "limit seviyesinde yayın yok" kuralı; `structure_shift_retrace` her iki yarıda en az
+negatif (−0.09 / −0.06R); SHORT > LONG (dönemin düşüş eğilimi; yöne sabit bir tercih kodlanmadı).
+
 
 ## Bilinen sınırlamalar
 
-LIMITATIONS_PLACEHOLDER
+1. **Bu geliştirme ortamından canlı Binance'e erişilemedi** (HTTP 451, coğrafi kısıt). Canlı yol;
+   gerçek arşiv kline'larını REST + yönlendirmeli WS ile oynatan yerel sahte borsa ve sahte Telegram ile uçtan
+   uca test edildi (`tests/test_live_e2e.py`), ancak gerçek ağda ilk çalıştırmayı `python main.py scan` ile
+   doğrulayın. WS yolları 2026 Binance dokümanına göredir ve yapılandırılabilir.
+2. **Backtest'te tick ve L2 geçmişi yoktur**: order-flow kanıtları backtest'te kline taker-buy hacminden
+   (gerçek, bar çözünürlüğü) gelir; canlıda ek olarak aggTrade (büyük işlem, footprint) ve L2 (dengesizlik,
+   duvar) kanıtları kullanılır. Bu kanıtların katkısı backtest ile **doğrulanmamıştır**; canlı performans
+   backtest'ten farklı olabilir. `use_book_depth: true` ile kaba ±%1..5 derinlik verisi eklenebilir.
+3. **Funding**: arşiv `fundingRate` dosyaları ay bitince yayımlanır; içinde bulunulan ayın funding maliyeti
+   backtest'e eklenemez (canlıda mark price akışından gerçek oran kullanılır).
+4. **Tick size** backtest'te fiyat verisinden tahmin edilir (exchangeInfo arşivlenmez).
+5. **Evren**: arşiv havuzu TradFi perpetual'larını (XAU, CL, hisse vb.) içerebilir; istenmiyorsa
+   `scanner.exclude_symbols` / `exclude_underlying_types` kullanın. Backtest günlük TOP-N'i önceki günün
+   istatistikleriyle seçer; canlı tarayıcı gerçek zamanlı RVOL/spread/derinlik kullanır (daha zengin).
+6. **İstatistiksel güç**: ölçüm dönemi ~8 hafta, tek bir makro rejim; walk-forward pencereleri kısa.
+   OOS beklenti için bootstrap güven aralığı raporlanır; dar örneklemden kesin sonuç çıkarmayın.
+7. **Dolum modeli**: limitlerde trade-through şartı kuyruk pozisyonunu kaba modeller; kısmi dolum ve
+   piyasa etkisi modellenmez. MARKET girişler varsayılan olarak kapalıdır (backtest'te en kötü yürütme
+   biçimi çıktı; `planning.entry.allow_market_entries` ile açılabilir).
+8. **Likidasyon** verisi örneklenmiştir (forceOrder: saniyede en büyük 1 emir); likidasyon kümeleri
+   OI + kaldıraç varsayımıyla **tahmindir**. Spoofing yalnızca şüphe olarak raporlanır.
+9. **Makro olay takvimi** harici/manueldir (`config/events.yaml`); doldurulmazsa olay riski uygulanmaz.
+10. **Faz 1 / Faz 2 ayrımı**: backtest adayları sembol başına bağımsız simüle eder, portföy kuralları Faz 2'de
+    uygulanır; canlı ile küçük farklar olabilir (ör. canlıda engellenen bir adayın yerine geçebilecek başka
+    bir aday).
+11. Kalibrasyon modeli yalnızca holdout'ta prior'ı geçerse aktive edilir; geçmezse sinyaller "PRIOR —
+    uncalibrated" etiketiyle ve EV gösterilmeden yayınlanır. **Sinyaller yatırım tavsiyesi değildir.**

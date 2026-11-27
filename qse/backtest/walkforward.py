@@ -41,6 +41,8 @@ class FoldResult:
     oos_metrics: dict[str, Any]
     model_metrics: dict[str, Any] = field(default_factory=dict)
     oos_trades: list[Trade] = field(default_factory=list)
+    policy_metrics: dict[str, Any] = field(default_factory=dict)
+    policy_trades: list[Trade] = field(default_factory=list)
 
 
 def objective(m: dict[str, Any], min_trades: int) -> float:
@@ -77,16 +79,18 @@ def walk_forward(cfg: AppConfig, records: list[CandidateRecord], start_ms: int, 
         model = None
         mq: dict[str, Any] = {}
         try:
-            # outcomes must be known at the end of the train window (no leakage of later closes)
-            known = [r for r in train_recs if r.close_ts is not None and r.close_ts < tr1]
-            model = train_model(known, f"wf{fold_i}", l2=cfg.learning.l2, prior_strength=cfg.learning.prior_strength)
-            mq = {"train": model_quality(model, known), "test": model_quality(model, test_recs)}
-            # validation gate: the model must beat the prior out of sample, else it is not used
-            if not (mq["test"].get("brier_model", 1) <= mq["test"].get("brier_prior", 0) - cfg.learning.min_brier_improvement):
-                mq["used"] = False
+            # leakage-free model selection: fit on the first 70% of the train window (outcomes closed
+            # before the inner split), validate on the last 30%; the test window is never consulted.
+            inner = tr0 + int(0.7 * (tr1 - tr0))
+            fit_recs = [r for r in train_recs if r.close_ts is not None and r.close_ts < inner]
+            val_recs = [r for r in train_recs if r.published_ts >= inner and r.close_ts is not None and r.close_ts < tr1]
+            model = train_model(fit_recs, f"wf{fold_i}", l2=cfg.learning.l2, prior_strength=cfg.learning.prior_strength)
+            mq = {"inner_val": model_quality(model, val_recs), "test": model_quality(model, test_recs)}
+            iv = mq["inner_val"]
+            mq["used"] = bool(iv) and iv.get("n", 0) >= cfg.learning.min_samples and \
+                iv["brier_model"] <= iv["brier_prior"] - cfg.learning.min_brier_improvement
+            if not mq["used"]:
                 model = None
-            else:
-                mq["used"] = True
         except ValueError as e:
             mq = {"error": str(e), "used": False}
         best = None
@@ -105,8 +109,14 @@ def walk_forward(cfg: AppConfig, records: list[CandidateRecord], start_ms: int, 
         oos = sim.run(test_recs, threshold=thr, min_rr=mrr, model=model if use_model else None, start=te0, end=te1)
         oos_trades = to_trades(oos)
         oos_m = summarize(oos_trades, cfg.planning.risk.account_risk_pct)
+        # the policy the live engine actually runs: configured threshold + calibrated EV gate when a
+        # validated model exists (no parameter search)
+        pol = sim.run(test_recs, model=model, start=te0, end=te1)
+        policy_trades = to_trades(pol)
+        policy_m = summarize(policy_trades, cfg.planning.risk.account_risk_pct)
         folds.append(FoldResult((date_str(tr0), date_str(tr1 - 1)), (date_str(te0), date_str(te1 - 1)),
-                                {"score_threshold": thr, "min_rr": mrr, "ev_gate_model": use_model}, is_m, oos_m, mq, oos_trades))
+                                {"score_threshold": thr, "min_rr": mrr, "ev_gate_model": use_model}, is_m, oos_m, mq, oos_trades,
+                                policy_m, policy_trades))
         log.info("walk-forward fold", extra={"data": {"fold": fold_i, "params": folds[-1].params,
                                                       "is_exp": is_m.get("expectancy_r"), "oos_exp": oos_m.get("expectancy_r"),
                                                       "oos_n": oos_m.get("filled")}})

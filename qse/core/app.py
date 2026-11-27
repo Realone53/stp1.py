@@ -25,6 +25,7 @@ from qse.data.market_data import MarketDataEngine
 from qse.exchange.rest import BinanceRest
 from qse.learning.registry import ModelRegistry
 from qse.models import Bar, Timeframe, Trade
+from qse.planning.risk import PriorModel
 from qse.monitoring.health import HealthMonitor
 from qse.notify.telegram import TelegramManager
 from qse.scanner.universe import Scanner
@@ -50,7 +51,8 @@ class LiveApp:
         self.db = Database(cfg.database.path)
         self.tg = TelegramManager(cfg.telegram)
         self.health = HealthMonitor(cfg.health)
-        self.signals = SignalManager(cfg, self.pipeline, self.portfolio, self.db, self.tg, self._micro_ok, on_drift=self._on_drift)
+        self.signals = SignalManager(cfg, self.pipeline, self.portfolio, self.db, self.tg, self._micro_ok, on_drift=self._on_drift,
+                                     shadow_fn=self._shadow)
         self.top: list[str] = []
         self.eval_q: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
         self._stop = asyncio.Event()
@@ -68,7 +70,11 @@ class LiveApp:
                 pass
         if not self.tg.enabled:
             log.warning("Telegram disabled or not configured: signals will only be logged")
-        log.info("starting QSE live engine", extra={"data": {"model": self.registry.active_version() or "prior (uncalibrated)"}})
+        log.info("starting QSE live engine", extra={"data": {"model": self.registry.active_version() or "prior (uncalibrated)",
+                                                             "publish_mode": self.cfg.telegram.publish_mode, "shadow": self._shadow()}})
+        if self._shadow():
+            log.warning("SHADOW MODE: signals are tracked and stored but NOT sent to Telegram "
+                        "(no validated calibration model; run `python main.py backtest` or set telegram.publish_mode)")
         await self.db.init()
         await self.tg.start()
         self._register_health()
@@ -124,6 +130,14 @@ class LiveApp:
         if sd is None or len(sd.series[Timeframe.M5]) < 40:
             return None
         return log_returns(sd.series[Timeframe.M5].view(self.cfg.portfolio.corr_window_bars + 1).c)
+
+    def _shadow(self) -> bool:
+        mode = self.cfg.telegram.publish_mode
+        if mode == "shadow":
+            return True
+        if mode == "calibrated_only":
+            return isinstance(self.pipeline.risk.model, PriorModel)
+        return False
 
     def _on_drift(self, strategy: str) -> None:
         prev = self.registry.rollback(f"drift detected on {strategy}")

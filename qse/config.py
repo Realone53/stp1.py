@@ -244,7 +244,7 @@ class RiskConfig(_Base):
     stop_slippage_atr1: float = 0.15
     account_risk_pct: float = 1.0
     account_equity: float = 0.0  # optional: absolute sizing in Telegram when > 0
-    min_ev_r: float = 0.05
+    min_ev_r: float = 0.0  # calibrated net EV must be positive (only enforced with a validated model)
     min_tp1_net_pct: float = 0.12
     min_tp1_cost_multiple: float = 3.0
     move_stop_to_be_after_tp1: bool = True
@@ -370,6 +370,11 @@ class TelegramConfig(_Base):
     timeout_s: float = 15.0
     max_attempts: int = 6
     dry_run: bool = False  # log messages instead of sending
+    # calibrated_only: publish only when a validated calibration model is active (EV gate on);
+    #                  otherwise run in shadow mode (signals tracked + stored, not sent)
+    # always:          publish every tradable signal (EV gate only if a model is active)
+    # shadow:          never publish, only track/store (paper mode)
+    publish_mode: Literal["calibrated_only", "always", "shadow"] = "calibrated_only"
 
 
 class DatabaseConfig(_Base):

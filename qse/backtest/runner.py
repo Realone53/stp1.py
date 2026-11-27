@@ -9,6 +9,7 @@ from typing import Any
 
 from qse.analytics.report import load_records, save_records, write_report
 from qse.backtest.engine import CandidateRecord, PortfolioSimulator, load_closes, run_phase1
+from qse.analytics.performance import summarize
 from qse.backtest.walkforward import model_quality, to_trades, walk_forward
 from qse.config import AppConfig
 from qse.learning.model import train_model
@@ -18,7 +19,8 @@ from qse.utils.timeutil import date_str, parse_date
 log = logging.getLogger(__name__)
 
 
-def calibrate_and_register(cfg: AppConfig, records: list[CandidateRecord], end_ms: int, start_ms: int) -> dict[str, Any]:
+def calibrate_and_register(cfg: AppConfig, records: list[CandidateRecord], end_ms: int, start_ms: int,
+                           closes: dict | None = None) -> dict[str, Any]:
     """Train on the first 80% of the period, validate on the last 20%; activate only if it beats the prior."""
     split = start_ms + int(0.8 * (end_ms - start_ms))
     train = [r for r in records if r.close_ts is not None and r.close_ts < split]
@@ -33,6 +35,12 @@ def calibrate_and_register(cfg: AppConfig, records: list[CandidateRecord], end_m
     ok = bool(q_hold) and q_hold.get("n", 0) >= cfg.learning.min_samples and \
         q_hold["brier_model"] <= q_hold["brier_prior"] - cfg.learning.min_brier_improvement
     validation = {"train": q_train, "holdout": q_hold, "split": date_str(split), "passed": ok}
+    # what the live policy (configured threshold + this model's EV gate) would have done on the holdout
+    sim = PortfolioSimulator(cfg, closes)
+    for name, mdl in (("holdout_policy_with_model", model), ("holdout_policy_without_model", None)):
+        res = sim.run(hold, model=mdl, start=split, end=end_ms + 1)
+        m = summarize(to_trades(res), cfg.planning.risk.account_risk_pct)
+        validation[name] = {k: m.get(k) for k in ("signals", "filled", "win_rate", "profit_factor", "expectancy_r", "net_r", "max_drawdown_r")}
     reg = ModelRegistry(cfg.learning.models_dir)
     reg.save(model, validation, activate=ok)
     return {"version": version, "activated": ok, **validation}
@@ -52,7 +60,7 @@ def run(cfg: AppConfig, start: str, end: str, symbols: list[str] | None, out_dir
     sim = PortfolioSimulator(cfg, closes)
     full = sim.run(records, start=start_ms, end=end_ms + 1)
     folds = walk_forward(cfg, records, start_ms, end_ms, closes)
-    model_info = calibrate_and_register(cfg, records, end_ms, start_ms)
+    model_info = calibrate_and_register(cfg, records, end_ms, start_ms, closes)
     filled = [r for r in records if r.fill_ts is not None]
     meta = {
         "period": f"{start} .. {end}",

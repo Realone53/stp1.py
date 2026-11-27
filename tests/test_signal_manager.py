@@ -106,3 +106,24 @@ def test_restore_after_restart(tmp_path):
         await db2.close()
 
     asyncio.run(run())
+
+
+def test_shadow_mode_tracks_but_does_not_send(tmp_path):
+    async def run():
+        cfg = AppConfig()
+        db = Database(str(tmp_path / "s.sqlite3"))
+        await db.init()
+        tg = FakeTG()
+        pipe = SignalPipeline(cfg, ContextBuilder(cfg))
+        mgr = SignalManager(cfg, pipe, PortfolioManager(cfg.portfolio), db, tg, micro_fn=lambda s: True, shadow_fn=lambda: True)
+        ctx = SimpleNamespace(price=100.6, info=SymbolInfo("TESTUSDT", 0.01, 0.001), symbol="TESTUSDT")
+        await mgr._consider(make_plan(), ctx, T0)
+        await mgr.on_minute("TESTUSDT", 100.5, T0 + 60_000)
+        sig = next(iter(mgr.active.values()))
+        assert sig.meta.get("shadow") and not tg.sent and sig.telegram_msg_id is None
+        mgr.on_trade("TESTUSDT", T0 + 61_000, 99.98)
+        await asyncio.sleep(0.05)
+        assert sig.state is SignalState.ENTRY_FILLED and not tg.edits
+        await db.close()
+
+    asyncio.run(run())

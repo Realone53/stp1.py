@@ -34,7 +34,7 @@ log = logging.getLogger(__name__)
 class SignalManager:
     def __init__(self, cfg: AppConfig, pipeline: SignalPipeline, portfolio: PortfolioManager, db: Database,
                  telegram: TelegramManager, micro_fn: Callable[[Signal], bool], drift: DriftMonitor | None = None,
-                 on_drift: Callable[[str], None] | None = None) -> None:
+                 on_drift: Callable[[str], None] | None = None, shadow_fn: Callable[[], bool] | None = None) -> None:
         self.cfg = cfg
         self.pipeline = pipeline
         self.tracker = SignalTracker(cfg)
@@ -44,6 +44,7 @@ class SignalManager:
         self.micro_fn = micro_fn
         self.drift = drift or DriftMonitor(cfg.learning.drift_delta, cfg.learning.drift_lambda, cfg.learning.min_samples)
         self.on_drift = on_drift
+        self.shadow_fn = shadow_fn or (lambda: False)
         self.pending: dict[tuple[str, str], Signal] = {}
         self.active: dict[str, Signal] = {}
         self.by_symbol: dict[str, set[str]] = defaultdict(set)
@@ -183,11 +184,14 @@ class SignalManager:
         self.active[sig.id] = sig
         self.portfolio.open(sig.id, sig.symbol, sig.d, p.risk.risk_multiplier, now_ms)
         self.pipeline.threshold.record_signal(now_ms)
-        msg_id = await self.tg.send(F.signal_message(sig))
-        if isinstance(msg_id, int):
-            sig.telegram_msg_id = msg_id
+        if self.shadow_fn():
+            sig.meta["shadow"] = True  # tracked and stored for calibration, not sent
+        else:
+            msg_id = await self.tg.send(F.signal_message(sig))
+            if isinstance(msg_id, int):
+                sig.telegram_msg_id = msg_id
         await self.db.save_signal(sig, [ev])
-        log.info("signal published", extra={"data": {"id": sig.id, "symbol": sig.symbol, "dir": sig.direction.value,
+        log.info("signal published" + (" (shadow)" if sig.meta.get("shadow") else ""), extra={"data": {"id": sig.id, "symbol": sig.symbol, "dir": sig.direction.value,
                                                      "strategy": p.setup.strategy, "score": round(p.score.total, 1),
                                                      "entry": p.entry.preferred, "stop": p.stop.price,
                                                      "tps": [t.price for t in p.targets]}})
