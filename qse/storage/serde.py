@@ -16,9 +16,7 @@ __all__ = ["to_jsonable", "from_jsonable"]
 
 @lru_cache(maxsize=None)
 def _hints(cls: type) -> dict[str, Any]:
-    import qse.models as M
-
-    return typing.get_type_hints(cls, vars(M))
+    return typing.get_type_hints(cls)  # resolved in the module that defines ``cls``
 
 
 def from_jsonable(tp: Any, data: Any) -> Any:

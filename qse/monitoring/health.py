@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import resource
 import time
@@ -103,4 +104,4 @@ class HealthMonitor:
 
     async def _http_health(self, request: web.Request) -> web.Response:
         snap = self.snapshot()
-        return web.json_response(snap, status=503 if self.degraded else 200, dumps=lambda o: __import__("json").dumps(o, default=str))
+        return web.json_response(snap, status=503 if self.degraded else 200, dumps=lambda o: json.dumps(o, default=str))

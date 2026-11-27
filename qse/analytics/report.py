@@ -11,7 +11,7 @@ from typing import Any
 
 import numpy as np
 
-from qse.analytics.performance import Trade, bootstrap_expectancy_ci, breakdown, fmt, summarize
+from qse.analytics.performance import TradeOutcome, bootstrap_expectancy_ci, breakdown, fmt, summarize
 
 KEYS = ("signals", "filled", "fill_rate", "win_rate", "loss_rate", "profit_factor", "expectancy_r", "net_r", "net_pnl_pct",
         "max_drawdown_r", "max_consecutive_losses", "tp1_hit_rate", "tp2_hit_rate", "tp3_hit_rate", "stop_hit_rate",
@@ -26,7 +26,7 @@ def _table(rows: dict[str, dict[str, Any]], cols: tuple[str, ...]) -> str:
     return head + body
 
 
-def write_report(out_dir: str, title: str, meta: dict[str, Any], full_trades: list[Trade], folds: list, records: list,
+def write_report(out_dir: str, title: str, meta: dict[str, Any], full_trades: list[TradeOutcome], folds: list, records: list,
                  account_risk_pct: float, model_info: dict[str, Any] | None = None) -> Path:
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)

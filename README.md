@@ -239,6 +239,23 @@ motor bunları **değiştirmez**, diske geri yazmaz ve loglarda maskeler (`safe_
 `logs/qse.log`. Telegram yalnızca geçerli sinyalleri alır; operasyon uyarıları için ayrı `TELEGRAM_ADMIN_CHAT_ID`
 kullanılabilir.
 
+### Tek dosya sürümü (`stp1.py`)
+
+Sistemin tamamı tek bir dosya olarak da gelir: [`stp1.py`](stp1.py) (~11.9k satır). Paketle aynı kod, aynı
+komutlar:
+
+```bash
+python stp1.py backtest --start 2026-10-01 --end 2026-11-25 --out reports/run1
+python stp1.py --config config/config.yaml live
+python stp1.py model list
+```
+
+`stp1.py` **otomatik üretilir**; doğruluk kaynağı `qse/` paketidir. Pakette değişiklik yaptıktan sonra
+`python tools/build_single_file.py` ile yeniden üretin (`--check` eski kalmışsa hata verir). Testler tek
+dosyanın güncel olduğunu, gerçek veride paketle **birebir aynı** planları ürettiğini, CLI'nin, kalıcılığın ve
+canlı uçtan uca akışın tek dosyadan çalıştığını doğrular (`tests/test_single_file.py`). Tek dosya `config/`,
+`models/` ve `.env` dosyalarını çalıştırıldığı dizinden okur.
+
 ## Backtest metodolojisi
 
 - **Veri:** data.binance.vision (gerçek Binance arşivi): 1m/5m/15m/1h/4h kline (yerel, yeniden
@@ -278,8 +295,8 @@ kullanılabilir.
 
 ```
 $ pytest -q
-.................................                                        [100%]
-33 passed in 20.89s          (Python 3.13, 4 vCPU)
+......................................                                   [100%]
+38 passed in 45.76s          (Python 3.13, 4 vCPU)
 ```
 
 Kapsam: indikatörlerin pandas referansıyla birebir doğrulanması; bar tamponu (boşluk/sıra/geçersiz bar

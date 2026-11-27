@@ -21,7 +21,7 @@ from qse.core.context import AnalysisContext
 from qse.core.pipeline import PipelineResult, SignalPipeline
 from qse.learning.drift import DriftMonitor
 from qse.models import SignalState, TradePlan
-from qse.notify import formatter as F
+from qse.notify.formatter import event_reply, signal_message, status_line
 from qse.notify.telegram import TelegramManager
 from qse.signals.lifecycle import SignalTracker
 from qse.signals.portfolio import PortfolioManager
@@ -187,7 +187,7 @@ class SignalManager:
         if self.shadow_fn():
             sig.meta["shadow"] = True  # tracked and stored for calibration, not sent
         else:
-            msg_id = await self.tg.send(F.signal_message(sig))
+            msg_id = await self.tg.send(signal_message(sig))
             if isinstance(msg_id, int):
                 sig.telegram_msg_id = msg_id
         await self.db.save_signal(sig, [ev])
@@ -215,7 +215,7 @@ class SignalManager:
     @staticmethod
     def _render(sig: Signal, evs: list[StateEvent]) -> tuple[str, str]:
         reason = evs[-1].reason
-        return F.signal_message(sig, F.status_line(sig, reason)), F.event_reply(sig, reason)
+        return signal_message(sig, status_line(sig, reason)), event_reply(sig, reason)
 
     async def _handle(self, sig: Signal, evs: list[StateEvent], texts: tuple[str, str] | None = None) -> None:
         for ev in evs:

@@ -11,7 +11,7 @@ import numpy as np
 
 
 @dataclass
-class Trade:
+class TradeOutcome:
     """Minimal outcome view used by the metrics (works for backtest results and live DB rows)."""
 
     id: str
@@ -54,7 +54,7 @@ def max_consecutive_losses(rs: Iterable[float]) -> int:
     return best
 
 
-def summarize(trades: list[Trade], account_risk_pct: float = 1.0) -> dict[str, Any]:
+def summarize(trades: list[TradeOutcome], account_risk_pct: float = 1.0) -> dict[str, Any]:
     published = len(trades)
     filled = [t for t in trades if t.filled and t.close_ts is not None]
     filled.sort(key=lambda t: t.close_ts or 0)
@@ -106,8 +106,8 @@ def summarize(trades: list[Trade], account_risk_pct: float = 1.0) -> dict[str, A
     return out
 
 
-def breakdown(trades: list[Trade], key: str, account_risk_pct: float = 1.0) -> dict[str, dict[str, Any]]:
-    groups: dict[str, list[Trade]] = defaultdict(list)
+def breakdown(trades: list[TradeOutcome], key: str, account_risk_pct: float = 1.0) -> dict[str, dict[str, Any]]:
+    groups: dict[str, list[TradeOutcome]] = defaultdict(list)
     for t in trades:
         groups[str(getattr(t, key))].append(t)
     return {k: summarize(v, account_risk_pct) for k, v in sorted(groups.items())}

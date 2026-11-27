@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-from qse.analytics.performance import Trade, summarize
+from qse.analytics.performance import TradeOutcome, summarize
 from qse.backtest.engine import CandidateRecord, PortfolioSimulator, TradeResult
 from qse.config import AppConfig
 from qse.learning.model import CalibratedModel, auc, brier, train_model
@@ -23,11 +23,11 @@ from qse.utils.timeutil import DAY_MS, date_str
 log = logging.getLogger(__name__)
 
 
-def to_trades(results: list[TradeResult]) -> list[Trade]:
+def to_trades(results: list[TradeResult]) -> list[TradeOutcome]:
     out = []
     for tr in results:
         r = tr.rec
-        out.append(Trade(r.id, r.symbol, r.direction, r.strategy, r.regime, r.published_ts or 0, r.fill_ts, r.close_ts, r.state,
+        out.append(TradeOutcome(r.id, r.symbol, r.direction, r.strategy, r.regime, r.published_ts or 0, r.fill_ts, r.close_ts, r.state,
                          r.tp_hit, len(r.targets), tr.r if r.filled else 0.0, r.mae_r, r.mfe_r, list(r.exits)))
     return out
 
@@ -40,9 +40,9 @@ class FoldResult:
     is_metrics: dict[str, Any]
     oos_metrics: dict[str, Any]
     model_metrics: dict[str, Any] = field(default_factory=dict)
-    oos_trades: list[Trade] = field(default_factory=list)
+    oos_trades: list[TradeOutcome] = field(default_factory=list)
     policy_metrics: dict[str, Any] = field(default_factory=dict)
-    policy_trades: list[Trade] = field(default_factory=list)
+    policy_trades: list[TradeOutcome] = field(default_factory=list)
 
 
 def objective(m: dict[str, Any], min_trades: int) -> float:

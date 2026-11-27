@@ -42,8 +42,20 @@ def calibrate_and_register(cfg: AppConfig, records: list[CandidateRecord], end_m
         m = summarize(to_trades(res), cfg.planning.risk.account_risk_pct)
         validation[name] = {k: m.get(k) for k in ("signals", "filled", "win_rate", "profit_factor", "expectancy_r", "net_r", "max_drawdown_r")}
     reg = ModelRegistry(cfg.learning.models_dir)
-    reg.save(model, validation, activate=ok)
-    return {"version": version, "activated": ok, **validation}
+    activate = ok
+    cur = reg.active_version()
+    if ok and cur:
+        try:
+            cur_n = reg.load(cur).n_train
+        except Exception:
+            cur_n = 0
+        if model.n_train < cur_n:
+            # never silently replace a model trained on more data (e.g. after a small test run)
+            activate = False
+            validation["not_activated_reason"] = (f"active model {cur} was trained on more trades ({cur_n} > {model.n_train}); "
+                                                  f"activate explicitly with: model activate {version}")
+    reg.save(model, validation, activate=activate)
+    return {"version": version, "activated": activate, **validation}
 
 
 def run(cfg: AppConfig, start: str, end: str, symbols: list[str] | None, out_dir: str, workers: int = 0,
