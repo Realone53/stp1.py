@@ -42,7 +42,7 @@ Usage:
   python stp1.py model     list | rollback | activate <version> | prior
   python stp1.py scan
 
-Requirements: numpy, pandas, pydantic>=2, PyYAML, aiohttp, websockets (orjson optional).
+Requirements: Python 3.11+, numpy, pandas, pydantic>=2, PyYAML, aiohttp, websockets (orjson optional).\nThe validated calibration model is embedded (used when no models/registry.json exists).
 The engine only produces signals; it never sends orders to the exchange.
 """
 '''
@@ -194,6 +194,35 @@ def merge_imports(nodes: list[ast.stmt]) -> tuple[list[str], list[str]]:
     return std, third
 
 
+DEP_CHECK = '''import importlib.util as _ilu
+import sys as _sys
+
+_missing = [m for m, mod in (("numpy", "numpy"), ("pandas", "pandas"), ("pydantic", "pydantic"), ("PyYAML", "yaml"),
+                              ("aiohttp", "aiohttp"), ("websockets", "websockets")) if _ilu.find_spec(mod) is None]
+if _missing:
+    _sys.stderr.write("Missing Python packages: " + ", ".join(_missing) + "\\nInstall with:\\n    "
+                      + _sys.executable + " -m pip install numpy pandas pydantic PyYAML aiohttp websockets orjson\\n")
+    raise SystemExit(1)
+if _sys.version_info < (3, 11):
+    _sys.stderr.write("Python 3.11 or newer is required\\n")
+    raise SystemExit(1)
+'''
+
+
+def active_model_json() -> str | None:
+    """JSON of the active validated model in models/ (embedded into the single file)."""
+    import json
+
+    reg = ROOT / "models" / "registry.json"
+    if not reg.is_file():
+        return None
+    active = json.loads(reg.read_text(encoding="utf-8")).get("active")
+    if not active:
+        return None
+    path = ROOT / "models" / f"calibration-{active}.json"
+    return json.dumps(json.loads(path.read_text(encoding="utf-8")), separators=(",", ":"))
+
+
 def build() -> str:
     paths = sorted(PKG.rglob("*.py"))
     srcs = {module_name(p): p.read_text(encoding="utf-8") for p in paths}
@@ -202,13 +231,20 @@ def build() -> str:
     order = toposort(trees)
     order.remove("main")
     order.append("main")
-    digest = hashlib.sha256("".join(srcs[m] for m in sorted(srcs)).encode()).hexdigest()[:16]
+    digest = hashlib.sha256(("".join(srcs[m] for m in sorted(srcs)) + (active_model_json() or "")).encode()).hexdigest()[:16]
     hoisted: list[ast.stmt] = []
     seen: dict[str, tuple[str, str]] = {}
     bodies = [transform(m, srcs[m], hoisted, seen) for m in order]
     stdlib, third = merge_imports(hoisted)
-    head = HEADER.format(digest=digest) + "\nfrom __future__ import annotations\n\n" + "\n".join(stdlib) + "\n\n" + "\n".join(third) + "\n\n"
+    head = (HEADER.format(digest=digest) + "\nfrom __future__ import annotations\n\n" + DEP_CHECK + "\n" + "\n".join(stdlib)
+            + "\n\n" + "\n".join(third) + "\n\n")
     body = "\n\n".join(b for b in bodies if b)
+    model_json = active_model_json()
+    marker = "EMBEDDED_MODEL_JSON: str | None = None"
+    if model_json is not None:
+        if body.count(marker) != 1:
+            raise SystemExit("embedded model marker not found")
+        body = body.replace(marker, f"EMBEDDED_MODEL_JSON: str | None = {model_json!r}")
     return head + body.rstrip() + "\n"
 
 

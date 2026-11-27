@@ -59,6 +59,10 @@ def setup_logging(level: str = "INFO", json_format: bool = True, file: str | Non
         root.removeHandler(h)
     root.setLevel(getattr(logging, level.upper(), logging.INFO))
     fmt: logging.Formatter = JsonFormatter() if json_format else TextFormatter()
+    try:  # Windows consoles (cp1254 etc.) cannot encode every symbol used in messages
+        sys.stdout.reconfigure(errors="backslashreplace")  # type: ignore[attr-defined]
+    except (AttributeError, ValueError):
+        pass
     sh = logging.StreamHandler(sys.stdout)
     sh.setFormatter(fmt)
     root.addHandler(sh)

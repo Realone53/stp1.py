@@ -12,6 +12,7 @@ import logging
 import time
 from pathlib import Path
 
+from qse.learning.embedded import EMBEDDED_MODEL_JSON
 from qse.learning.model import CalibratedModel
 from qse.planning.risk import PriorModel, ProbabilityModel
 
@@ -48,12 +49,20 @@ class ModelRegistry:
         return p
 
     def active_version(self) -> str | None:
+        if not self.path.is_file() and EMBEDDED_MODEL_JSON:
+            return "embedded:" + str(CalibratedModel.from_json(EMBEDDED_MODEL_JSON).version)
         return self._read().get("active")
 
     def load(self, version: str) -> CalibratedModel:
         return CalibratedModel.from_json((self.dir / f"calibration-{version}.json").read_text(encoding="utf-8"))
 
     def load_active(self) -> ProbabilityModel:
+        if not self.path.is_file() and EMBEDDED_MODEL_JSON:
+            try:
+                return CalibratedModel.from_json(EMBEDDED_MODEL_JSON)
+            except Exception:
+                log.exception("embedded model failed to load; falling back to prior")
+                return PriorModel()
         v = self.active_version()
         if not v:
             return PriorModel()

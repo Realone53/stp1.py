@@ -4,7 +4,7 @@
 
 GENERATED FILE — do not edit by hand. Source of truth: the ``qse/`` package.
 Rebuild with:  python tools/build_single_file.py
-Source digest: f605918ba87cf53f
+Source digest: 6317133cdcc1f0c7
 
 Usage:
   python stp1.py live      [--config config/config.yaml]
@@ -13,11 +13,25 @@ Usage:
   python stp1.py model     list | rollback | activate <version> | prior
   python stp1.py scan
 
-Requirements: numpy, pandas, pydantic>=2, PyYAML, aiohttp, websockets (orjson optional).
+Requirements: Python 3.11+, numpy, pandas, pydantic>=2, PyYAML, aiohttp, websockets (orjson optional).
+The validated calibration model is embedded (used when no models/registry.json exists).
 The engine only produces signals; it never sends orders to the exchange.
 """
 
 from __future__ import annotations
+
+import importlib.util as _ilu
+import sys as _sys
+
+_missing = [m for m, mod in (("numpy", "numpy"), ("pandas", "pandas"), ("pydantic", "pydantic"), ("PyYAML", "yaml"),
+                              ("aiohttp", "aiohttp"), ("websockets", "websockets")) if _ilu.find_spec(mod) is None]
+if _missing:
+    _sys.stderr.write("Missing Python packages: " + ", ".join(_missing) + "\nInstall with:\n    "
+                      + _sys.executable + " -m pip install numpy pandas pydantic PyYAML aiohttp websockets orjson\n")
+    raise SystemExit(1)
+if _sys.version_info < (3, 11):
+    _sys.stderr.write("Python 3.11 or newer is required\n")
+    raise SystemExit(1)
 
 from abc import ABC, abstractmethod
 from collections import defaultdict, deque
@@ -47,7 +61,6 @@ import math
 import os
 import random
 import re
-import resource
 import signal
 import sqlite3
 import sys
@@ -644,6 +657,10 @@ def setup_logging(level: str = "INFO", json_format: bool = True, file: str | Non
         root.removeHandler(h)
     root.setLevel(getattr(logging, level.upper(), logging.INFO))
     fmt: logging.Formatter = JsonFormatter() if json_format else TextFormatter()
+    try:  # Windows consoles (cp1254 etc.) cannot encode every symbol used in messages
+        sys.stdout.reconfigure(errors="backslashreplace")  # type: ignore[attr-defined]
+    except (AttributeError, ValueError):
+        pass
     sh = logging.StreamHandler(sys.stdout)
     sh.setFormatter(fmt)
     root.addHandler(sh)
@@ -9288,6 +9305,14 @@ def walk_forward(cfg: AppConfig, records: list[CandidateRecord], start_ms: int, 
 
 
 # ==================================================================================================
+# qse.learning.embedded
+# Calibration model embedded in the single-file build.
+# ==================================================================================================
+
+EMBEDDED_MODEL_JSON: str | None = '{"version":"20261127-000920","logistic":{"l2":25.0,"mu":[1.372378156598919,0.7262300266886971,0.8858656504904848,0.22117042814724758,0.14647413825508454,0.8514812164041811,0.09133555989926165,-0.06409051610720595,-0.18081711461113475,1.390528631896161,1.0525856218990592,-0.019047859536263496,1.822463631921212,0.3113269180167729,0.0,0.010074051798669322,0.953272469270327,0.11333308273502989,0.0393188738112243,0.0728865165582829,0.13434575047926925,0.16032026463180843,0.005074615644852084,0.03995789948502049,0.04646092545953464,0.028455437356689095,0.042062925233996164,0.2517385257301808,0.06604518287411194,0.0663083110927339,0.10446190279291809,0.10401082584670902,0.14979513588693005,0.21065293387963763,0.00672856444761869,0.010449949253843552,0.3475923767996091,0.23185355035146413,0.16268841859940608,0.10378528737360448,0.08713303010938615,0.41453971356613917],"sd":[0.590663416426473,0.5716159519938849,0.771383385577251,0.24078897435252902,0.5591256027575463,0.14577781615282026,0.08868307426337903,0.9979440894883784,0.5489820433313297,0.46752788933972667,0.46555605107704046,0.3496304871367262,0.6466001733243766,0.2309460399475014,1.0,0.09986273218286235,0.19694989491749082,0.31699951907348545,0.19435251470829265,0.2599501341839328,0.3410234153360192,0.36690281735108,0.07105535814354734,0.19586032205066742,0.21048113422581263,0.16627003771436047,0.20073274659299511,0.43401179752792823,0.248361061145289,0.24882025434589033,0.3058588132746788,0.30527458779504424,0.35687049913318086,0.4077723327145814,0.08175139673482738,0.10168946756886264,0.47620575006009974,0.4220159730874847,0.36908115239469086,0.3049818051923015,0.2820299012044067,0.49264240524206715],"w":[-0.04952062488575539,0.07246228255813933,0.0342329692998874,0.013235272754566879,0.01523227130987599,0.03112690788117414,0.010038504599399103,-0.08857938043137817,0.009879144958946283,-0.09175898220021238,-0.21719398115458396,0.1533985641460018,-0.0070545331813419,-0.024918366971037498,0.0,-0.04123053519175469,-0.006772070976590268,-0.07571544930266393,0.06029690844939927,0.017616689342077285,0.012014069778685072,-0.024726538207968052,0.014686145472325508,0.010338892273373304,0.043357346554743055,0.03878507491128064,0.044375078109058906,-0.03252571312247698,-0.0030423192653754394,0.012585991436568324,-0.04041861772592396,-0.014556278855819343,0.007981269863797068,-0.006234895261325697,0.01427940908299761,-0.0006440189022023908,0.025759179124846758,-0.010655717353471686,0.014077833051755768,-0.014157097535084465,-0.018207671176408508,0.017769044756126888],"b":-0.15144257435702219},"next_lift":{"*":[0.9671741214783565,0.8983735514512509],"breakout_retest":[0.9454698454593035,0.9635846671505782],"compression_breakout":[0.9780976890856029,1.0104649044455645],"demand_supply_reaction":[0.956499712537396,0.9764482723425423],"flag_continuation":[1.0063537032653764,1.0326593502806332],"fvg_continuation":[0.9054745105207712,0.8762244352454895],"liquidity_sweep_reclaim":[1.0157534489321618,0.9508731893369942],"orderflow_absorption":[1.0485777231175064,0.9583316106571864],"pattern_breakout":[1.0528647456187696,0.8337211600110132],"range_reversal":[1.0086810636856347,0.8555938585250008],"structure_shift_retrace":[1.0742329976700893,0.8293881212314256],"trend_pullback":[0.9015410185818694,0.7247227392478288],"vwap_reclaim":[0.9004863523209516,0.995703801444425]},"n_train":26603,"meta":{"positives":10412,"base_rate":0.39138443032740666,"validation":{"train":{"n":26603,"brier_model":0.22803613697033664,"brier_prior":0.23090685191135674,"auc_model":0.6210810013758871,"auc_prior":0.6079607503331401,"mean_pred":0.39138443032740666,"base_rate":0.39138443032740666},"holdout":{"n":7832,"brier_model":0.22970998046640018,"brier_prior":0.23164430733609687,"auc_model":0.6159421054771422,"auc_prior":0.6135158954350189,"mean_pred":0.4002157015109411,"base_rate":0.3969611848825332},"split":"2026-11-14","passed":true,"holdout_policy_with_model":{"signals":18,"filled":12,"win_rate":0.5833333333333334,"profit_factor":1.2522102118310818,"expectancy_r":0.10317798103253285,"net_r":1.2381357723903943,"max_drawdown_r":1.9977173720002985},"holdout_policy_without_model":{"signals":419,"filled":285,"win_rate":0.3473684210526316,"profit_factor":0.7430676316345934,"expectancy_r":-0.12954879001046093,"net_r":-36.921405152981364,"max_drawdown_r":53.49472372711996}}},"features":["g_structure","g_liquidity","g_order_flow","g_volume","g_mtf","g_entry","g_momentum","dir","dir_x_mtf","stop_atr","rr1","log_rr1","n_targets","micro","market","required_conf","regime_fit","s_liquidity_sweep_reclaim","s_structure_shift_retrace","s_breakout_retest","s_trend_pullback","s_fvg_continuation","s_orderflow_absorption","s_range_reversal","s_compression_breakout","s_flag_continuation","s_vwap_reclaim","s_demand_supply_reaction","s_pattern_breakout","r_STRONG_BULLISH_TREND","r_WEAK_BULLISH_TREND","r_STRONG_BEARISH_TREND","r_WEAK_BEARISH_TREND","r_SIDEWAYS","r_ACCUMULATION","r_DISTRIBUTION","r_TRANSITIONAL","v_VOLATILITY_COMPRESSION","v_VOLATILITY_EXPANSION","v_HIGH_VOLATILITY","v_LOW_VOLATILITY","v_NORMAL_VOLATILITY"]}'
+
+
+# ==================================================================================================
 # qse.learning.registry
 # Model registry: versioning, validation-gated activation, rollback.
 # ==================================================================================================
@@ -9322,12 +9347,20 @@ class ModelRegistry:
         return p
 
     def active_version(self) -> str | None:
+        if not self.path.is_file() and EMBEDDED_MODEL_JSON:
+            return "embedded:" + str(CalibratedModel.from_json(EMBEDDED_MODEL_JSON).version)
         return self._read().get("active")
 
     def load(self, version: str) -> CalibratedModel:
         return CalibratedModel.from_json((self.dir / f"calibration-{version}.json").read_text(encoding="utf-8"))
 
     def load_active(self) -> ProbabilityModel:
+        if not self.path.is_file() and EMBEDDED_MODEL_JSON:
+            try:
+                return CalibratedModel.from_json(EMBEDDED_MODEL_JSON)
+            except Exception:
+                log.exception("embedded model failed to load; falling back to prior")
+                return PriorModel()
         v = self.active_version()
         if not v:
             return PriorModel()
@@ -10486,6 +10519,14 @@ class MarketDataEngine:
 # Health Monitoring: component status, data freshness, event-loop lag, degraded mode, /health endpoint.
 # ==================================================================================================
 
+def _max_rss_mb() -> float | None:
+    try:
+        import resource  # Unix only
+    except ImportError:  # Windows
+        return None
+    return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
+
+
 class HealthMonitor:
     def __init__(self, cfg: HealthConfig) -> None:
         self.cfg = cfg
@@ -10509,7 +10550,7 @@ class HealthMonitor:
     def snapshot(self) -> dict[str, Any]:
         out: dict[str, Any] = {"uptime_s": round(time.time() - self.started), "loop_lag_s": round(self.loop_lag_s, 3),
                                "degraded": self.degraded, "degraded_reason": self.degraded_reason,
-                               "max_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)}
+                               "max_rss_mb": _max_rss_mb()}
         for k, fn in self.providers.items():
             try:
                 out[k] = fn()

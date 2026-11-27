@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import resource
 import time
 from typing import Any, Callable
 
@@ -14,6 +13,14 @@ from aiohttp import web
 from qse.config import HealthConfig
 
 log = logging.getLogger(__name__)
+
+
+def _max_rss_mb() -> float | None:
+    try:
+        import resource  # Unix only
+    except ImportError:  # Windows
+        return None
+    return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
 
 
 class HealthMonitor:
@@ -39,7 +46,7 @@ class HealthMonitor:
     def snapshot(self) -> dict[str, Any]:
         out: dict[str, Any] = {"uptime_s": round(time.time() - self.started), "loop_lag_s": round(self.loop_lag_s, 3),
                                "degraded": self.degraded, "degraded_reason": self.degraded_reason,
-                               "max_rss_mb": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)}
+                               "max_rss_mb": _max_rss_mb()}
         for k, fn in self.providers.items():
             try:
                 out[k] = fn()

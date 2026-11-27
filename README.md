@@ -250,6 +250,17 @@ python stp1.py --config config/config.yaml live
 python stp1.py model list
 ```
 
+Doğrulanmış kalibrasyon modeli dosyanın **içine gömülüdür**; `stp1.py`'yi tek başına bir klasöre kopyalayıp
+çalıştırmanız yeterlidir (yanında `models/registry.json` varsa o kullanılır). Eksik kütüphane varsa dosya
+kurulum komutunu yazdırıp çıkar. Hızlı başlangıç:
+
+```bash
+pip install numpy pandas pydantic PyYAML aiohttp websockets orjson
+# stp1.py ile aynı klasöre .env:  TELEGRAM_BOT_TOKEN=...  ve  TELEGRAM_CHAT_ID=...
+python stp1.py scan      # Binance bağlantısını ve TOP-20 taramasını test eder
+python stp1.py live      # canlı motor (Ctrl+C ile güvenli kapanır)
+```
+
 `stp1.py` **otomatik üretilir**; doğruluk kaynağı `qse/` paketidir. Pakette değişiklik yaptıktan sonra
 `python tools/build_single_file.py` ile yeniden üretin (`--check` eski kalmışsa hata verir). Testler tek
 dosyanın güncel olduğunu, gerçek veride paketle **birebir aynı** planları ürettiğini, CLI'nin, kalıcılığın ve
@@ -295,8 +306,8 @@ canlı uçtan uca akışın tek dosyadan çalıştığını doğrular (`tests/te
 
 ```
 $ pytest -q
-......................................                                   [100%]
-38 passed in 45.76s          (Python 3.13, 4 vCPU)
+.......................................                                  [100%]
+39 passed in 46.53s          (Python 3.13, 4 vCPU)
 ```
 
 Kapsam: indikatörlerin pandas referansıyla birebir doğrulanması; bar tamponu (boşluk/sıra/geçersiz bar

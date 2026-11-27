@@ -123,3 +123,19 @@ def test_single_file_live_engine(stp1, fixture_data, tmp_path):
         import qse.config
 
         e2e.AppConfig = qse.config.AppConfig
+
+
+def test_single_file_is_self_contained(tmp_path):
+    """Copied alone into an empty directory, stp1.py runs and uses its embedded validated model."""
+    import shutil
+
+    shutil.copy(SINGLE, tmp_path / "stp1.py")
+    code = ("import importlib.util,sys;s=importlib.util.spec_from_file_location('stp1','stp1.py');m=importlib.util.module_from_spec(s);"
+            "sys.modules['stp1']=m;s.loader.exec_module(m);r=m.ModelRegistry('models');x=r.load_active();"
+            "print(type(x).__name__, getattr(x,'n_train',0), r.active_version())")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    name, n, ver = r.stdout.split()
+    assert name == "CalibratedModel" and int(n) > 1000 and ver.startswith("embedded:")
+    r = subprocess.run([sys.executable, "stp1.py", "--help"], capture_output=True, text=True, cwd=tmp_path)
+    assert r.returncode == 0
