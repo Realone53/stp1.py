@@ -142,7 +142,7 @@ def run_menu(config_path: str | None, run_command) -> int:
         print(f" Model    : {model_status(cfg)}")
         print("-" * 56)
         print(" 1) Canlı sinyal motorunu başlat")
-        print(" 2) Binance bağlantı testi + TOP-20 tarama")
+        print(f" 2) Binance bağlantı testi + TOP-{cfg.scanner.top_n} tarama")
         print(" 3) Telegram ayarları (token / chat id)")
         print(" 4) Telegram test mesajı gönder")
         print(" 5) Backtest (geçmiş veriyle test)")

@@ -192,7 +192,8 @@ class ScannerConfig(_Base):
     stage2_candidates: int = 60
     min_quote_volume_24h: float = 30_000_000.0
     max_spread_bps: float = 6.0
-    min_book_depth_usd: float = 75_000.0  # sum of top-20 levels per side, USDT
+    min_book_depth_usd: float = 75_000.0  # min(bid, ask) notional within +-depth_band_pct of mid, USDT
+    depth_band_pct: float = 0.5
     min_listing_age_days: float = 3.0
     exclude_symbols: list[str] = Field(
         default_factory=lambda: ["USDCUSDT", "BTCDOMUSDT", "FDUSDUSDT", "TUSDUSDT", "USDPUSDT", "DEFIUSDT"]

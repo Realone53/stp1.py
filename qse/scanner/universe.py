@@ -41,6 +41,36 @@ class ScanRow:
     depth_usd: float = float("nan")
 
 
+def book_quality(bt: dict | None, depth: dict, band_pct: float) -> tuple[float, float]:
+    """(spread in bps, min(bid, ask) notional within +-band_pct of mid).
+
+    * Spread: the smaller of two independent snapshots (bulk bookTicker and the depth snapshot), so a
+      momentary widening in one sample does not exclude an otherwise liquid market.
+    * Depth: notional inside a *price band* rather than "top N levels" — with a tiny tick size
+      (e.g. 1000PEPE) N levels cover only a sliver of the price and would understate liquidity.
+      If the snapshot does not reach the band edge the value is a lower bound.
+    """
+    bids = [(float(p), float(q)) for p, q in depth.get("bids", [])]
+    asks = [(float(p), float(q)) for p, q in depth.get("asks", [])]
+    spreads = []
+    if bids and asks:
+        b, a = bids[0][0], asks[0][0]
+        if a > b > 0:
+            spreads.append((a - b) / ((a + b) / 2) * 1e4)
+    if bt:
+        b, a = float(bt["bidPrice"]), float(bt["askPrice"])
+        if a > b > 0:
+            spreads.append((a - b) / ((a + b) / 2) * 1e4)
+    spread = min(spreads) if spreads else float("nan")
+    if not (bids and asks):
+        return spread, 0.0
+    mid = (bids[0][0] + asks[0][0]) / 2
+    lo, hi = mid * (1 - band_pct / 100), mid * (1 + band_pct / 100)
+    bd = sum(p * q for p, q in bids if p >= lo)
+    ad = sum(p * q for p, q in asks if p <= hi)
+    return spread, min(bd, ad)
+
+
 class Scanner:
     def __init__(self, cfg: AppConfig, rest: BinanceRest) -> None:
         self.cfg = cfg
@@ -101,7 +131,7 @@ class Scanner:
             async with sem:
                 try:
                     kl = await self.rest.klines(r.symbol, "15m", limit=99)
-                    dp = await self.rest.depth(r.symbol, 20)
+                    dp = await self.rest.depth(r.symbol, 100)
                 except Exception as e:
                     r.excluded = f"stage2 data error: {e!r}"[:120]
                     return
@@ -131,14 +161,7 @@ class Scanner:
             bbw_pct = float((bbw < bbw[-1]).mean() * 100)
             vol_trend = float(np.polyfit(np.arange(12), v[-12:], 1)[0] * 12 / max(v[-12:].mean(), 1e-9))
             prep = clamp((40 - bbw_pct) / 40, 0, 1) * clamp(vol_trend, 0, 1.5) / 1.5
-            bt = bts.get(r.symbol)
-            if bt:
-                bid, ask = float(bt["bidPrice"]), float(bt["askPrice"])
-                mid = 0.5 * (bid + ask)
-                r.spread_bps = (ask - bid) / mid * 1e4 if mid > 0 else float("nan")
-            bd = sum(float(p) * float(q) for p, q in dp.get("bids", []))
-            ad = sum(float(p) * float(q) for p, q in dp.get("asks", []))
-            r.depth_usd = min(bd, ad)
+            r.spread_bps, r.depth_usd = book_quality(bts.get(r.symbol), dp, sc.depth_band_pct)
             r.components.update(rvol=r.rvol, atr_pct=r.atr_pct, mom=abs(r.roc_1h) + 0.5 * abs(roc4), anomaly=vz, expansion=exp_, prep=prep)
             if math.isfinite(r.spread_bps) and r.spread_bps > sc.max_spread_bps:
                 r.excluded = f"spread {r.spread_bps:.1f} bps"

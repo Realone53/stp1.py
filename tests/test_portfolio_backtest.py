@@ -49,3 +49,16 @@ def test_daily_loss_limit_and_consecutive_loss_throttle():
     assert not dec.ok and any("daily loss" in r for r in dec.reasons)
     dec2 = pm.check("S0USDT", 1, t + 10)
     assert any("cooldown" in r for r in dec2.reasons)
+
+
+def test_scanner_book_quality_uses_price_band_and_min_spread():
+    from qse.scanner.universe import book_quality
+
+    mid, tick = 0.0057, 1e-7  # tiny tick: 100 levels span only ~0.18% of price
+    dp = {"bids": [[f"{mid - tick * (i + 1):.7f}", "30000000"] for i in range(100)],
+          "asks": [[f"{mid + tick * (i + 1):.7f}", "30000000"] for i in range(100)]}
+    spread, depth = book_quality({"bidPrice": "0.0056995", "askPrice": "0.0057005"}, dp, 0.5)
+    assert depth > 1_000_000 and spread < 1.0
+    far = {"bids": [["100.0", "1"], ["95.0", "1000"]], "asks": [["100.1", "1"], ["105.0", "1000"]]}
+    _, d2 = book_quality(None, far, 0.5)  # levels outside +-0.5% do not count as near-touch depth
+    assert d2 == 100.0

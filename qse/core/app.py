@@ -293,7 +293,10 @@ async def run_scan_once(cfg: AppConfig) -> int:
         print(f"{'symbol':16s} {'score':>6s} {'ATR%15m':>8s} {'RVOL':>6s} {'spread':>7s}  excluded")
         for r in sorted(sc.last_rows, key=lambda r: -r.score)[:40]:
             print(f"{r.symbol:16s} {r.score:6.3f} {r.atr_pct:8.3f} {r.rvol:6.2f} {r.spread_bps:7.2f}  {r.excluded}")
-        print("TOP:", ", ".join(top))
+        print(f"TOP ({len(top)}/{cfg.scanner.top_n}):", ", ".join(top))
+        if len(top) < cfg.scanner.top_n:
+            print(f"Only {len(top)} symbols passed the liquidity / spread / depth / volatility filters right now "
+                  "(reasons in the last column above).")
         return 0
     finally:
         await rest.close()

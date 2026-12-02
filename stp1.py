@@ -4,7 +4,7 @@
 
 GENERATED FILE — do not edit by hand. Source of truth: the ``qse/`` package.
 Rebuild with:  python tools/build_single_file.py
-Source digest: 8a45f3a3db6ce7cf
+Source digest: cd36298d01d70421
 
 Usage:
   python stp1.py                       (interactive menu: Telegram setup, live engine, scan, backtest)
@@ -254,7 +254,8 @@ class ScannerConfig(_Base):
     stage2_candidates: int = 60
     min_quote_volume_24h: float = 30_000_000.0
     max_spread_bps: float = 6.0
-    min_book_depth_usd: float = 75_000.0  # sum of top-20 levels per side, USDT
+    min_book_depth_usd: float = 75_000.0  # min(bid, ask) notional within +-depth_band_pct of mid, USDT
+    depth_band_pct: float = 0.5
     min_listing_age_days: float = 3.0
     exclude_symbols: list[str] = Field(
         default_factory=lambda: ["USDCUSDT", "BTCDOMUSDT", "FDUSDUSDT", "TUSDUSDT", "USDPUSDT", "DEFIUSDT"]
@@ -1045,7 +1046,7 @@ def run_menu(config_path: str | None, run_command) -> int:
         print(f" Model    : {model_status(cfg)}")
         print("-" * 56)
         print(" 1) Canlı sinyal motorunu başlat")
-        print(" 2) Binance bağlantı testi + TOP-20 tarama")
+        print(f" 2) Binance bağlantı testi + TOP-{cfg.scanner.top_n} tarama")
         print(" 3) Telegram ayarları (token / chat id)")
         print(" 4) Telegram test mesajı gönder")
         print(" 5) Backtest (geçmiş veriyle test)")
@@ -11525,6 +11526,36 @@ class ScanRow:
     depth_usd: float = float("nan")
 
 
+def book_quality(bt: dict | None, depth: dict, band_pct: float) -> tuple[float, float]:
+    """(spread in bps, min(bid, ask) notional within +-band_pct of mid).
+
+    * Spread: the smaller of two independent snapshots (bulk bookTicker and the depth snapshot), so a
+      momentary widening in one sample does not exclude an otherwise liquid market.
+    * Depth: notional inside a *price band* rather than "top N levels" — with a tiny tick size
+      (e.g. 1000PEPE) N levels cover only a sliver of the price and would understate liquidity.
+      If the snapshot does not reach the band edge the value is a lower bound.
+    """
+    bids = [(float(p), float(q)) for p, q in depth.get("bids", [])]
+    asks = [(float(p), float(q)) for p, q in depth.get("asks", [])]
+    spreads = []
+    if bids and asks:
+        b, a = bids[0][0], asks[0][0]
+        if a > b > 0:
+            spreads.append((a - b) / ((a + b) / 2) * 1e4)
+    if bt:
+        b, a = float(bt["bidPrice"]), float(bt["askPrice"])
+        if a > b > 0:
+            spreads.append((a - b) / ((a + b) / 2) * 1e4)
+    spread = min(spreads) if spreads else float("nan")
+    if not (bids and asks):
+        return spread, 0.0
+    mid = (bids[0][0] + asks[0][0]) / 2
+    lo, hi = mid * (1 - band_pct / 100), mid * (1 + band_pct / 100)
+    bd = sum(p * q for p, q in bids if p >= lo)
+    ad = sum(p * q for p, q in asks if p <= hi)
+    return spread, min(bd, ad)
+
+
 class Scanner:
     def __init__(self, cfg: AppConfig, rest: BinanceRest) -> None:
         self.cfg = cfg
@@ -11585,7 +11616,7 @@ class Scanner:
             async with sem:
                 try:
                     kl = await self.rest.klines(r.symbol, "15m", limit=99)
-                    dp = await self.rest.depth(r.symbol, 20)
+                    dp = await self.rest.depth(r.symbol, 100)
                 except Exception as e:
                     r.excluded = f"stage2 data error: {e!r}"[:120]
                     return
@@ -11615,14 +11646,7 @@ class Scanner:
             bbw_pct = float((bbw < bbw[-1]).mean() * 100)
             vol_trend = float(np.polyfit(np.arange(12), v[-12:], 1)[0] * 12 / max(v[-12:].mean(), 1e-9))
             prep = clamp((40 - bbw_pct) / 40, 0, 1) * clamp(vol_trend, 0, 1.5) / 1.5
-            bt = bts.get(r.symbol)
-            if bt:
-                bid, ask = float(bt["bidPrice"]), float(bt["askPrice"])
-                mid = 0.5 * (bid + ask)
-                r.spread_bps = (ask - bid) / mid * 1e4 if mid > 0 else float("nan")
-            bd = sum(float(p) * float(q) for p, q in dp.get("bids", []))
-            ad = sum(float(p) * float(q) for p, q in dp.get("asks", []))
-            r.depth_usd = min(bd, ad)
+            r.spread_bps, r.depth_usd = book_quality(bts.get(r.symbol), dp, sc.depth_band_pct)
             r.components.update(rvol=r.rvol, atr_pct=r.atr_pct, mom=abs(r.roc_1h) + 0.5 * abs(roc4), anomaly=vz, expansion=exp_, prep=prep)
             if math.isfinite(r.spread_bps) and r.spread_bps > sc.max_spread_bps:
                 r.excluded = f"spread {r.spread_bps:.1f} bps"
@@ -12578,7 +12602,10 @@ async def run_scan_once(cfg: AppConfig) -> int:
         print(f"{'symbol':16s} {'score':>6s} {'ATR%15m':>8s} {'RVOL':>6s} {'spread':>7s}  excluded")
         for r in sorted(sc.last_rows, key=lambda r: -r.score)[:40]:
             print(f"{r.symbol:16s} {r.score:6.3f} {r.atr_pct:8.3f} {r.rvol:6.2f} {r.spread_bps:7.2f}  {r.excluded}")
-        print("TOP:", ", ".join(top))
+        print(f"TOP ({len(top)}/{cfg.scanner.top_n}):", ", ".join(top))
+        if len(top) < cfg.scanner.top_n:
+            print(f"Only {len(top)} symbols passed the liquidity / spread / depth / volatility filters right now "
+                  "(reasons in the last column above).")
         return 0
     finally:
         await rest.close()
