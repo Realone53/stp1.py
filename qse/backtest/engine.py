@@ -18,6 +18,7 @@ import concurrent.futures as cf
 import logging
 import math
 import os
+import sys
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -43,6 +44,10 @@ log = logging.getLogger(__name__)
 
 TFS = (Timeframe.M1, Timeframe.M5, Timeframe.M15, Timeframe.H1, Timeframe.H4)
 WARMUP_DAYS = {Timeframe.M1: 2, Timeframe.M5: 5, Timeframe.M15: 8, Timeframe.H1: 14, Timeframe.H4: 45}
+
+
+def is_android() -> bool:
+    return hasattr(sys, "getandroidapilevel") or "ANDROID_ROOT" in os.environ
 
 
 # ---------------------------------------------------------------------------
@@ -504,23 +509,42 @@ def run_phase1(cfg: AppConfig, start_ms: int, end_ms: int, symbols: list[str] | 
             days_by_sym.setdefault(s, []).append(day)
     jobs = [{"cfg": cfg.model_dump(), "symbol": s, "start": start_ms, "end": end_ms, "active_days": days}
             for s, days in days_by_sym.items()]
-    n_workers = workers or bc.workers or (os.cpu_count() or 2)
+    n_workers = workers or bc.workers or (1 if is_android() else (os.cpu_count() or 2))
     records: list[CandidateRecord] = []
     stats: dict[str, Any] = {"symbols": {}, "pool": pool, "daily_top": {k: sorted(v) for k, v in tops.items()}}
-    with cf.ProcessPoolExecutor(n_workers) as ex:
-        futs = {ex.submit(simulate_symbol, j): j["symbol"] for j in jobs}
-        for fut in cf.as_completed(futs):
-            sym = futs[fut]
+    def collect(sym: str, res: dict[str, Any] | None, err: Exception | None) -> None:
+        if err is not None:
+            log.error("symbol simulation failed: %s (%r)", sym, err)
+            stats["symbols"][sym] = {"error": repr(err)}
+            return
+        assert res is not None
+        records.extend(CandidateRecord(**r) for r in res["records"])
+        stats["symbols"][sym] = {k: res.get(k) for k in ("evals", "errors", "seconds", "tick")} | {"records": len(res["records"])}
+        if progress:
+            log.info("symbol done", extra={"data": {"symbol": sym, **stats["symbols"][sym]}})
+
+    pool = None
+    if n_workers > 1 and len(jobs) > 1:
+        try:
+            pool = cf.ProcessPoolExecutor(n_workers)
+        except (ImportError, OSError, NotImplementedError) as e:
+            # e.g. Android: no working sem_open -> multiprocessing is unavailable
+            log.warning("process pool unavailable (%r): running symbols sequentially", e)
+    if pool is None:
+        for j in jobs:
             try:
-                res = fut.result()
+                collect(j["symbol"], simulate_symbol(j), None)
             except Exception as e:
-                log.exception("symbol simulation failed: %s", sym)
-                stats["symbols"][sym] = {"error": repr(e)}
-                continue
-            records.extend(CandidateRecord(**r) for r in res["records"])
-            stats["symbols"][sym] = {k: res.get(k) for k in ("evals", "errors", "seconds", "tick")} | {"records": len(res["records"])}
-            if progress:
-                log.info("symbol done", extra={"data": {"symbol": sym, **stats["symbols"][sym]}})
+                log.exception("symbol simulation failed: %s", j["symbol"])
+                collect(j["symbol"], None, e)
+    else:
+        with pool as ex:
+            futs = {ex.submit(simulate_symbol, j): j["symbol"] for j in jobs}
+            for fut in cf.as_completed(futs):
+                try:
+                    collect(futs[fut], fut.result(), None)
+                except Exception as e:
+                    collect(futs[fut], None, e)
     stats["elapsed_s"] = time.time() - t0
     return records, stats
 

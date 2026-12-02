@@ -23,9 +23,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable
 
-import websockets
-
 from qse.config import BinanceConfig
+from qse.exchange.wsclient import ws_connect
 
 try:
     import orjson
@@ -164,8 +163,8 @@ class WSManager:
             initial = sorted(c.streams)[:50]  # keep the URL short; the rest is subscribed in-band
             url = f"{c.url_base}/stream?streams=" + "/".join(initial)
             try:
-                async with websockets.connect(url, open_timeout=self.cfg.ws_open_timeout_s, ping_interval=self.cfg.ws_ping_interval_s,
-                                              ping_timeout=self.cfg.ws_ping_interval_s, max_size=2**24, close_timeout=5) as ws:
+                async with ws_connect(url, self.cfg.ws_client, open_timeout=self.cfg.ws_open_timeout_s,
+                                      ping_interval=self.cfg.ws_ping_interval_s, max_size=2**24) as ws:
                     c.ws = ws
                     first = c.stats.connects > 0
                     c.stats.connects += 1

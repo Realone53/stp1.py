@@ -7,6 +7,7 @@ correlation with BTC; uncorrelated alts are not auto-rejected.
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
@@ -14,7 +15,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
-import yaml
 
 from qse.config import MarketRiskConfig
 from qse.data.bars import BarView
@@ -53,7 +53,17 @@ class EventCalendar:
             return
         self._mtime = st.st_mtime
         try:
-            data = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
+            text = self.path.read_text(encoding="utf-8")
+            if self.path.suffix.lower() == ".json":
+                data = json.loads(text) or {}
+            else:
+                try:
+                    import yaml
+                except ImportError:
+                    log.warning("PyYAML not installed: cannot read %s (use a .json calendar or pip install PyYAML)", self.path)
+                    self.events = []
+                    return
+                data = yaml.safe_load(text) or {}
             evs = []
             for e in data.get("events", []) or []:
                 evs.append(EconomicEvent(str(e["name"]), parse_date(str(e["time"])), str(e.get("impact", "high")).lower(),

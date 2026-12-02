@@ -30,7 +30,7 @@ def test_cli_runs(tmp_path):
     r = subprocess.run([sys.executable, str(SINGLE), "--help"], capture_output=True, text=True, cwd=tmp_path)
     assert r.returncode == 0 and "backtest" in r.stdout and "live" in r.stdout
     r = subprocess.run([sys.executable, str(SINGLE), "model", "list"], capture_output=True, text=True, cwd=tmp_path)
-    assert r.returncode == 0 and '"active"' in r.stdout
+    assert r.returncode == 0 and "active model" in r.stdout
 
 
 def _plans(ns, data, n_max=400):
@@ -117,7 +117,7 @@ def test_single_file_live_engine(stp1, fixture_data, tmp_path):
     try:
         e2e.LiveApp = stp1.LiveApp
         e2e.AppConfig = stp1.AppConfig
-        e2e.test_live_engine_end_to_end(fixture_data, tmp_path)
+        e2e.run_live_e2e(fixture_data, tmp_path, "builtin")
     finally:
         e2e.LiveApp = e2e_app
         import qse.config
@@ -139,3 +139,9 @@ def test_single_file_is_self_contained(tmp_path):
     assert name == "CalibratedModel" and int(n) > 1000 and ver.startswith("embedded:")
     r = subprocess.run([sys.executable, "stp1.py", "--help"], capture_output=True, text=True, cwd=tmp_path)
     assert r.returncode == 0
+    # writing a (smaller, non-activated) model must keep the embedded model active, not fall back to the prior
+    code2 = code.replace("x=r.load_active();", "e=r.load_active();e.version='tiny';r.save(e,{},activate=False);x=r.load_active();")
+    r = subprocess.run([sys.executable, "-c", code2], capture_output=True, text=True, cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    name, n, ver = r.stdout.split()
+    assert name == "CalibratedModel" and not ver.startswith("embedded:") and ver != "tiny" and ver != "None"

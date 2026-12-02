@@ -36,13 +36,14 @@ Rebuild with:  python tools/build_single_file.py
 Source digest: {digest}
 
 Usage:
+  python stp1.py                       (interactive menu: Telegram setup, live engine, scan, backtest)
   python stp1.py live      [--config config/config.yaml]
   python stp1.py backtest  --start 2026-10-01 --end 2026-11-25 [--symbols BTCUSDT,ETHUSDT] [--out reports/run1]
   python stp1.py report    --records reports/run1/records.jsonl.gz --start ... --end ... --out reports/run1b
   python stp1.py model     list | rollback | activate <version> | prior
   python stp1.py scan
 
-Requirements: Python 3.11+, numpy, pandas, pydantic>=2, PyYAML, aiohttp, websockets (orjson optional).\nThe validated calibration model is embedded (used when no models/registry.json exists).
+Requirements: Python 3.11+ and numpy. Optional: websockets, PyYAML, certifi, orjson.\nRuns on Android (Pydroid 3): press Run without arguments to get the interactive menu.\nThe validated calibration model is embedded (used when no models/registry.json exists).
 The engine only produces signals; it never sends orders to the exchange.
 """
 '''
@@ -197,14 +198,13 @@ def merge_imports(nodes: list[ast.stmt]) -> tuple[list[str], list[str]]:
 DEP_CHECK = '''import importlib.util as _ilu
 import sys as _sys
 
-_missing = [m for m, mod in (("numpy", "numpy"), ("pandas", "pandas"), ("pydantic", "pydantic"), ("PyYAML", "yaml"),
-                              ("aiohttp", "aiohttp"), ("websockets", "websockets")) if _ilu.find_spec(mod) is None]
-if _missing:
-    _sys.stderr.write("Missing Python packages: " + ", ".join(_missing) + "\\nInstall with:\\n    "
-                      + _sys.executable + " -m pip install numpy pandas pydantic PyYAML aiohttp websockets orjson\\n")
-    raise SystemExit(1)
 if _sys.version_info < (3, 11):
     _sys.stderr.write("Python 3.11 or newer is required\\n")
+    raise SystemExit(1)
+if _ilu.find_spec("numpy") is None:
+    _sys.stderr.write("The only required package is missing: numpy\\nInstall with:\\n    " + _sys.executable
+                      + " -m pip install numpy\\n(Pydroid 3: menu -> Pip -> numpy)\\n"
+                      "Optional: websockets (faster WebSocket), PyYAML (YAML config), certifi (TLS certificates), orjson\\n")
     raise SystemExit(1)
 '''
 

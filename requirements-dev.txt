@@ -1,0 +1,7 @@
+-r requirements.txt
+websockets>=12.0
+PyYAML>=6.0
+pytest>=8.0
+pytest-timeout>=2.3
+aiohttp>=3.9   # test-only: local fake Binance / Telegram server
+pandas>=2.0    # test-only: indicator reference implementation

@@ -35,7 +35,19 @@ class ModelRegistry:
         tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
         tmp.replace(self.path)
 
+    def _materialize_embedded(self) -> None:
+        """Before the first write, persist the embedded model as an ordinary, active version so that
+        creating models/registry.json (e.g. by a quick backtest) never silently drops it."""
+        if self.path.is_file() or not EMBEDDED_MODEL_JSON:
+            return
+        m = CalibratedModel.from_json(EMBEDDED_MODEL_JSON)
+        (self.dir / f"calibration-{m.version}.json").write_text(EMBEDDED_MODEL_JSON, encoding="utf-8")
+        self._write({"active": m.version, "history": [{"version": m.version, "created": int(time.time()), "source": "embedded",
+                                                       "activated": True, "previous_active": None,
+                                                       "validation": m.meta.get("validation", {})}]})
+
     def save(self, model: CalibratedModel, validation: dict, activate: bool) -> Path:
+        self._materialize_embedded()
         p = self.dir / f"calibration-{model.version}.json"
         model.meta["validation"] = validation
         p.write_text(model.to_json(), encoding="utf-8")
@@ -74,6 +86,7 @@ class ModelRegistry:
 
     def rollback(self, reason: str) -> str | None:
         """Re-activate the previously active version (or the prior if none)."""
+        self._materialize_embedded()
         reg = self._read()
         cur = reg.get("active")
         prev = None
@@ -88,6 +101,7 @@ class ModelRegistry:
         return prev
 
     def set_active(self, version: str | None) -> None:
+        self._materialize_embedded()
         reg = self._read()
         if version is not None and not (self.dir / f"calibration-{version}.json").is_file():
             raise FileNotFoundError(version)

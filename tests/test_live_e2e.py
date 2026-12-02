@@ -39,7 +39,12 @@ async def _wait(cond, timeout):
 
 
 @pytest.mark.timeout(120)
-def test_live_engine_end_to_end(fixture_data, tmp_path):
+@pytest.mark.parametrize("ws_client", ["auto", "builtin"])
+def test_live_engine_end_to_end(fixture_data, tmp_path, ws_client):
+    run_live_e2e(fixture_data, tmp_path, ws_client)
+
+
+def run_live_e2e(fixture_data, tmp_path, ws_client="auto"):
     async def run():
         start = int(fixture_data["start"][0]) + 6 * 3_600_000
         fx = FakeBinance(fixture_data, ["BTCUSDT", "ETHUSDT"], start, speed_min_per_s=40)
@@ -49,6 +54,7 @@ def test_live_engine_end_to_end(fixture_data, tmp_path):
         cfg.binance.ws_public_url = f"ws://127.0.0.1:{port}/public"
         cfg.binance.ws_market_url = f"ws://127.0.0.1:{port}/market"
         cfg.binance.derivatives_poll_s = 5
+        cfg.binance.ws_client = ws_client
         cfg.binance.ws_stale_timeout_s = 10
         cfg.telegram.bot_token = "123456:TEST"
         cfg.telegram.chat_id = "1"

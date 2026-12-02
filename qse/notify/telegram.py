@@ -18,9 +18,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-import aiohttp
-
 from qse.config import TelegramConfig
+from qse.exchange.http import HttpClient, HttpError
 
 log = logging.getLogger(__name__)
 
@@ -38,7 +37,7 @@ class TelegramManager:
     def __init__(self, cfg: TelegramConfig) -> None:
         self.cfg = cfg
         self.q: asyncio.Queue[OutMsg] = asyncio.Queue()
-        self._session: aiohttp.ClientSession | None = None
+        self._http_client: HttpClient | None = None
         self._task: asyncio.Task | None = None
         self._last_sent: dict[str, float] = {}
         self._pause_until = 0.0
@@ -60,8 +59,8 @@ class TelegramManager:
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
-        if self._session is not None and not self._session.closed:
-            await self._session.close()
+        if self._http_client is not None:
+            await self._http_client.close()
 
     # ------------------------------------------------------------------ public API
     def send(self, text: str, chat_id: str | None = None, reply_to: int | None = None) -> asyncio.Future:
@@ -91,10 +90,10 @@ class TelegramManager:
         return fut
 
     # ------------------------------------------------------------------ worker
-    async def _http(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.cfg.timeout_s), trust_env=True)
-        return self._session
+    def _http(self) -> HttpClient:
+        if self._http_client is None:
+            self._http_client = HttpClient(self.cfg.timeout_s, max_workers=2)
+        return self._http_client
 
     async def _worker(self) -> None:
         while True:
@@ -127,10 +126,9 @@ class TelegramManager:
             return self._dry_id if m.method == "sendMessage" else True
         url = f"{self.cfg.api_base}/bot{self.cfg.bot_token}/{m.method}"
         try:
-            sess = await self._http()
-            async with sess.post(url, json=m.payload) as resp:
-                data = await resp.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            resp = await self._http().request("POST", url, json_body=m.payload)
+            data = resp.json() or {}
+        except (HttpError, asyncio.TimeoutError, ValueError) as e:
             self.stats["failed"] += 1
             raise _Retry(repr(e)[:150])
         if data.get("ok"):

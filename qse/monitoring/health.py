@@ -8,8 +8,6 @@ import logging
 import time
 from typing import Any, Callable
 
-from aiohttp import web
-
 from qse.config import HealthConfig
 
 log = logging.getLogger(__name__)
@@ -32,7 +30,7 @@ class HealthMonitor:
         self.degraded_reason = ""
         self.started = time.time()
         self._tasks: list[asyncio.Task] = []
-        self._runner: web.AppRunner | None = None
+        self._server: asyncio.AbstractServer | None = None
         self.on_degraded_change: list[Callable[[bool, str], None]] = []
         self.checks: list[Callable[[], tuple[bool, str]]] = []
 
@@ -91,13 +89,8 @@ class HealthMonitor:
     async def start(self) -> None:
         self._tasks = [asyncio.create_task(self._lag_loop(), name="health-lag"), asyncio.create_task(self._log_loop(), name="health-log")]
         if self.cfg.http_enabled:
-            app = web.Application()
-            app.router.add_get("/health", self._http_health)
-            self._runner = web.AppRunner(app, access_log=None)
-            await self._runner.setup()
-            site = web.TCPSite(self._runner, self.cfg.host, self.cfg.port)
             try:
-                await site.start()
+                self._server = await asyncio.start_server(self._handle_http, self.cfg.host, self.cfg.port)
                 log.info("health endpoint", extra={"data": {"url": f"http://{self.cfg.host}:{self.cfg.port}/health"}})
             except OSError as e:
                 log.warning("health endpoint not started", extra={"data": {"error": repr(e)}})
@@ -106,9 +99,28 @@ class HealthMonitor:
         for t in self._tasks:
             t.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
-        if self._runner is not None:
-            await self._runner.cleanup()
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
 
-    async def _http_health(self, request: web.Request) -> web.Response:
-        snap = self.snapshot()
-        return web.json_response(snap, status=503 if self.degraded else 200, dumps=lambda o: json.dumps(o, default=str))
+    async def _handle_http(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Minimal HTTP/1.1 handler: GET /health -> JSON (503 when degraded)."""
+        try:
+            line = await asyncio.wait_for(reader.readline(), 5.0)
+            while True:  # drain request headers
+                h = await asyncio.wait_for(reader.readline(), 5.0)
+                if h in (b"\r\n", b"\n", b""):
+                    break
+            parts = line.decode("latin-1").split()
+            if len(parts) >= 2 and parts[0] == "GET" and parts[1].split("?")[0] in ("/health", "/"):
+                body = json.dumps(self.snapshot(), default=str).encode()
+                status = "503 Service Unavailable" if self.degraded else "200 OK"
+            else:
+                body, status = b'{"error": "not found"}', "404 Not Found"
+            writer.write(f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+                         f"Connection: close\r\n\r\n".encode() + body)
+            await writer.drain()
+        except (asyncio.TimeoutError, ConnectionError, OSError):
+            pass  # client went away; nothing to answer
+        finally:
+            writer.close()

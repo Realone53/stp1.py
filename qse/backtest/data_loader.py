@@ -26,6 +26,7 @@ from pathlib import Path
 
 import numpy as np
 
+from qse.exchange.http import ssl_context
 from qse.models import DerivativesSnapshot, Timeframe
 from qse.utils.timeutil import DAY_MS, date_str
 
@@ -55,7 +56,7 @@ class ArchiveClient:
         url = f"{self.base}/{rel}"
         for attempt in range(4):
             try:
-                with urllib.request.urlopen(url, timeout=self.timeout) as r:
+                with urllib.request.urlopen(url, timeout=self.timeout, context=ssl_context()) as r:
                     data = r.read()
                 path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = path.with_suffix(".part")
@@ -231,7 +232,7 @@ class ArchiveClient:
         marker = ""
         for _ in range(50):
             url = f"{self.list_url}?prefix={prefix}&delimiter=/" + (f"&marker={marker}" if marker else "")
-            with urllib.request.urlopen(url, timeout=self.timeout) as r:
+            with urllib.request.urlopen(url, timeout=self.timeout, context=ssl_context()) as r:
                 xml = r.read().decode()
             found = re.findall(r"<Prefix>" + re.escape(prefix) + r"([^/<]+)/</Prefix>", xml)
             syms.extend(found)

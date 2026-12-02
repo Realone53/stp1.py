@@ -12,17 +12,131 @@ Secrets are never written back to disk and are masked in ``safe_dump``.
 
 from __future__ import annotations
 
+import dataclasses
+import json
 import os
 import re
+import types
+import typing
+from dataclasses import dataclass
+from dataclasses import field as Field
 from pathlib import Path
 from typing import Any, Literal
 
-import yaml
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+def _coerce(tp: Any, v: Any, path: str) -> Any:
+    """Validate / coerce a value parsed from YAML/JSON/env into the annotated type (strict, no extras)."""
+    origin = typing.get_origin(tp)
+    args = typing.get_args(tp)
+    if tp is Any:
+        return v
+    if origin is Literal:
+        if v not in args:
+            raise ValueError(f"{path}: {v!r} is not one of {list(args)}")
+        return v
+    if origin in (typing.Union, types.UnionType):
+        if v is None and type(None) in args:
+            return None
+        errors = []
+        for a in args:
+            if a is type(None):
+                continue
+            try:
+                return _coerce(a, v, path)
+            except (TypeError, ValueError) as e:
+                errors.append(str(e))
+        raise ValueError(f"{path}: {v!r} does not match {tp}: {errors}")
+    if isinstance(tp, type) and issubclass(tp, _Base):
+        return tp.model_validate(v, path)
+    if origin is dict:
+        if not isinstance(v, dict):
+            raise ValueError(f"{path}: expected a mapping, got {type(v).__name__}")
+        kt, vt = args if len(args) == 2 else (Any, Any)
+        return {_coerce(kt, k, f"{path}.{k}"): _coerce(vt, x, f"{path}.{k}") for k, x in v.items()}
+    if origin is list:
+        if not isinstance(v, (list, tuple)):
+            raise ValueError(f"{path}: expected a list, got {type(v).__name__}")
+        (et,) = args or (Any,)
+        return [_coerce(et, x, f"{path}[{i}]") for i, x in enumerate(v)]
+    if origin is tuple:
+        if not isinstance(v, (list, tuple)):
+            raise ValueError(f"{path}: expected a list, got {type(v).__name__}")
+        if len(args) == 2 and args[1] is Ellipsis:
+            return tuple(_coerce(args[0], x, path) for x in v)
+        if len(args) != len(v):
+            raise ValueError(f"{path}: expected {len(args)} items, got {len(v)}")
+        return tuple(_coerce(a, x, f"{path}[{i}]") for i, (a, x) in enumerate(zip(args, v)))
+    if tp is bool:
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str) and v.strip().lower() in ("true", "false", "1", "0", "yes", "no", "on", "off"):
+            return v.strip().lower() in ("true", "1", "yes", "on")
+        raise ValueError(f"{path}: expected true/false, got {v!r}")
+    if tp is int:
+        if isinstance(v, bool):
+            raise ValueError(f"{path}: expected an integer, got {v!r}")
+        if isinstance(v, int):
+            return v
+        if isinstance(v, float) and v.is_integer():
+            return int(v)
+        if isinstance(v, str) and re.fullmatch(r"\s*-?\d+\s*", v):
+            return int(v)
+        raise ValueError(f"{path}: expected an integer, got {v!r}")
+    if tp is float:
+        if isinstance(v, bool):
+            raise ValueError(f"{path}: expected a number, got {v!r}")
+        if isinstance(v, (int, float)):
+            return float(v)
+        if isinstance(v, str):
+            try:
+                return float(v)
+            except ValueError:
+                pass
+        raise ValueError(f"{path}: expected a number, got {v!r}")
+    if tp is str:
+        if isinstance(v, str):
+            return v
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return str(v)  # e.g. a Telegram chat id written as a number in YAML
+        raise ValueError(f"{path}: expected a string, got {v!r}")
+    return v
 
 
-class _Base(BaseModel):
-    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+def _dump(v: Any, json_mode: bool) -> Any:
+    if isinstance(v, _Base):
+        return {f.name: _dump(getattr(v, f.name), json_mode) for f in dataclasses.fields(v)}
+    if isinstance(v, dict):
+        return {(str(k) if json_mode else k): _dump(x, json_mode) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        out = [_dump(x, json_mode) for x in v]
+        return out if (json_mode or isinstance(v, list)) else tuple(out)
+    return v
+
+
+class _Base:
+    """Config node: a dataclass with strict validation (unknown keys and wrong types are errors).
+
+    Implemented with the standard library only, so the engine also runs where compiled
+    packages such as pydantic-core are unavailable (e.g. Android / Pydroid 3).
+    """
+
+    @classmethod
+    def model_validate(cls, data: Any, path: str = "") -> Any:
+        if isinstance(data, cls):
+            return data
+        name = path or cls.__name__
+        if not isinstance(data, dict):
+            raise ValueError(f"{name}: expected a mapping, got {type(data).__name__}")
+        hints = typing.get_type_hints(cls)
+        names = {f.name for f in dataclasses.fields(cls)}  # type: ignore[arg-type]
+        unknown = sorted(set(data) - names)
+        if unknown:
+            raise ValueError(f"{name}: unknown setting(s) {unknown}")
+        kwargs = {k: _coerce(hints[k], v, f"{name}.{k}" if path else k) for k, v in data.items()}
+        return cls(**kwargs)
+
+    def model_dump(self, mode: str = "python") -> dict[str, Any]:
+        return _dump(self, mode == "json")
 
 
 # ---------------------------------------------------------------------------
@@ -30,6 +144,7 @@ class _Base(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class BinanceConfig(_Base):
     rest_base_url: str = "https://fapi.binance.com"
     # Binance routed WS endpoints (legacy /ws and /stream paths were retired 2026-04-23):
@@ -49,6 +164,7 @@ class BinanceConfig(_Base):
     ws_stale_timeout_s: float = 30.0
     ws_open_timeout_s: float = 15.0
     ws_ping_interval_s: float = 60.0
+    ws_client: Literal["auto", "websockets", "builtin"] = "auto"  # auto: websockets package if installed, else built-in
     ws_max_backoff_s: float = 60.0
     depth_snapshot_limit: int = 1000
     depth_stream_speed: Literal["100ms", "250ms", "500ms"] = "100ms"
@@ -68,6 +184,7 @@ class BinanceConfig(_Base):
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class ScannerConfig(_Base):
     top_n: int = 20
     fast_interval_s: float = 60.0
@@ -106,6 +223,7 @@ class ScannerConfig(_Base):
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class AnalysisConfig(_Base):
     buffer_capacity: dict[str, int] = Field(
         default_factory=lambda: {"1m": 1500, "5m": 1200, "15m": 700, "1h": 600, "4h": 400}
@@ -176,11 +294,13 @@ ALL_STRATEGIES = (
 )
 
 
+@dataclass
 class StrategySideConfig(_Base):
     enabled: list[str] = Field(default_factory=lambda: list(ALL_STRATEGIES))
     score_offset: float = 0.0  # added to the tradable threshold for this side
 
 
+@dataclass
 class StrategyConfig(_Base):
     long: StrategySideConfig = Field(default_factory=StrategySideConfig)
     short: StrategySideConfig = Field(default_factory=StrategySideConfig)
@@ -196,6 +316,7 @@ class StrategyConfig(_Base):
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class EntryConfig(_Base):
     max_zone_width_atr: float = 0.6
     min_zone_width_atr: float = 0.08
@@ -211,6 +332,7 @@ class EntryConfig(_Base):
     front_run_ticks: int = 2
 
 
+@dataclass
 class StopConfig(_Base):
     noise_buffer_atr: float = 0.30
     min_stop_atr5: float = 1.1
@@ -222,6 +344,7 @@ class StopConfig(_Base):
     round_number_avoid_atr: float = 0.05
 
 
+@dataclass
 class TargetConfig(_Base):
     min_rr_tp1_net: float = 0.65
     front_run_atr: float = 0.08
@@ -237,6 +360,7 @@ class TargetConfig(_Base):
     )
 
 
+@dataclass
 class RiskConfig(_Base):
     maker_fee: float = 0.0002
     taker_fee: float = 0.0005
@@ -252,6 +376,7 @@ class RiskConfig(_Base):
     max_leverage_display: float = 20.0
 
 
+@dataclass
 class PlanningConfig(_Base):
     entry: EntryConfig = Field(default_factory=EntryConfig)
     stop: StopConfig = Field(default_factory=StopConfig)
@@ -264,6 +389,7 @@ class PlanningConfig(_Base):
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class ScoringConfig(_Base):
     weights: dict[str, float] = Field(
         default_factory=lambda: {
@@ -318,6 +444,7 @@ class ScoringConfig(_Base):
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class PortfolioConfig(_Base):
     max_active_signals: int = 10
     max_per_direction: int = 6
@@ -336,6 +463,7 @@ class PortfolioConfig(_Base):
     corr_window_bars: int = 288
 
 
+@dataclass
 class MarketRiskConfig(_Base):
     btc_symbol: str = "BTCUSDT"
     eth_symbol: str = "ETHUSDT"
@@ -356,6 +484,7 @@ class MarketRiskConfig(_Base):
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class TelegramConfig(_Base):
     enabled: bool = True
     bot_token: str = ""
@@ -377,10 +506,12 @@ class TelegramConfig(_Base):
     publish_mode: Literal["calibrated_only", "always", "shadow"] = "calibrated_only"
 
 
+@dataclass
 class DatabaseConfig(_Base):
     path: str = "data/qse.sqlite3"
 
 
+@dataclass
 class HealthConfig(_Base):
     http_enabled: bool = True
     host: str = "127.0.0.1"
@@ -390,14 +521,16 @@ class HealthConfig(_Base):
     degraded_symbol_fraction: float = 0.5
 
 
+@dataclass
 class LoggingConfig(_Base):
     level: str = "INFO"
-    json_format: bool = True
+    json_format: bool = False  # console format; the log file is always JSON lines
     file: str = "logs/qse.log"
     max_bytes: int = 20_000_000
     backup_count: int = 5
 
 
+@dataclass
 class WalkForwardConfig(_Base):
     train_days: int = 10
     test_days: int = 5
@@ -406,6 +539,7 @@ class WalkForwardConfig(_Base):
     min_trades_train: int = 20
 
 
+@dataclass
 class BacktestConfig(_Base):
     cache_dir: str = "data_cache"
     archive_base_url: str = "https://data.binance.vision"
@@ -427,6 +561,7 @@ class BacktestConfig(_Base):
     walk_forward: WalkForwardConfig = Field(default_factory=WalkForwardConfig)
 
 
+@dataclass
 class LearningConfig(_Base):
     models_dir: str = "models"
     min_samples: int = 30
@@ -438,6 +573,7 @@ class LearningConfig(_Base):
     min_brier_improvement: float = 0.0
 
 
+@dataclass
 class AppConfig(_Base):
     binance: BinanceConfig = Field(default_factory=BinanceConfig)
     scanner: ScannerConfig = Field(default_factory=ScannerConfig)
@@ -454,15 +590,12 @@ class AppConfig(_Base):
     backtest: BacktestConfig = Field(default_factory=BacktestConfig)
     learning: LearningConfig = Field(default_factory=LearningConfig)
 
-    @field_validator("scoring")
-    @classmethod
-    def _weights_complete(cls, v: ScoringConfig) -> ScoringConfig:
+    def __post_init__(self) -> None:
         from qse.models import FACTOR_GROUPS
 
-        missing = set(FACTOR_GROUPS) - set(v.weights)
+        missing = set(FACTOR_GROUPS) - set(self.scoring.weights)
         if missing:
             raise ValueError(f"scoring.weights missing groups: {sorted(missing)}")
-        return v
 
     def safe_dump(self) -> dict[str, Any]:
         d = self.model_dump()
@@ -525,7 +658,15 @@ def load_config(path: str | Path | None = None, dotenv: str | Path | None = ".en
         p = Path(path)
         if not p.is_file():
             raise FileNotFoundError(f"config file not found: {p}")
-        loaded = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        text = p.read_text(encoding="utf-8")
+        if p.suffix.lower() == ".json":
+            loaded = json.loads(text) or {}
+        else:
+            try:
+                import yaml
+            except ImportError as e:
+                raise RuntimeError(f"PyYAML is needed to read {p} (pip install PyYAML) - or use a .json config file") from e
+            loaded = yaml.safe_load(text) or {}
         if not isinstance(loaded, dict):
             raise ValueError("config root must be a mapping")
         data = _expand_env(loaded)

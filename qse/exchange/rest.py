@@ -1,6 +1,6 @@
 """Exchange Manager — Binance USDT-M Futures REST client (public market data only).
 
-Connection pooling (one aiohttp session), request-weight accounting synced with the
+Connection pooling (stdlib keep-alive pool, see ``qse.exchange.http``), request-weight accounting synced with the
 ``X-MBX-USED-WEIGHT-1M`` header, separate limiter for /futures/data endpoints, retries with
 exponential backoff + jitter, 429/418 back-off honouring Retry-After, and circuit breakers
 per endpoint group so a failing endpoint never stalls the engine.
@@ -14,9 +14,8 @@ import random
 import time
 from typing import Any
 
-import aiohttp
-
 from qse.config import BinanceConfig
+from qse.exchange.http import HttpClient, HttpError
 from qse.exchange.limits import CircuitBreaker, CircuitOpenError, CountLimiter, WeightLimiter
 from qse.models import Bar, DerivativesSnapshot, SymbolInfo
 
@@ -45,23 +44,13 @@ class BinanceRest:
         self.weights = WeightLimiter(cfg.max_weight_per_min, cfg.weight_safety_fraction)
         self.fdata = CountLimiter(cfg.futures_data_max_per_5min, 300.0, cfg.futures_data_safety_fraction)
         self.breakers = {g: CircuitBreaker(g, cfg.circuit_failure_threshold, cfg.circuit_reset_s) for g in ("market", "futures_data")}
-        self._session: aiohttp.ClientSession | None = None
+        headers = {"X-MBX-APIKEY": cfg.api_key} if cfg.api_key else {}
+        self.http = HttpClient(cfg.request_timeout_s, max_workers=8, headers=headers)
         self.stats = {"requests": 0, "errors": 0, "retries": 0, "last_error": ""}
         self.server_time_offset_ms = 0
 
-    async def session(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
-            timeout = aiohttp.ClientTimeout(total=self.cfg.request_timeout_s)
-            conn = aiohttp.TCPConnector(limit=20, ttl_dns_cache=300)
-            headers = {"User-Agent": "qse-signal-engine/1.0"}
-            if self.cfg.api_key:
-                headers["X-MBX-APIKEY"] = self.cfg.api_key
-            self._session = aiohttp.ClientSession(timeout=timeout, connector=conn, headers=headers, trust_env=True)
-        return self._session
-
     async def close(self) -> None:
-        if self._session is not None and not self._session.closed:
-            await self._session.close()
+        await self.http.close()
 
     async def get(self, path: str, params: dict[str, Any] | None = None, weight: int = 1, group: str = "market") -> Any:
         br = self.breakers[group]
@@ -72,26 +61,28 @@ class BinanceRest:
             if group == "futures_data":
                 await self.fdata.acquire()
             await self.weights.acquire(weight)
-            sess = await self.session()
             self.stats["requests"] += 1
             try:
-                async with sess.get(self.base + path, params=params) as resp:
-                    used = resp.headers.get("X-MBX-USED-WEIGHT-1M")
-                    self.weights.update_from_header(int(used) if used and used.isdigit() else None)
-                    if resp.status == 200:
-                        data = await resp.json(content_type=None)
-                        br.success()
-                        return data
-                    body = await resp.text()
-                    if resp.status in (418, 429):
-                        ra = float(resp.headers.get("Retry-After", "60" if resp.status == 418 else "5"))
-                        self.weights.pause(ra)
-                        log.warning("binance rate limit", extra={"data": {"status": resp.status, "retry_after": ra, "path": path}})
-                        raise BinanceRestError(resp.status, body)
-                    if 400 <= resp.status < 500:
-                        br.success()  # request-level error, endpoint is healthy
-                        raise BinanceRestError(resp.status, body)
+                resp = await self.http.get(self.base + path, params)
+                used = resp.headers.get("x-mbx-used-weight-1m")
+                self.weights.update_from_header(int(used) if used and used.isdigit() else None)
+                if resp.status == 200:
+                    try:
+                        data = resp.json()
+                    except ValueError as e:
+                        raise BinanceRestError(502, f"invalid JSON: {e}") from e
+                    br.success()
+                    return data
+                body = resp.text()
+                if resp.status in (418, 429):
+                    ra = float(resp.headers.get("retry-after", "60" if resp.status == 418 else "5"))
+                    self.weights.pause(ra)
+                    log.warning("binance rate limit", extra={"data": {"status": resp.status, "retry_after": ra, "path": path}})
                     raise BinanceRestError(resp.status, body)
+                if 400 <= resp.status < 500:
+                    br.success()  # request-level error, endpoint is healthy
+                    raise BinanceRestError(resp.status, body)
+                raise BinanceRestError(resp.status, body)
             except BinanceRestError as e:
                 retryable = e.status >= 500 or e.status in (418, 429)
                 if not retryable or attempt >= self.cfg.max_retries:
@@ -100,7 +91,7 @@ class BinanceRest:
                     if retryable:
                         br.failure()
                     raise
-            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            except (HttpError, asyncio.TimeoutError) as e:
                 if attempt >= self.cfg.max_retries:
                     self.stats["errors"] += 1
                     self.stats["last_error"] = repr(e)

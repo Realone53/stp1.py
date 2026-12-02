@@ -4,16 +4,18 @@
 
 GENERATED FILE — do not edit by hand. Source of truth: the ``qse/`` package.
 Rebuild with:  python tools/build_single_file.py
-Source digest: 6317133cdcc1f0c7
+Source digest: 8a45f3a3db6ce7cf
 
 Usage:
+  python stp1.py                       (interactive menu: Telegram setup, live engine, scan, backtest)
   python stp1.py live      [--config config/config.yaml]
   python stp1.py backtest  --start 2026-10-01 --end 2026-11-25 [--symbols BTCUSDT,ETHUSDT] [--out reports/run1]
   python stp1.py report    --records reports/run1/records.jsonl.gz --start ... --end ... --out reports/run1b
   python stp1.py model     list | rollback | activate <version> | prior
   python stp1.py scan
 
-Requirements: Python 3.11+, numpy, pandas, pydantic>=2, PyYAML, aiohttp, websockets (orjson optional).
+Requirements: Python 3.11+ and numpy. Optional: websockets, PyYAML, certifi, orjson.
+Runs on Android (Pydroid 3): press Run without arguments to get the interactive menu.
 The validated calibration model is embedded (used when no models/registry.json exists).
 The engine only produces signals; it never sends orders to the exchange.
 """
@@ -23,26 +25,26 @@ from __future__ import annotations
 import importlib.util as _ilu
 import sys as _sys
 
-_missing = [m for m, mod in (("numpy", "numpy"), ("pandas", "pandas"), ("pydantic", "pydantic"), ("PyYAML", "yaml"),
-                              ("aiohttp", "aiohttp"), ("websockets", "websockets")) if _ilu.find_spec(mod) is None]
-if _missing:
-    _sys.stderr.write("Missing Python packages: " + ", ".join(_missing) + "\nInstall with:\n    "
-                      + _sys.executable + " -m pip install numpy pandas pydantic PyYAML aiohttp websockets orjson\n")
-    raise SystemExit(1)
 if _sys.version_info < (3, 11):
     _sys.stderr.write("Python 3.11 or newer is required\n")
+    raise SystemExit(1)
+if _ilu.find_spec("numpy") is None:
+    _sys.stderr.write("The only required package is missing: numpy\nInstall with:\n    " + _sys.executable
+                      + " -m pip install numpy\n(Pydroid 3: menu -> Pip -> numpy)\n"
+                      "Optional: websockets (faster WebSocket), PyYAML (YAML config), certifi (TLS certificates), orjson\n")
     raise SystemExit(1)
 
 from abc import ABC, abstractmethod
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field, field as Field, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Literal, Protocol, Sequence, get_args, get_origin
 import argparse
 import asyncio
+import base64
 import bisect
 import concurrent.futures as cf
 import copy
@@ -53,6 +55,7 @@ import enum
 import gzip
 import hashlib
 import html
+import http.client
 import io
 import json
 import logging
@@ -63,29 +66,139 @@ import random
 import re
 import signal
 import sqlite3
+import ssl
+import struct
 import sys
+import threading
 import time
 import types
 import typing
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
-from aiohttp import web
 from numpy.lib.stride_tricks import sliding_window_view
-from pydantic import BaseModel, ConfigDict, Field, field_validator
-import aiohttp
 import numpy as np
-import websockets
-import yaml
 
 # ==================================================================================================
 # qse.config
 # Configuration Manager.
 # ==================================================================================================
 
-class _Base(BaseModel):
-    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+def _coerce(tp: Any, v: Any, path: str) -> Any:
+    """Validate / coerce a value parsed from YAML/JSON/env into the annotated type (strict, no extras)."""
+    origin = typing.get_origin(tp)
+    args = typing.get_args(tp)
+    if tp is Any:
+        return v
+    if origin is Literal:
+        if v not in args:
+            raise ValueError(f"{path}: {v!r} is not one of {list(args)}")
+        return v
+    if origin in (typing.Union, types.UnionType):
+        if v is None and type(None) in args:
+            return None
+        errors = []
+        for a in args:
+            if a is type(None):
+                continue
+            try:
+                return _coerce(a, v, path)
+            except (TypeError, ValueError) as e:
+                errors.append(str(e))
+        raise ValueError(f"{path}: {v!r} does not match {tp}: {errors}")
+    if isinstance(tp, type) and issubclass(tp, _Base):
+        return tp.model_validate(v, path)
+    if origin is dict:
+        if not isinstance(v, dict):
+            raise ValueError(f"{path}: expected a mapping, got {type(v).__name__}")
+        kt, vt = args if len(args) == 2 else (Any, Any)
+        return {_coerce(kt, k, f"{path}.{k}"): _coerce(vt, x, f"{path}.{k}") for k, x in v.items()}
+    if origin is list:
+        if not isinstance(v, (list, tuple)):
+            raise ValueError(f"{path}: expected a list, got {type(v).__name__}")
+        (et,) = args or (Any,)
+        return [_coerce(et, x, f"{path}[{i}]") for i, x in enumerate(v)]
+    if origin is tuple:
+        if not isinstance(v, (list, tuple)):
+            raise ValueError(f"{path}: expected a list, got {type(v).__name__}")
+        if len(args) == 2 and args[1] is Ellipsis:
+            return tuple(_coerce(args[0], x, path) for x in v)
+        if len(args) != len(v):
+            raise ValueError(f"{path}: expected {len(args)} items, got {len(v)}")
+        return tuple(_coerce(a, x, f"{path}[{i}]") for i, (a, x) in enumerate(zip(args, v)))
+    if tp is bool:
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, str) and v.strip().lower() in ("true", "false", "1", "0", "yes", "no", "on", "off"):
+            return v.strip().lower() in ("true", "1", "yes", "on")
+        raise ValueError(f"{path}: expected true/false, got {v!r}")
+    if tp is int:
+        if isinstance(v, bool):
+            raise ValueError(f"{path}: expected an integer, got {v!r}")
+        if isinstance(v, int):
+            return v
+        if isinstance(v, float) and v.is_integer():
+            return int(v)
+        if isinstance(v, str) and re.fullmatch(r"\s*-?\d+\s*", v):
+            return int(v)
+        raise ValueError(f"{path}: expected an integer, got {v!r}")
+    if tp is float:
+        if isinstance(v, bool):
+            raise ValueError(f"{path}: expected a number, got {v!r}")
+        if isinstance(v, (int, float)):
+            return float(v)
+        if isinstance(v, str):
+            try:
+                return float(v)
+            except ValueError:
+                pass
+        raise ValueError(f"{path}: expected a number, got {v!r}")
+    if tp is str:
+        if isinstance(v, str):
+            return v
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return str(v)  # e.g. a Telegram chat id written as a number in YAML
+        raise ValueError(f"{path}: expected a string, got {v!r}")
+    return v
+
+
+def _dump(v: Any, json_mode: bool) -> Any:
+    if isinstance(v, _Base):
+        return {f.name: _dump(getattr(v, f.name), json_mode) for f in dataclasses.fields(v)}
+    if isinstance(v, dict):
+        return {(str(k) if json_mode else k): _dump(x, json_mode) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        out = [_dump(x, json_mode) for x in v]
+        return out if (json_mode or isinstance(v, list)) else tuple(out)
+    return v
+
+
+class _Base:
+    """Config node: a dataclass with strict validation (unknown keys and wrong types are errors).
+
+    Implemented with the standard library only, so the engine also runs where compiled
+    packages such as pydantic-core are unavailable (e.g. Android / Pydroid 3).
+    """
+
+    @classmethod
+    def model_validate(cls, data: Any, path: str = "") -> Any:
+        if isinstance(data, cls):
+            return data
+        name = path or cls.__name__
+        if not isinstance(data, dict):
+            raise ValueError(f"{name}: expected a mapping, got {type(data).__name__}")
+        hints = typing.get_type_hints(cls)
+        names = {f.name for f in dataclasses.fields(cls)}  # type: ignore[arg-type]
+        unknown = sorted(set(data) - names)
+        if unknown:
+            raise ValueError(f"{name}: unknown setting(s) {unknown}")
+        kwargs = {k: _coerce(hints[k], v, f"{name}.{k}" if path else k) for k, v in data.items()}
+        return cls(**kwargs)
+
+    def model_dump(self, mode: str = "python") -> dict[str, Any]:
+        return _dump(self, mode == "json")
 
 
 # ---------------------------------------------------------------------------
@@ -93,6 +206,7 @@ class _Base(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class BinanceConfig(_Base):
     rest_base_url: str = "https://fapi.binance.com"
     # Binance routed WS endpoints (legacy /ws and /stream paths were retired 2026-04-23):
@@ -112,6 +226,7 @@ class BinanceConfig(_Base):
     ws_stale_timeout_s: float = 30.0
     ws_open_timeout_s: float = 15.0
     ws_ping_interval_s: float = 60.0
+    ws_client: Literal["auto", "websockets", "builtin"] = "auto"  # auto: websockets package if installed, else built-in
     ws_max_backoff_s: float = 60.0
     depth_snapshot_limit: int = 1000
     depth_stream_speed: Literal["100ms", "250ms", "500ms"] = "100ms"
@@ -131,6 +246,7 @@ class BinanceConfig(_Base):
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class ScannerConfig(_Base):
     top_n: int = 20
     fast_interval_s: float = 60.0
@@ -169,6 +285,7 @@ class ScannerConfig(_Base):
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class AnalysisConfig(_Base):
     buffer_capacity: dict[str, int] = Field(
         default_factory=lambda: {"1m": 1500, "5m": 1200, "15m": 700, "1h": 600, "4h": 400}
@@ -239,11 +356,13 @@ ALL_STRATEGIES = (
 )
 
 
+@dataclass
 class StrategySideConfig(_Base):
     enabled: list[str] = Field(default_factory=lambda: list(ALL_STRATEGIES))
     score_offset: float = 0.0  # added to the tradable threshold for this side
 
 
+@dataclass
 class StrategyConfig(_Base):
     long: StrategySideConfig = Field(default_factory=StrategySideConfig)
     short: StrategySideConfig = Field(default_factory=StrategySideConfig)
@@ -259,6 +378,7 @@ class StrategyConfig(_Base):
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class EntryConfig(_Base):
     max_zone_width_atr: float = 0.6
     min_zone_width_atr: float = 0.08
@@ -274,6 +394,7 @@ class EntryConfig(_Base):
     front_run_ticks: int = 2
 
 
+@dataclass
 class StopConfig(_Base):
     noise_buffer_atr: float = 0.30
     min_stop_atr5: float = 1.1
@@ -285,6 +406,7 @@ class StopConfig(_Base):
     round_number_avoid_atr: float = 0.05
 
 
+@dataclass
 class TargetConfig(_Base):
     min_rr_tp1_net: float = 0.65
     front_run_atr: float = 0.08
@@ -300,6 +422,7 @@ class TargetConfig(_Base):
     )
 
 
+@dataclass
 class RiskConfig(_Base):
     maker_fee: float = 0.0002
     taker_fee: float = 0.0005
@@ -315,6 +438,7 @@ class RiskConfig(_Base):
     max_leverage_display: float = 20.0
 
 
+@dataclass
 class PlanningConfig(_Base):
     entry: EntryConfig = Field(default_factory=EntryConfig)
     stop: StopConfig = Field(default_factory=StopConfig)
@@ -327,6 +451,7 @@ class PlanningConfig(_Base):
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class ScoringConfig(_Base):
     weights: dict[str, float] = Field(
         default_factory=lambda: {
@@ -381,6 +506,7 @@ class ScoringConfig(_Base):
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class PortfolioConfig(_Base):
     max_active_signals: int = 10
     max_per_direction: int = 6
@@ -399,6 +525,7 @@ class PortfolioConfig(_Base):
     corr_window_bars: int = 288
 
 
+@dataclass
 class MarketRiskConfig(_Base):
     btc_symbol: str = "BTCUSDT"
     eth_symbol: str = "ETHUSDT"
@@ -419,6 +546,7 @@ class MarketRiskConfig(_Base):
 # ---------------------------------------------------------------------------
 
 
+@dataclass
 class TelegramConfig(_Base):
     enabled: bool = True
     bot_token: str = ""
@@ -440,10 +568,12 @@ class TelegramConfig(_Base):
     publish_mode: Literal["calibrated_only", "always", "shadow"] = "calibrated_only"
 
 
+@dataclass
 class DatabaseConfig(_Base):
     path: str = "data/qse.sqlite3"
 
 
+@dataclass
 class HealthConfig(_Base):
     http_enabled: bool = True
     host: str = "127.0.0.1"
@@ -453,14 +583,16 @@ class HealthConfig(_Base):
     degraded_symbol_fraction: float = 0.5
 
 
+@dataclass
 class LoggingConfig(_Base):
     level: str = "INFO"
-    json_format: bool = True
+    json_format: bool = False  # console format; the log file is always JSON lines
     file: str = "logs/qse.log"
     max_bytes: int = 20_000_000
     backup_count: int = 5
 
 
+@dataclass
 class WalkForwardConfig(_Base):
     train_days: int = 10
     test_days: int = 5
@@ -469,6 +601,7 @@ class WalkForwardConfig(_Base):
     min_trades_train: int = 20
 
 
+@dataclass
 class BacktestConfig(_Base):
     cache_dir: str = "data_cache"
     archive_base_url: str = "https://data.binance.vision"
@@ -490,6 +623,7 @@ class BacktestConfig(_Base):
     walk_forward: WalkForwardConfig = Field(default_factory=WalkForwardConfig)
 
 
+@dataclass
 class LearningConfig(_Base):
     models_dir: str = "models"
     min_samples: int = 30
@@ -501,6 +635,7 @@ class LearningConfig(_Base):
     min_brier_improvement: float = 0.0
 
 
+@dataclass
 class AppConfig(_Base):
     binance: BinanceConfig = Field(default_factory=BinanceConfig)
     scanner: ScannerConfig = Field(default_factory=ScannerConfig)
@@ -517,15 +652,12 @@ class AppConfig(_Base):
     backtest: BacktestConfig = Field(default_factory=BacktestConfig)
     learning: LearningConfig = Field(default_factory=LearningConfig)
 
-    @field_validator("scoring")
-    @classmethod
-    def _weights_complete(cls, v: ScoringConfig) -> ScoringConfig:
+    def __post_init__(self) -> None:
         pass  # (bundled) from qse.models import FACTOR_GROUPS
 
-        missing = set(FACTOR_GROUPS) - set(v.weights)
+        missing = set(FACTOR_GROUPS) - set(self.scoring.weights)
         if missing:
             raise ValueError(f"scoring.weights missing groups: {sorted(missing)}")
-        return v
 
     def safe_dump(self) -> dict[str, Any]:
         d = self.model_dump()
@@ -588,7 +720,15 @@ def load_config(path: str | Path | None = None, dotenv: str | Path | None = ".en
         p = Path(path)
         if not p.is_file():
             raise FileNotFoundError(f"config file not found: {p}")
-        loaded = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
+        text = p.read_text(encoding="utf-8")
+        if p.suffix.lower() == ".json":
+            loaded = json.loads(text) or {}
+        else:
+            try:
+                import yaml
+            except ImportError as e:
+                raise RuntimeError(f"PyYAML is needed to read {p} (pip install PyYAML) - or use a .json config file") from e
+            loaded = yaml.safe_load(text) or {}
         if not isinstance(loaded, dict):
             raise ValueError("config root must be a mapping")
         data = _expand_env(loaded)
@@ -602,6 +742,348 @@ def load_config(path: str | Path | None = None, dotenv: str | Path | None = ".en
                 data.setdefault(section, {})[key] = os.environ[env_name]
                 break
     return AppConfig.model_validate(data)
+
+
+# ==================================================================================================
+# qse.exchange.http
+# Standard-library HTTP client with connection pooling (no compiled dependencies).
+# ==================================================================================================
+
+_SSL_CTX: ssl.SSLContext | None = None
+
+
+def ssl_context() -> ssl.SSLContext:
+    global _SSL_CTX
+    if _SSL_CTX is None:
+        if os.environ.get("SSL_CERT_FILE"):
+            _SSL_CTX = ssl.create_default_context(cafile=os.environ["SSL_CERT_FILE"])
+        else:
+            try:
+                import certifi
+
+                _SSL_CTX = ssl.create_default_context(cafile=certifi.where())
+            except ImportError:
+                _SSL_CTX = ssl.create_default_context()
+    return _SSL_CTX
+
+
+class HttpError(OSError):
+    """Network-level failure (connection, TLS, timeout). HTTP status codes are returned, not raised."""
+
+
+@dataclass
+class HttpResponse:
+    status: int
+    headers: dict[str, str]
+    body: bytes
+
+    def json(self) -> Any:
+        return json.loads(self.body.decode("utf-8")) if self.body else None
+
+    def text(self) -> str:
+        return self.body.decode("utf-8", errors="replace")
+
+
+def _proxy_for(scheme: str, host: str) -> bool:
+    proxies = urllib.request.getproxies()
+    if scheme not in proxies:
+        return False
+    return not urllib.request.proxy_bypass(host)
+
+
+class HttpClient:
+    def __init__(self, timeout: float = 10.0, max_workers: int = 8, headers: dict[str, str] | None = None) -> None:
+        self.timeout = timeout
+        self.headers = {"User-Agent": "qse-signal-engine/1.0", "Accept-Encoding": "identity"} | dict(headers or {})
+        self._ex = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="http")
+        self._local = threading.local()
+        self._all: list[http.client.HTTPConnection] = []
+        self._lock = threading.Lock()
+        self.closed = False
+
+    async def request(self, method: str, url: str, params: dict[str, Any] | None = None, json_body: Any = None,
+                      headers: dict[str, str] | None = None) -> HttpResponse:
+        if self.closed:
+            raise HttpError("client closed")
+        if params:
+            url = url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
+        body = None
+        hdrs = dict(self.headers)
+        if headers:
+            hdrs.update(headers)
+        if json_body is not None:
+            body = json.dumps(json_body).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._ex, self._blocking, method, url, body, hdrs)
+
+    async def get(self, url: str, params: dict[str, Any] | None = None) -> HttpResponse:
+        return await self.request("GET", url, params)
+
+    async def close(self) -> None:
+        self.closed = True
+        with self._lock:
+            for c in self._all:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+            self._all.clear()
+        self._ex.shutdown(wait=False)
+
+    # ------------------------------------------------------------------ blocking side (worker threads)
+    def _conn(self, scheme: str, host: str, port: int | None) -> http.client.HTTPConnection:
+        pool = getattr(self._local, "pool", None)
+        if pool is None:
+            pool = self._local.pool = {}
+        key = (scheme, host, port)
+        c = pool.get(key)
+        if c is None:
+            if scheme == "https":
+                c = http.client.HTTPSConnection(host, port, timeout=self.timeout, context=ssl_context())
+            else:
+                c = http.client.HTTPConnection(host, port, timeout=self.timeout)
+            pool[key] = c
+            with self._lock:
+                self._all.append(c)
+        return c
+
+    def _drop(self, scheme: str, host: str, port: int | None) -> None:
+        pool = getattr(self._local, "pool", {})
+        c = pool.pop((scheme, host, port), None)
+        if c is not None:
+            try:
+                c.close()
+            except OSError:
+                pass
+
+    def _blocking(self, method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HttpResponse:
+        u = urllib.parse.urlsplit(url)
+        if _proxy_for(u.scheme, u.hostname or ""):
+            return self._via_urllib(method, url, body, headers)
+        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        last: Exception | None = None
+        for attempt in range(2):  # a pooled keep-alive connection may have been closed by the server
+            c = self._conn(u.scheme, u.hostname or "", u.port)
+            try:
+                c.request(method, path, body=body, headers=headers)
+                r = c.getresponse()
+                data = r.read()
+                hdrs = {k.lower(): v for k, v in r.getheaders()}
+                if hdrs.get("connection", "").lower() == "close":
+                    self._drop(u.scheme, u.hostname or "", u.port)
+                return HttpResponse(r.status, hdrs, data)
+            except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError, http.client.CannotSendRequest,
+                    http.client.ResponseNotReady) as e:
+                last = e
+                self._drop(u.scheme, u.hostname or "", u.port)
+                continue
+            except (OSError, http.client.HTTPException) as e:
+                self._drop(u.scheme, u.hostname or "", u.port)
+                raise HttpError(f"{method} {u.hostname}: {e!r}") from e
+        raise HttpError(f"{method} {u.hostname}: {last!r}")
+
+    def _via_urllib(self, method: str, url: str, body: bytes | None, headers: dict[str, str]) -> HttpResponse:
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout, context=ssl_context()) as r:
+                return HttpResponse(r.status, {k.lower(): v for k, v in r.headers.items()}, r.read())
+        except urllib.error.HTTPError as e:
+            return HttpResponse(e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, e.read() or b"")
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            raise HttpError(f"{method} {urllib.parse.urlsplit(url).hostname}: {e!r}") from e
+
+
+def blocking_request(method: str, url: str, json_body: Any = None, timeout: float = 15.0) -> HttpResponse:
+    """One-off synchronous request (setup wizard / diagnostics)."""
+    body = json.dumps(json_body).encode("utf-8") if json_body is not None else None
+    headers = {"User-Agent": "qse-signal-engine/1.0"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl_context()) as r:
+            return HttpResponse(r.status, {k.lower(): v for k, v in r.headers.items()}, r.read())
+    except urllib.error.HTTPError as e:
+        return HttpResponse(e.code, {}, e.read() or b"")
+    except (urllib.error.URLError, OSError) as e:
+        raise HttpError(repr(e)) from e
+
+
+# ==================================================================================================
+# qse.interactive
+# Interactive (menu-driven) front end — for phones (Pydroid 3) and anyone who prefers not to type
+# ==================================================================================================
+
+ENV_FILE = ".env"
+
+
+def is_android() -> bool:
+    return hasattr(sys, "getandroidapilevel") or "ANDROID_ROOT" in os.environ
+
+
+def ask(prompt: str, default: str = "") -> str:
+    try:
+        v = input(f"{prompt}{f' [{default}]' if default else ''}: ").strip()
+    except EOFError:
+        return default
+    return v or default
+
+
+def yes(prompt: str, default: bool = True) -> bool:
+    v = ask(prompt + (" (E/h)" if default else " (e/H)")).lower()
+    if not v:
+        return default
+    return v[0] in ("e", "y")
+
+
+def update_env_file(values: dict[str, str], path: str = ENV_FILE) -> None:
+    """Set KEY=VALUE pairs in .env, keeping every other line untouched."""
+    p = Path(path)
+    lines = p.read_text(encoding="utf-8").splitlines() if p.is_file() else []
+    seen = set()
+    out = []
+    for ln in lines:
+        key = ln.split("=", 1)[0].strip() if "=" in ln and not ln.lstrip().startswith("#") else None
+        if key in values:
+            out.append(f"{key}={values[key]}")
+            seen.add(key)
+        else:
+            out.append(ln)
+    out += [f"{k}={v}" for k, v in values.items() if k not in seen]
+    p.write_text("\n".join(out) + "\n", encoding="utf-8")
+    for k, v in values.items():
+        os.environ[k] = v
+
+
+def telegram_configured(cfg: AppConfig) -> bool:
+    return bool(cfg.telegram.bot_token and cfg.telegram.chat_id)
+
+
+def send_test_message(cfg: AppConfig) -> bool:
+    if not telegram_configured(cfg):
+        print("Telegram ayarlı değil (önce menüden 'Telegram ayarları').")
+        return False
+    url = f"{cfg.telegram.api_base}/bot{cfg.telegram.bot_token}/sendMessage"
+    try:
+        r = blocking_request("POST", url, {"chat_id": cfg.telegram.chat_id,
+                                           "text": "✅ QSE bağlantı testi: Telegram çalışıyor. Bu kanala yalnızca işlem yapılabilir sinyaller gönderilecek."})
+        data = r.json() or {}
+    except (HttpError, ValueError) as e:
+        print(f"Bağlantı hatası: {e}")
+        return False
+    if data.get("ok"):
+        print("Test mesajı gönderildi ✔")
+        return True
+    print(f"Telegram hatası: {data.get('description', r.status)}")
+    return False
+
+
+def setup_telegram(cfg: AppConfig) -> AppConfig:
+    print("\n--- Telegram ayarları ---")
+    print("1) Telegram'da @BotFather'a /newbot yazıp bir bot oluşturun ve verdiği TOKEN'ı kopyalayın.")
+    print("2) Botu sinyallerin gideceği kanala/gruba ekleyin (kanalda yönetici yapın) ya da bota özelden /start yazın.")
+    print("3) O sohbete herhangi bir mesaj yazın; aşağıda Chat ID'yi otomatik bulmayı deneyeceğim.\n")
+    token = ask("Bot token", cfg.telegram.bot_token)
+    if not token:
+        print("Token girilmedi, değişiklik yapılmadı.")
+        return cfg
+    try:
+        me = blocking_request("GET", f"{cfg.telegram.api_base}/bot{token}/getMe").json() or {}
+    except (HttpError, ValueError) as e:
+        print(f"Telegram'a bağlanılamadı: {e}")
+        me = {}
+    if me.get("ok"):
+        print(f"Bot doğrulandı: @{me['result'].get('username')}")
+    elif me:
+        print(f"Token geçersiz görünüyor: {me.get('description')}")
+        if not yes("Yine de kaydedilsin mi?", False):
+            return cfg
+    chat = cfg.telegram.chat_id
+    found = ""
+    try:
+        upd = blocking_request("GET", f"{cfg.telegram.api_base}/bot{token}/getUpdates").json() or {}
+        for u in reversed(upd.get("result", [])):
+            m = u.get("message") or u.get("channel_post") or u.get("my_chat_member") or {}
+            c = m.get("chat") or {}
+            if c.get("id") is not None:
+                found = str(c["id"])
+                print(f"Son mesajın geldiği sohbet: {c.get('title') or c.get('username') or c.get('first_name')} (ID {found})")
+                break
+    except (HttpError, ValueError):
+        pass
+    chat = ask("Chat ID", found or chat)
+    if not chat:
+        print("Chat ID girilmedi, değişiklik yapılmadı.")
+        return cfg
+    update_env_file({"TELEGRAM_BOT_TOKEN": token, "TELEGRAM_CHAT_ID": chat})
+    print(f"Kaydedildi: {Path(ENV_FILE).resolve()}")
+    cfg.telegram.bot_token = token
+    cfg.telegram.chat_id = chat
+    if yes("Test mesajı gönderilsin mi?"):
+        send_test_message(cfg)
+    return cfg
+
+
+def model_status(cfg: AppConfig) -> str:
+    pass  # (bundled) from qse.learning.registry import ModelRegistry
+
+    reg = ModelRegistry(cfg.learning.models_dir)
+    v = reg.active_version()
+    return v or "yok (kalibre edilmemiş: Telegram yayını gölge modda kalır)"
+
+
+def run_menu(config_path: str | None, run_command) -> int:
+    """``run_command(cfg, argv_list)`` executes a CLI sub-command (shared with the argument parser)."""
+    cfg = load_config(config_path)
+    while True:
+        print("\n" + "=" * 56)
+        print(" QSE — Binance Futures 5m Quant Signal Engine")
+        print("=" * 56)
+        print(f" Klasör   : {Path.cwd()}")
+        print(f" Telegram : {'ayarlı' if telegram_configured(cfg) else 'AYARLI DEĞİL'}  (yayın modu: {cfg.telegram.publish_mode})")
+        print(f" Model    : {model_status(cfg)}")
+        print("-" * 56)
+        print(" 1) Canlı sinyal motorunu başlat")
+        print(" 2) Binance bağlantı testi + TOP-20 tarama")
+        print(" 3) Telegram ayarları (token / chat id)")
+        print(" 4) Telegram test mesajı gönder")
+        print(" 5) Backtest (geçmiş veriyle test)")
+        print(" 6) Model durumu")
+        print(" 0) Çıkış")
+        choice = ask("Seçiminiz", "1")
+        if choice == "0":
+            return 0
+        try:
+            if choice == "1":
+                if not telegram_configured(cfg) and yes("Telegram ayarlı değil. Şimdi ayarlansın mı?"):
+                    cfg = setup_telegram(cfg)
+                print("Canlı motor başlıyor. Durdurmak için Ctrl+C (Pydroid: durdur düğmesi).")
+                if is_android():
+                    print("İpucu: Android'de pil optimizasyonunu Pydroid için kapatın ve ekranı açık tutun; aksi halde sistem uygulamayı durdurabilir.")
+                run_command(["live"])
+                cfg = load_config(config_path)
+            elif choice == "2":
+                run_command(["scan"])
+            elif choice == "3":
+                cfg = setup_telegram(cfg)
+            elif choice == "4":
+                send_test_message(cfg)
+            elif choice == "5":
+                days = int(ask("Kaç günlük test (önerilen 3-14)", "7"))
+                syms = ask("Semboller (virgülle)", "BTCUSDT,ETHUSDT,SOLUSDT").replace(" ", "").upper()
+                end = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400))
+                start = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 86400 * (days + 1)))
+                print(f"Veri Binance arşivinden indirilecek (sembol başına ~5-10 MB). Dönem: {start} .. {end}")
+                run_command(["backtest", "--start", start, "--end", end, "--symbols", syms, "--out", "reports/menu"])
+            elif choice == "6":
+                run_command(["model", "list"])
+            else:
+                print("Geçersiz seçim.")
+        except KeyboardInterrupt:
+            print("\nDurduruldu.")
+        except (ValueError, RuntimeError, OSError) as e:
+            print(f"Hata: {e}")
 
 
 # ==================================================================================================
@@ -669,7 +1151,7 @@ def setup_logging(level: str = "INFO", json_format: bool = True, file: str | Non
         fh = logging.handlers.RotatingFileHandler(file, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8")
         fh.setFormatter(JsonFormatter())
         root.addHandler(fh)
-    for noisy in ("websockets", "aiohttp.access", "asyncio"):
+    for noisy in ("websockets", "asyncio"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
@@ -4273,7 +4755,17 @@ class EventCalendar:
             return
         self._mtime = st.st_mtime
         try:
-            data = yaml.safe_load(self.path.read_text(encoding="utf-8")) or {}
+            text = self.path.read_text(encoding="utf-8")
+            if self.path.suffix.lower() == ".json":
+                data = json.loads(text) or {}
+            else:
+                try:
+                    import yaml
+                except ImportError:
+                    log.warning("PyYAML not installed: cannot read %s (use a .json calendar or pip install PyYAML)", self.path)
+                    self.events = []
+                    return
+                data = yaml.safe_load(text) or {}
             evs = []
             for e in data.get("events", []) or []:
                 evs.append(EconomicEvent(str(e["name"]), parse_date(str(e["time"])), str(e.get("impact", "high")).lower(),
@@ -5518,7 +6010,7 @@ class ArchiveClient:
         url = f"{self.base}/{rel}"
         for attempt in range(4):
             try:
-                with urllib.request.urlopen(url, timeout=self.timeout) as r:
+                with urllib.request.urlopen(url, timeout=self.timeout, context=ssl_context()) as r:
                     data = r.read()
                 path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = path.with_suffix(".part")
@@ -5694,7 +6186,7 @@ class ArchiveClient:
         marker = ""
         for _ in range(50):
             url = f"{self.list_url}?prefix={prefix}&delimiter=/" + (f"&marker={marker}" if marker else "")
-            with urllib.request.urlopen(url, timeout=self.timeout) as r:
+            with urllib.request.urlopen(url, timeout=self.timeout, context=ssl_context()) as r:
                 xml = r.read().decode()
             found = re.findall(r"<Prefix>" + re.escape(prefix) + r"([^/<]+)/</Prefix>", xml)
             syms.extend(found)
@@ -8548,6 +9040,8 @@ TFS = (Timeframe.M1, Timeframe.M5, Timeframe.M15, Timeframe.H1, Timeframe.H4)
 WARMUP_DAYS = {Timeframe.M1: 2, Timeframe.M5: 5, Timeframe.M15: 8, Timeframe.H1: 14, Timeframe.H4: 45}
 
 
+
+
 # ---------------------------------------------------------------------------
 # Records
 # ---------------------------------------------------------------------------
@@ -9007,23 +9501,42 @@ def run_phase1(cfg: AppConfig, start_ms: int, end_ms: int, symbols: list[str] | 
             days_by_sym.setdefault(s, []).append(day)
     jobs = [{"cfg": cfg.model_dump(), "symbol": s, "start": start_ms, "end": end_ms, "active_days": days}
             for s, days in days_by_sym.items()]
-    n_workers = workers or bc.workers or (os.cpu_count() or 2)
+    n_workers = workers or bc.workers or (1 if is_android() else (os.cpu_count() or 2))
     records: list[CandidateRecord] = []
     stats: dict[str, Any] = {"symbols": {}, "pool": pool, "daily_top": {k: sorted(v) for k, v in tops.items()}}
-    with cf.ProcessPoolExecutor(n_workers) as ex:
-        futs = {ex.submit(simulate_symbol, j): j["symbol"] for j in jobs}
-        for fut in cf.as_completed(futs):
-            sym = futs[fut]
+    def collect(sym: str, res: dict[str, Any] | None, err: Exception | None) -> None:
+        if err is not None:
+            log.error("symbol simulation failed: %s (%r)", sym, err)
+            stats["symbols"][sym] = {"error": repr(err)}
+            return
+        assert res is not None
+        records.extend(CandidateRecord(**r) for r in res["records"])
+        stats["symbols"][sym] = {k: res.get(k) for k in ("evals", "errors", "seconds", "tick")} | {"records": len(res["records"])}
+        if progress:
+            log.info("symbol done", extra={"data": {"symbol": sym, **stats["symbols"][sym]}})
+
+    pool = None
+    if n_workers > 1 and len(jobs) > 1:
+        try:
+            pool = cf.ProcessPoolExecutor(n_workers)
+        except (ImportError, OSError, NotImplementedError) as e:
+            # e.g. Android: no working sem_open -> multiprocessing is unavailable
+            log.warning("process pool unavailable (%r): running symbols sequentially", e)
+    if pool is None:
+        for j in jobs:
             try:
-                res = fut.result()
+                collect(j["symbol"], simulate_symbol(j), None)
             except Exception as e:
-                log.exception("symbol simulation failed: %s", sym)
-                stats["symbols"][sym] = {"error": repr(e)}
-                continue
-            records.extend(CandidateRecord(**r) for r in res["records"])
-            stats["symbols"][sym] = {k: res.get(k) for k in ("evals", "errors", "seconds", "tick")} | {"records": len(res["records"])}
-            if progress:
-                log.info("symbol done", extra={"data": {"symbol": sym, **stats["symbols"][sym]}})
+                log.exception("symbol simulation failed: %s", j["symbol"])
+                collect(j["symbol"], None, e)
+    else:
+        with pool as ex:
+            futs = {ex.submit(simulate_symbol, j): j["symbol"] for j in jobs}
+            for fut in cf.as_completed(futs):
+                try:
+                    collect(futs[fut], fut.result(), None)
+                except Exception as e:
+                    collect(futs[fut], None, e)
     stats["elapsed_s"] = time.time() - t0
     return records, stats
 
@@ -9333,7 +9846,19 @@ class ModelRegistry:
         tmp.write_text(json.dumps(d, indent=1), encoding="utf-8")
         tmp.replace(self.path)
 
+    def _materialize_embedded(self) -> None:
+        """Before the first write, persist the embedded model as an ordinary, active version so that
+        creating models/registry.json (e.g. by a quick backtest) never silently drops it."""
+        if self.path.is_file() or not EMBEDDED_MODEL_JSON:
+            return
+        m = CalibratedModel.from_json(EMBEDDED_MODEL_JSON)
+        (self.dir / f"calibration-{m.version}.json").write_text(EMBEDDED_MODEL_JSON, encoding="utf-8")
+        self._write({"active": m.version, "history": [{"version": m.version, "created": int(time.time()), "source": "embedded",
+                                                       "activated": True, "previous_active": None,
+                                                       "validation": m.meta.get("validation", {})}]})
+
     def save(self, model: CalibratedModel, validation: dict, activate: bool) -> Path:
+        self._materialize_embedded()
         p = self.dir / f"calibration-{model.version}.json"
         model.meta["validation"] = validation
         p.write_text(model.to_json(), encoding="utf-8")
@@ -9372,6 +9897,7 @@ class ModelRegistry:
 
     def rollback(self, reason: str) -> str | None:
         """Re-activate the previously active version (or the prior if none)."""
+        self._materialize_embedded()
         reg = self._read()
         cur = reg.get("active")
         prev = None
@@ -9386,6 +9912,7 @@ class ModelRegistry:
         return prev
 
     def set_active(self, version: str | None) -> None:
+        self._materialize_embedded()
         reg = self._read()
         if version is not None and not (self.dir / f"calibration-{version}.json").is_file():
             raise FileNotFoundError(version)
@@ -9827,23 +10354,13 @@ class BinanceRest:
         self.weights = WeightLimiter(cfg.max_weight_per_min, cfg.weight_safety_fraction)
         self.fdata = CountLimiter(cfg.futures_data_max_per_5min, 300.0, cfg.futures_data_safety_fraction)
         self.breakers = {g: CircuitBreaker(g, cfg.circuit_failure_threshold, cfg.circuit_reset_s) for g in ("market", "futures_data")}
-        self._session: aiohttp.ClientSession | None = None
+        headers = {"X-MBX-APIKEY": cfg.api_key} if cfg.api_key else {}
+        self.http = HttpClient(cfg.request_timeout_s, max_workers=8, headers=headers)
         self.stats = {"requests": 0, "errors": 0, "retries": 0, "last_error": ""}
         self.server_time_offset_ms = 0
 
-    async def session(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
-            timeout = aiohttp.ClientTimeout(total=self.cfg.request_timeout_s)
-            conn = aiohttp.TCPConnector(limit=20, ttl_dns_cache=300)
-            headers = {"User-Agent": "qse-signal-engine/1.0"}
-            if self.cfg.api_key:
-                headers["X-MBX-APIKEY"] = self.cfg.api_key
-            self._session = aiohttp.ClientSession(timeout=timeout, connector=conn, headers=headers, trust_env=True)
-        return self._session
-
     async def close(self) -> None:
-        if self._session is not None and not self._session.closed:
-            await self._session.close()
+        await self.http.close()
 
     async def get(self, path: str, params: dict[str, Any] | None = None, weight: int = 1, group: str = "market") -> Any:
         br = self.breakers[group]
@@ -9854,26 +10371,28 @@ class BinanceRest:
             if group == "futures_data":
                 await self.fdata.acquire()
             await self.weights.acquire(weight)
-            sess = await self.session()
             self.stats["requests"] += 1
             try:
-                async with sess.get(self.base + path, params=params) as resp:
-                    used = resp.headers.get("X-MBX-USED-WEIGHT-1M")
-                    self.weights.update_from_header(int(used) if used and used.isdigit() else None)
-                    if resp.status == 200:
-                        data = await resp.json(content_type=None)
-                        br.success()
-                        return data
-                    body = await resp.text()
-                    if resp.status in (418, 429):
-                        ra = float(resp.headers.get("Retry-After", "60" if resp.status == 418 else "5"))
-                        self.weights.pause(ra)
-                        log.warning("binance rate limit", extra={"data": {"status": resp.status, "retry_after": ra, "path": path}})
-                        raise BinanceRestError(resp.status, body)
-                    if 400 <= resp.status < 500:
-                        br.success()  # request-level error, endpoint is healthy
-                        raise BinanceRestError(resp.status, body)
+                resp = await self.http.get(self.base + path, params)
+                used = resp.headers.get("x-mbx-used-weight-1m")
+                self.weights.update_from_header(int(used) if used and used.isdigit() else None)
+                if resp.status == 200:
+                    try:
+                        data = resp.json()
+                    except ValueError as e:
+                        raise BinanceRestError(502, f"invalid JSON: {e}") from e
+                    br.success()
+                    return data
+                body = resp.text()
+                if resp.status in (418, 429):
+                    ra = float(resp.headers.get("retry-after", "60" if resp.status == 418 else "5"))
+                    self.weights.pause(ra)
+                    log.warning("binance rate limit", extra={"data": {"status": resp.status, "retry_after": ra, "path": path}})
                     raise BinanceRestError(resp.status, body)
+                if 400 <= resp.status < 500:
+                    br.success()  # request-level error, endpoint is healthy
+                    raise BinanceRestError(resp.status, body)
+                raise BinanceRestError(resp.status, body)
             except BinanceRestError as e:
                 retryable = e.status >= 500 or e.status in (418, 429)
                 if not retryable or attempt >= self.cfg.max_retries:
@@ -9882,7 +10401,7 @@ class BinanceRest:
                     if retryable:
                         br.failure()
                     raise
-            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+            except (HttpError, asyncio.TimeoutError) as e:
                 if attempt >= self.cfg.max_retries:
                     self.stats["errors"] += 1
                     self.stats["last_error"] = repr(e)
@@ -9965,6 +10484,217 @@ class BinanceRest:
             out.append(DerivativesSnapshot(ts=ts, open_interest=float(x["sumOpenInterest"]), open_interest_value=float(x["sumOpenInterestValue"]),
                                            top_trader_ls_ratio=top_m.get(ts, float("nan")), global_ls_ratio=glob_m.get(ts, float("nan"))))
         return out
+
+
+# ==================================================================================================
+# qse.exchange.wsclient
+# Minimal RFC 6455 WebSocket client on asyncio streams (standard library only).
+# ==================================================================================================
+
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class ConnectionClosed(Exception):
+    def __init__(self, code: int = 1006, reason: str = "") -> None:
+        super().__init__(f"websocket closed ({code}) {reason}".strip())
+        self.code = code
+        self.reason = reason
+
+
+class MiniWebSocket:
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter, max_size: int) -> None:
+        self.reader = reader
+        self.writer = writer
+        self.max_size = max_size
+        self._send_lock = asyncio.Lock()
+        self.closed = False
+        self._ping_task: asyncio.Task | None = None
+
+    # ------------------------------------------------------------------ connect
+    @classmethod
+    async def open(cls, url: str, open_timeout: float = 15.0, max_size: int = 2**24, ping_interval: float | None = 30.0,
+                   user_agent: str = "qse-signal-engine/1.0") -> "MiniWebSocket":
+        u = urllib.parse.urlsplit(url)
+        if u.scheme not in ("ws", "wss"):
+            raise ValueError(f"unsupported websocket URL: {url}")
+        secure = u.scheme == "wss"
+        host = u.hostname or ""
+        port = u.port or (443 if secure else 80)
+        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port, ssl=ssl_context() if secure else None, server_hostname=host if secure else None,
+                                    limit=2**20),
+            open_timeout,
+        )
+        key = base64.b64encode(os.urandom(16)).decode()
+        host_hdr = host if u.port is None else f"{host}:{port}"
+        req = (f"GET {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: {user_agent}\r\n\r\n")
+        writer.write(req.encode())
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), open_timeout)
+        lines = head.decode("latin-1").split("\r\n")
+        status = lines[0].split(" ", 2)
+        if len(status) < 2 or status[1] != "101":
+            writer.close()
+            raise ConnectionError(f"websocket handshake failed: {lines[0]}")
+        headers = {}
+        for ln in lines[1:]:
+            if ":" in ln:
+                k, v = ln.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        expect = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest()).decode()
+        if headers.get("sec-websocket-accept") != expect:
+            writer.close()
+            raise ConnectionError("websocket handshake: bad Sec-WebSocket-Accept")
+        ws = cls(reader, writer, max_size)
+        if ping_interval:
+            ws._ping_task = asyncio.create_task(ws._keepalive(ping_interval))
+        return ws
+
+    # ------------------------------------------------------------------ frames
+    async def _send_frame(self, opcode: int, payload: bytes) -> None:
+        if self.closed and opcode != 0x8:
+            raise ConnectionClosed(1006, "send on closed socket")
+        n = len(payload)
+        head = bytes([0x80 | opcode])
+        if n < 126:
+            head += bytes([0x80 | n])
+        elif n < 65536:
+            head += bytes([0x80 | 126]) + struct.pack("!H", n)
+        else:
+            head += bytes([0x80 | 127]) + struct.pack("!Q", n)
+        mask = os.urandom(4)
+        masked = _xor_mask(payload, mask)
+        async with self._send_lock:
+            self.writer.write(head + mask + masked)
+            await self.writer.drain()
+
+    async def _read_frame(self) -> tuple[bool, int, bytes]:
+        try:
+            b1, b2 = await self.reader.readexactly(2)
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            n = b2 & 0x7F
+            if n == 126:
+                (n,) = struct.unpack("!H", await self.reader.readexactly(2))
+            elif n == 127:
+                (n,) = struct.unpack("!Q", await self.reader.readexactly(8))
+            if n > self.max_size:
+                raise ConnectionClosed(1009, "message too big")
+            mask = await self.reader.readexactly(4) if masked else b""
+            data = await self.reader.readexactly(n) if n else b""
+        except (asyncio.IncompleteReadError, ConnectionError) as e:
+            self.closed = True
+            raise ConnectionClosed(1006, repr(e)) from e
+        if masked:
+            data = _xor_mask(data, mask)
+        return fin, opcode, data
+
+    async def recv(self) -> str | bytes:
+        parts: list[bytes] = []
+        first_op = None
+        while True:
+            fin, op, data = await self._read_frame()
+            if op == 0x9:  # ping -> pong
+                await self._send_frame(0xA, data)
+                continue
+            if op == 0xA:  # pong
+                continue
+            if op == 0x8:  # close
+                code = struct.unpack("!H", data[:2])[0] if len(data) >= 2 else 1005
+                if not self.closed:
+                    try:
+                        await self._send_frame(0x8, data[:2])
+                    except (ConnectionError, ConnectionClosed):
+                        pass
+                self.closed = True
+                raise ConnectionClosed(code, data[2:].decode("utf-8", errors="replace"))
+            if op in (0x1, 0x2):
+                first_op = op
+                parts = [data]
+            elif op == 0x0:
+                parts.append(data)
+            if sum(len(p) for p in parts) > self.max_size:
+                raise ConnectionClosed(1009, "message too big")
+            if fin and first_op is not None:
+                msg = b"".join(parts)
+                return msg.decode("utf-8") if first_op == 0x1 else msg
+
+    async def send(self, data: str | bytes) -> None:
+        if isinstance(data, str):
+            await self._send_frame(0x1, data.encode("utf-8"))
+        else:
+            await self._send_frame(0x2, data)
+
+    async def close(self, code: int = 1000) -> None:
+        if self._ping_task is not None:
+            self._ping_task.cancel()
+        if not self.closed:
+            self.closed = True
+            try:
+                await asyncio.wait_for(self._send_frame(0x8, struct.pack("!H", code)), 2.0)
+            except (ConnectionError, ConnectionClosed, asyncio.TimeoutError, OSError):
+                pass
+        try:
+            self.writer.close()
+        except OSError:
+            pass
+
+    async def _keepalive(self, interval: float) -> None:
+        while not self.closed:
+            await asyncio.sleep(interval)
+            try:
+                await self._send_frame(0x9, b"qse")
+            except (ConnectionError, ConnectionClosed, OSError):
+                return
+
+    async def __aenter__(self) -> "MiniWebSocket":
+        return self
+
+    async def __aexit__(self, *exc) -> None:
+        await self.close()
+
+
+def _xor_mask(data: bytes, mask: bytes) -> bytes:
+    n = len(data)
+    if n == 0:
+        return data
+    m = (mask * (n // 4 + 1))[:n]
+    return (int.from_bytes(data, "big") ^ int.from_bytes(m, "big")).to_bytes(n, "big")
+
+
+class _Connect:
+    """``async with ws_connect(...) as ws`` for the built-in client."""
+
+    def __init__(self, url: str, **kw) -> None:
+        self.url = url
+        self.kw = kw
+        self.ws: MiniWebSocket | None = None
+
+    async def __aenter__(self) -> MiniWebSocket:
+        self.ws = await MiniWebSocket.open(self.url, **self.kw)
+        return self.ws
+
+    async def __aexit__(self, *exc) -> None:
+        if self.ws is not None:
+            await self.ws.close()
+
+
+def ws_connect(url: str, client: str = "auto", open_timeout: float = 15.0, ping_interval: float = 60.0,
+               max_size: int = 2**24):
+    """Open a WebSocket with the ``websockets`` package when available, else the built-in client."""
+    if client in ("auto", "websockets"):
+        try:
+            import websockets
+
+            return websockets.connect(url, open_timeout=open_timeout, ping_interval=ping_interval, ping_timeout=ping_interval,
+                                      max_size=max_size, close_timeout=5)
+        except ImportError:
+            if client == "websockets":
+                raise
+    return _Connect(url, open_timeout=open_timeout, ping_interval=ping_interval, max_size=max_size)
 
 
 # ==================================================================================================
@@ -10108,8 +10838,8 @@ class WSManager:
             initial = sorted(c.streams)[:50]  # keep the URL short; the rest is subscribed in-band
             url = f"{c.url_base}/stream?streams=" + "/".join(initial)
             try:
-                async with websockets.connect(url, open_timeout=self.cfg.ws_open_timeout_s, ping_interval=self.cfg.ws_ping_interval_s,
-                                              ping_timeout=self.cfg.ws_ping_interval_s, max_size=2**24, close_timeout=5) as ws:
+                async with ws_connect(url, self.cfg.ws_client, open_timeout=self.cfg.ws_open_timeout_s,
+                                      ping_interval=self.cfg.ws_ping_interval_s, max_size=2**24) as ws:
                     c.ws = ws
                     first = c.stats.connects > 0
                     c.stats.connects += 1
@@ -10536,7 +11266,7 @@ class HealthMonitor:
         self.degraded_reason = ""
         self.started = time.time()
         self._tasks: list[asyncio.Task] = []
-        self._runner: web.AppRunner | None = None
+        self._server: asyncio.AbstractServer | None = None
         self.on_degraded_change: list[Callable[[bool, str], None]] = []
         self.checks: list[Callable[[], tuple[bool, str]]] = []
 
@@ -10595,13 +11325,8 @@ class HealthMonitor:
     async def start(self) -> None:
         self._tasks = [asyncio.create_task(self._lag_loop(), name="health-lag"), asyncio.create_task(self._log_loop(), name="health-log")]
         if self.cfg.http_enabled:
-            app = web.Application()
-            app.router.add_get("/health", self._http_health)
-            self._runner = web.AppRunner(app, access_log=None)
-            await self._runner.setup()
-            site = web.TCPSite(self._runner, self.cfg.host, self.cfg.port)
             try:
-                await site.start()
+                self._server = await asyncio.start_server(self._handle_http, self.cfg.host, self.cfg.port)
                 log.info("health endpoint", extra={"data": {"url": f"http://{self.cfg.host}:{self.cfg.port}/health"}})
             except OSError as e:
                 log.warning("health endpoint not started", extra={"data": {"error": repr(e)}})
@@ -10610,12 +11335,31 @@ class HealthMonitor:
         for t in self._tasks:
             t.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
-        if self._runner is not None:
-            await self._runner.cleanup()
+        if self._server is not None:
+            self._server.close()
+            await self._server.wait_closed()
 
-    async def _http_health(self, request: web.Request) -> web.Response:
-        snap = self.snapshot()
-        return web.json_response(snap, status=503 if self.degraded else 200, dumps=lambda o: json.dumps(o, default=str))
+    async def _handle_http(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """Minimal HTTP/1.1 handler: GET /health -> JSON (503 when degraded)."""
+        try:
+            line = await asyncio.wait_for(reader.readline(), 5.0)
+            while True:  # drain request headers
+                h = await asyncio.wait_for(reader.readline(), 5.0)
+                if h in (b"\r\n", b"\n", b""):
+                    break
+            parts = line.decode("latin-1").split()
+            if len(parts) >= 2 and parts[0] == "GET" and parts[1].split("?")[0] in ("/health", "/"):
+                body = json.dumps(self.snapshot(), default=str).encode()
+                status = "503 Service Unavailable" if self.degraded else "200 OK"
+            else:
+                body, status = b'{"error": "not found"}', "404 Not Found"
+            writer.write(f"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+                         f"Connection: close\r\n\r\n".encode() + body)
+            await writer.drain()
+        except (asyncio.TimeoutError, ConnectionError, OSError):
+            pass  # client went away; nothing to answer
+        finally:
+            writer.close()
 
 
 # ==================================================================================================
@@ -10636,7 +11380,7 @@ class TelegramManager:
     def __init__(self, cfg: TelegramConfig) -> None:
         self.cfg = cfg
         self.q: asyncio.Queue[OutMsg] = asyncio.Queue()
-        self._session: aiohttp.ClientSession | None = None
+        self._http_client: HttpClient | None = None
         self._task: asyncio.Task | None = None
         self._last_sent: dict[str, float] = {}
         self._pause_until = 0.0
@@ -10658,8 +11402,8 @@ class TelegramManager:
         if self._task is not None:
             self._task.cancel()
             await asyncio.gather(self._task, return_exceptions=True)
-        if self._session is not None and not self._session.closed:
-            await self._session.close()
+        if self._http_client is not None:
+            await self._http_client.close()
 
     # ------------------------------------------------------------------ public API
     def send(self, text: str, chat_id: str | None = None, reply_to: int | None = None) -> asyncio.Future:
@@ -10689,10 +11433,10 @@ class TelegramManager:
         return fut
 
     # ------------------------------------------------------------------ worker
-    async def _http(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=self.cfg.timeout_s), trust_env=True)
-        return self._session
+    def _http(self) -> HttpClient:
+        if self._http_client is None:
+            self._http_client = HttpClient(self.cfg.timeout_s, max_workers=2)
+        return self._http_client
 
     async def _worker(self) -> None:
         while True:
@@ -10725,10 +11469,9 @@ class TelegramManager:
             return self._dry_id if m.method == "sendMessage" else True
         url = f"{self.cfg.api_base}/bot{self.cfg.bot_token}/{m.method}"
         try:
-            sess = await self._http()
-            async with sess.post(url, json=m.payload) as resp:
-                data = await resp.json(content_type=None)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+            resp = await self._http().request("POST", url, json_body=m.payload)
+            data = resp.json() or {}
+        except (HttpError, asyncio.TimeoutError, ValueError) as e:
             self.stats["failed"] += 1
             raise _Retry(repr(e)[:150])
         if data.get("ok"):
@@ -11851,12 +12594,19 @@ async def run_scan_once(cfg: AppConfig) -> int:
 
 
 
+CONFIG_CANDIDATES = ("config/config.yaml", "config/config.json", "config.yaml", "config.json")
 
-def main(argv: list[str] | None = None) -> int:
+
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="qse", description="Binance USDT-M Futures 5m Quant Signal Engine")
-    ap.add_argument("--config", default=None, help="YAML config file (defaults: built-in)")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    ap.add_argument("--config", default=None, help="YAML/JSON config file (default: auto-detect, else built-in defaults)")
+    ap.add_argument("--home", default=None, help="working directory (default: the folder of this file)")
+    sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("live", help="run the live signal engine")
+    sub.add_parser("scan", help="one-off dynamic TOP-N scan (needs exchange access)")
+    sub.add_parser("setup", help="Telegram setup wizard (writes .env)")
+    sub.add_parser("test-telegram", help="send a Telegram test message")
+    sub.add_parser("menu", help="interactive menu")
     b = sub.add_parser("backtest", help="historical replay + walk-forward + calibration report")
     b.add_argument("--start", required=True)
     b.add_argument("--end", required=True)
@@ -11871,9 +12621,10 @@ def main(argv: list[str] | None = None) -> int:
     m = sub.add_parser("model", help="calibration model registry")
     m.add_argument("action", choices=["list", "rollback", "activate", "prior"])
     m.add_argument("version", nargs="?")
-    sub.add_parser("scan", help="one-off dynamic TOP-N scan (needs exchange access)")
-    args = ap.parse_args(argv)
+    return ap
 
+
+def run_command(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     lc = cfg.logging
     setup_logging(lc.level, lc.json_format, lc.file if args.cmd == "live" else None, lc.max_bytes, lc.backup_count)
@@ -11896,7 +12647,11 @@ def main(argv: list[str] | None = None) -> int:
 
         reg = ModelRegistry(cfg.learning.models_dir)
         if args.action == "list":
-            print(json.dumps(reg._read(), indent=1))
+            print(f"active model: {reg.active_version() or 'none (prior, uncalibrated)'}")
+            for h in reg._read().get("history", []):
+                val = h.get("validation", {})
+                print(f"  {h.get('version')}  activated={h.get('activated')}  holdout_passed={val.get('passed')}"
+                      f"  train_n={val.get('train', {}).get('n')}")
         elif args.action == "rollback":
             print("active:", reg.rollback("manual rollback"))
         elif args.action == "activate":
@@ -11910,6 +12665,11 @@ def main(argv: list[str] | None = None) -> int:
         pass  # (bundled) from qse.core.app import run_scan_once
 
         return asyncio.run(run_scan_once(cfg))
+    if args.cmd == "setup":
+        setup_telegram(cfg)
+        return 0
+    if args.cmd == "test-telegram":
+        return 0 if send_test_message(cfg) else 1
     if args.cmd == "live":
         pass  # (bundled) from qse.core.app import LiveApp
 
@@ -11920,6 +12680,28 @@ def main(argv: list[str] | None = None) -> int:
             pass
         return 0
     return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
+    home = Path(args.home) if args.home else Path(sys.argv[0] or __file__).resolve().parent
+    if home.is_dir():
+        os.chdir(home)
+    if args.config is None:
+        args.config = next((c for c in CONFIG_CANDIDATES if Path(c).is_file()), None)
+    if args.cmd in (None, "menu"):
+        interactive = bool(sys.stdin) and sys.stdin.isatty()
+        if args.cmd is None and not interactive and not hasattr(sys, "getandroidapilevel"):
+            ap.print_help()  # no terminal attached and no command: print usage instead of waiting for input
+            return 0
+
+        def sub_command(argv_list: list[str]) -> int:
+            sub_args = ap.parse_args((["--config", args.config] if args.config else []) + argv_list)
+            return run_command(sub_args)
+
+        return run_menu(args.config, sub_command)
+    return run_command(args)
 
 
 if __name__ == "__main__":

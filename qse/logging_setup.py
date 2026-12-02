@@ -71,7 +71,7 @@ def setup_logging(level: str = "INFO", json_format: bool = True, file: str | Non
         fh = logging.handlers.RotatingFileHandler(file, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8")
         fh.setFormatter(JsonFormatter())
         root.addHandler(fh)
-    for noisy in ("websockets", "aiohttp.access", "asyncio"):
+    for noisy in ("websockets", "asyncio"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
 

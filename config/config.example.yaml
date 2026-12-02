@@ -1,5 +1,5 @@
 # QSE configuration (generated from qse/config.py defaults).
-# Copy to config/config.yaml. Secrets come from the environment / .env (see .env.example).
+# Copy to config/config.yaml (or config/config.json). Secrets come from the environment / .env.
 # Values shown are the defaults; delete any key you do not want to override.
 # telegram.publish_mode: calibrated_only (default) | always | shadow  -- see README "Performans ölçüm raporu".
 binance:
@@ -14,10 +14,11 @@ binance:
   futures_data_safety_fraction: 0.5
   ws_max_streams_per_conn: 200
   ws_max_msgs_per_sec: 4.0
-  ws_proactive_reconnect_s: 82800.0
+  ws_proactive_reconnect_s: 82800
   ws_stale_timeout_s: 30.0
   ws_open_timeout_s: 15.0
   ws_ping_interval_s: 60.0
+  ws_client: auto
   ws_max_backoff_s: 60.0
   depth_snapshot_limit: 1000
   depth_stream_speed: 100ms
@@ -318,7 +319,7 @@ health:
   degraded_symbol_fraction: 0.5
 logging:
   level: INFO
-  json_format: true
+  json_format: false
   file: logs/qse.log
   max_bytes: 20000000
   backup_count: 5

@@ -209,8 +209,8 @@ gösterilmez ("n/a until the model is calibrated") ve güven "PRIOR — uncalibr
 
 ## Kurulum ve çalıştırma
 
-Gereksinim: Python ≥ 3.11 (3.13 ile test edildi), Binance'e erişimi olan bir ağ (bazı bölgeler/bulut IP'leri
-HTTP 451 alır).
+Gereksinim: Python ≥ 3.11 (3.11 ve 3.13 ile test edildi) + `numpy`; Binance'e erişimi olan bir ağ (bazı
+bölgeler/bulut IP'leri HTTP 451 alır). Geliştirme/test için `pip install -r requirements-dev.txt`.
 
 ```bash
 pip install -r requirements.txt
@@ -239,33 +239,42 @@ motor bunları **değiştirmez**, diske geri yazmaz ve loglarda maskeler (`safe_
 `logs/qse.log`. Telegram yalnızca geçerli sinyalleri alır; operasyon uyarıları için ayrı `TELEGRAM_ADMIN_CHAT_ID`
 kullanılabilir.
 
-### Tek dosya sürümü (`stp1.py`)
+### Tek dosya sürümü (`stp1.py`) — bilgisayar ve Android (Pydroid 3)
 
-Sistemin tamamı tek bir dosya olarak da gelir: [`stp1.py`](stp1.py) (~11.9k satır). Paketle aynı kod, aynı
-komutlar:
+Sistemin tamamı tek bir dosya olarak da gelir: [`stp1.py`](stp1.py) (~12.7k satır). Paketle aynı kod ve
+komutlar; **zorunlu tek bağımlılık `numpy`** (pydantic/aiohttp gerekmez; `websockets`, `PyYAML`, `certifi`,
+`orjson` yüklüyse otomatik kullanılır, yoksa yerleşik standart kütüphane karşılıkları devreye girer).
+Doğrulanmış kalibrasyon modeli dosyanın **içine gömülüdür**. Argümansız çalıştırılırsa Türkçe menü açılır.
+
+**Android / Pydroid 3:**
+1. Play Store'dan **Pydroid 3**'ü kurun. Menü → **Pip** → `numpy` yazıp kurun (önerilen ekler: `websockets`,
+   `certifi`).
+2. `stp1.py`'yi telefonda bir klasöre koyun (ör. `Documents/qse/`) ve Pydroid'de açıp **▶ Çalıştır**'a basın.
+3. Menüden **3) Telegram ayarları**: bot token'ını girin, Chat ID otomatik bulunur, `.env` dosyası kaydedilir,
+   test mesajı gönderilir.
+4. **2) Bağlantı testi** ile Binance erişimini ve TOP-20 listesini doğrulayın, sonra **1) Canlı motor**.
+5. Android'de Pydroid için pil optimizasyonunu kapatın ve ekranı açık tutun; aksi halde sistem uygulamayı
+   arka planda durdurabilir. Telefonda backtest tek çekirdekte sıralı çalışır (Android'de multiprocessing yok).
+
+**Bilgisayar:**
 
 ```bash
+pip install numpy websockets certifi        # yalnızca numpy zorunlu
+python stp1.py                               # menü (Telegram kurulumu, canlı motor, tarama, backtest)
+python stp1.py live | scan | setup | test-telegram | model list
 python stp1.py backtest --start 2026-10-01 --end 2026-11-25 --out reports/run1
-python stp1.py --config config/config.yaml live
-python stp1.py model list
 ```
 
-Doğrulanmış kalibrasyon modeli dosyanın **içine gömülüdür**; `stp1.py`'yi tek başına bir klasöre kopyalayıp
-çalıştırmanız yeterlidir (yanında `models/registry.json` varsa o kullanılır). Eksik kütüphane varsa dosya
-kurulum komutunu yazdırıp çıkar. Hızlı başlangıç:
-
-```bash
-pip install numpy pandas pydantic PyYAML aiohttp websockets orjson
-# stp1.py ile aynı klasöre .env:  TELEGRAM_BOT_TOKEN=...  ve  TELEGRAM_CHAT_ID=...
-python stp1.py scan      # Binance bağlantısını ve TOP-20 taramasını test eder
-python stp1.py live      # canlı motor (Ctrl+C ile güvenli kapanır)
-```
+Program dosyanın bulunduğu klasörde çalışır (`--home` ile değiştirilebilir): `.env`, `config/`, `models/`
+oradan okunur; `data/` (SQLite), `logs/`, `reports/`, `data_cache/` oraya yazılır. Telefonda kısa bir backtest
+çalıştırmak gömülü modeli **değiştirmez** (daha az veriyle eğitilmiş model otomatik aktive edilmez).
 
 `stp1.py` **otomatik üretilir**; doğruluk kaynağı `qse/` paketidir. Pakette değişiklik yaptıktan sonra
 `python tools/build_single_file.py` ile yeniden üretin (`--check` eski kalmışsa hata verir). Testler tek
-dosyanın güncel olduğunu, gerçek veride paketle **birebir aynı** planları ürettiğini, CLI'nin, kalıcılığın ve
-canlı uçtan uca akışın tek dosyadan çalıştığını doğrular (`tests/test_single_file.py`). Tek dosya `config/`,
-`models/` ve `.env` dosyalarını çalıştırıldığı dizinden okur.
+dosyanın güncel olduğunu, gerçek veride paketle **birebir aynı** planları ürettiğini, kendi başına (boş
+klasörde, gömülü modelle) çalıştığını, CLI'nin, kalıcılığın ve yerleşik WebSocket istemcisiyle canlı uçtan uca
+akışın çalıştığını doğrular; test paketi ayrıca **Python 3.11 + numpy 1.26, pydantic/aiohttp/websockets/
+PyYAML olmadan** da koşturuldu (Pydroid koşulları).
 
 ## Backtest metodolojisi
 
@@ -307,7 +316,7 @@ canlı uçtan uca akışın tek dosyadan çalıştığını doğrular (`tests/te
 ```
 $ pytest -q
 .......................................                                  [100%]
-39 passed in 46.53s          (Python 3.13, 4 vCPU)
+40 passed in 59.15s          (Python 3.13, 4 vCPU)
 ```
 
 Kapsam: indikatörlerin pandas referansıyla birebir doğrulanması; bar tamponu (boşluk/sıra/geçersiz bar
