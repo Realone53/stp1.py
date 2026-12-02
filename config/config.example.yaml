@@ -19,6 +19,9 @@ binance:
   ws_open_timeout_s: 15.0
   ws_ping_interval_s: 60.0
   ws_client: auto
+  # lite streams (phones): no per-symbol bookTicker stream, best bid/ask from the local L2 book,
+  # depth diffs every 500ms -> much less traffic/CPU. auto = on Android (Pydroid), off elsewhere.
+  lite_streams: auto
   ws_max_backoff_s: 60.0
   depth_snapshot_limit: 1000
   depth_stream_speed: 100ms
@@ -42,6 +45,16 @@ scanner:
   min_quote_volume_24h: 30000000.0
   max_spread_bps: 6.0
   min_book_depth_usd: 75000.0
+  depth_band_pct: 0.5
+  # "movers": biggest 24h gainers/losers, analysed on top of the TOP-N with looser (but sane) filters.
+  # Their Telegram signals carry a "TOP MOVER - high volatility" warning. movers_n: 0 disables.
+  movers_n: 8
+  movers_direction: both          # both | gainers | losers
+  movers_min_change_pct: 5.0      # |24h change| needed to count as a mover
+  movers_min_quote_volume: 20000000.0
+  movers_max_spread_bps: 12.0
+  movers_min_book_depth_usd: 25000.0
+  movers_max_atr_pct_15m: 12.0
   min_listing_age_days: 3.0
   exclude_symbols:
   - USDCUSDT

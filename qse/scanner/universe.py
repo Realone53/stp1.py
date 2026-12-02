@@ -38,6 +38,9 @@ class ScanRow:
     atr_pct: float = float("nan")
     rvol: float = float("nan")
     roc_1h: float = float("nan")
+    change_pct: float = 0.0  # signed 24h change
+    mover: bool = False  # candidate for the "movers" group
+    mover_excluded: str = ""
     depth_usd: float = float("nan")
 
 
@@ -78,8 +81,9 @@ class Scanner:
         self.current: dict[str, float] = {}  # symbol -> time added (monotonic)
         self.last_rows: list[ScanRow] = []
         self.last_scan_ts = 0.0
+        self.movers: dict[str, float] = {}  # symbol -> 24h change of the current movers group
 
-    def eligible(self, info: SymbolInfo | None, ticker: dict | None, now_ms: int) -> str:
+    def eligible(self, info: SymbolInfo | None, ticker: dict | None, now_ms: int, min_qv: float | None = None) -> str:
         sc = self.cfg.scanner
         if info is None:
             return "no exchange info"
@@ -95,20 +99,24 @@ class Scanner:
             return "listed too recently (insufficient history)"
         if ticker is None:
             return "no ticker"
-        if ticker["quote_volume"] < sc.min_quote_volume_24h:
+        if ticker["quote_volume"] < (sc.min_quote_volume_24h if min_qv is None else min_qv):
             return "24h quote volume below minimum"
         return ""
 
     def stage1(self, infos: dict[str, SymbolInfo], tickers: dict[str, dict], now_ms: int) -> list[ScanRow]:
         rows = []
+        sc = self.cfg.scanner
+        floor = min(sc.min_quote_volume_24h, sc.movers_min_quote_volume) if sc.movers_n > 0 else sc.min_quote_volume_24h
         for sym, info in infos.items():
             t = tickers.get(sym)
-            why = self.eligible(info, t, now_ms)
+            why = self.eligible(info, t, now_ms, floor)
             if why:
                 continue
             assert t is not None
             rng = (t["high"] - t["low"]) / t["last"] * 100 if t["last"] > 0 else 0.0
-            rows.append(ScanRow(sym, quote_volume=t["quote_volume"], components={"range24": rng, "chg": abs(t.get("change_pct", 0.0) or 0.0)}))
+            chg = t.get("change_pct", 0.0)
+            chg = chg if isinstance(chg, (int, float)) and math.isfinite(chg) else 0.0
+            rows.append(ScanRow(sym, quote_volume=t["quote_volume"], change_pct=chg, components={"range24": rng, "chg": abs(chg)}))
         if not rows:
             return []
         liq = cross_rank([math.log(r.quote_volume) for r in rows])
@@ -133,11 +141,11 @@ class Scanner:
                     kl = await self.rest.klines(r.symbol, "15m", limit=99)
                     dp = await self.rest.depth(r.symbol, 100)
                 except Exception as e:
-                    r.excluded = f"stage2 data error: {e!r}"[:120]
+                    r.excluded = r.mover_excluded = f"stage2 data error: {e!r}"[:120]
                     return
             closed = [k for k in kl if k.closed]
             if len(closed) < 60:
-                r.excluded = "insufficient 15m history"
+                r.excluded = r.mover_excluded = "insufficient 15m history"
                 return
             h = np.array([k.high for k in closed])
             l = np.array([k.low for k in closed])
@@ -163,7 +171,16 @@ class Scanner:
             prep = clamp((40 - bbw_pct) / 40, 0, 1) * clamp(vol_trend, 0, 1.5) / 1.5
             r.spread_bps, r.depth_usd = book_quality(bts.get(r.symbol), dp, sc.depth_band_pct)
             r.components.update(rvol=r.rvol, atr_pct=r.atr_pct, mom=abs(r.roc_1h) + 0.5 * abs(roc4), anomaly=vz, expansion=exp_, prep=prep)
-            if math.isfinite(r.spread_bps) and r.spread_bps > sc.max_spread_bps:
+            if r.mover:
+                if math.isfinite(r.spread_bps) and r.spread_bps > sc.movers_max_spread_bps:
+                    r.mover_excluded = f"spread {r.spread_bps:.1f} bps"
+                elif r.depth_usd < sc.movers_min_book_depth_usd:
+                    r.mover_excluded = f"thin book ({r.depth_usd / 1e3:.0f}k)"
+                elif not (sc.min_atr_pct_15m * 0.5 <= r.atr_pct <= sc.movers_max_atr_pct_15m):
+                    r.mover_excluded = f"ATR% {r.atr_pct:.2f} outside mover band"
+            if r.quote_volume < sc.min_quote_volume_24h:
+                r.excluded = "24h quote volume below minimum"
+            elif math.isfinite(r.spread_bps) and r.spread_bps > sc.max_spread_bps:
                 r.excluded = f"spread {r.spread_bps:.1f} bps"
             elif r.depth_usd < sc.min_book_depth_usd:
                 r.excluded = f"thin book ({r.depth_usd / 1e3:.0f}k)"
@@ -213,6 +230,12 @@ class Scanner:
         for cs in sc.context_symbols:
             if cs not in final and cs in by:
                 final.append(cs)
+        # movers: biggest 24h gainers / losers that passed the (looser) mover filters, on top of the TOP-N
+        cands = sorted((r for r in rows if r.mover and not r.mover_excluded and r.symbol not in final), key=lambda r: -abs(r.change_pct))
+        held = [r for r in cands if r.symbol in self.movers and now - self.current.get(r.symbol, now) < sc.min_tenure_s]
+        movers = (held + [r for r in cands if r not in held])[: sc.movers_n]
+        self.movers = {r.symbol: r.change_pct for r in movers}
+        final += [r.symbol for r in movers]
         added = set(final) - set(self.current)
         removed = (set(self.current) - set(final)) - pinned
         for s in added:
@@ -226,13 +249,27 @@ class Scanner:
         s1 = self.stage1(infos, tickers, now_ms)
         if not s1:
             return list(self.current), set(), set()
-        cand = s1[: self.cfg.scanner.stage2_candidates]
+        sc = self.cfg.scanner
+        cand = [r for r in s1 if r.quote_volume >= sc.min_quote_volume_24h][: sc.stage2_candidates]
+        if sc.movers_n > 0:
+            pool = [r for r in s1 if r.quote_volume >= sc.movers_min_quote_volume and abs(r.change_pct) >= sc.movers_min_change_pct]
+            if sc.movers_direction == "gainers":
+                pool = [r for r in pool if r.change_pct > 0]
+            elif sc.movers_direction == "losers":
+                pool = [r for r in pool if r.change_pct < 0]
+            pool.sort(key=lambda r: -abs(r.change_pct))
+            names = {r.symbol for r in cand}
+            for r in pool[: 2 * sc.movers_n] + [r for r in s1 if r.symbol in self.movers]:
+                r.mover = True  # previous movers are re-checked against the mover filters too
+                if r.symbol not in names:
+                    cand.append(r)
+                    names.add(r.symbol)
         names = {r.symbol for r in cand}
+        by1 = {r.symbol: r for r in s1}
         for s in list(self.current) + self.cfg.scanner.context_symbols:
-            if s not in names:
-                extra = next((r for r in s1 if r.symbol == s), None)
-                if extra is not None:
-                    cand.append(extra)
+            if s not in names and s in by1:
+                cand.append(by1[s])
+                names.add(s)
         rows = await self.stage2(cand)
         self.last_rows = rows
         self.last_scan_ts = time.time()

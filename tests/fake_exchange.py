@@ -182,8 +182,10 @@ class FakeBinance:
                 pu, U = pu + 100, pu + 101  # breaks pu == previous u -> client must resync
                 u = U + 4
             self.update_id[sym] = u
-            await self._push(f"{s}@depth@100ms", {"e": "depthUpdate", "E": t_new - 1, "T": t_new - 1, "s": sym, "U": U, "u": u,
-                                                  "pu": pu, "b": [[f"{c - 0.05:.2f}", "2.0"]], "a": [[f"{c + 0.05:.2f}", "2.0"]]})
+            diff = {"e": "depthUpdate", "E": t_new - 1, "T": t_new - 1, "s": sym, "U": U, "u": u,
+                    "pu": pu, "b": [[f"{c - 0.05:.2f}", "2.0"]], "a": [[f"{c + 0.05:.2f}", "2.0"]]}
+            for speed in ("100ms", "250ms", "500ms"):  # whichever update speed the client subscribed to
+                await self._push(f"{s}@depth@{speed}", diff)
             await self._push(f"{s}@bookTicker", {"e": "bookTicker", "u": u, "s": sym, "b": f"{c - 0.01:.2f}", "B": "3", "a": f"{c + 0.01:.2f}",
                                                  "A": "3", "T": t_new - 1, "E": t_new - 1})
         self.t = t_new

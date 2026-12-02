@@ -18,7 +18,6 @@ import concurrent.futures as cf
 import logging
 import math
 import os
-import sys
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -38,16 +37,13 @@ from qse.planning.risk import ProbabilityModel, expected_value
 from qse.signals.lifecycle import SignalTracker
 from qse.signals.portfolio import PortfolioManager
 from qse.signals.state import Signal
+from qse.utils.platform import is_android
 from qse.utils.timeutil import DAY_MS, date_str
 
 log = logging.getLogger(__name__)
 
 TFS = (Timeframe.M1, Timeframe.M5, Timeframe.M15, Timeframe.H1, Timeframe.H4)
 WARMUP_DAYS = {Timeframe.M1: 2, Timeframe.M5: 5, Timeframe.M15: 8, Timeframe.H1: 14, Timeframe.H4: 45}
-
-
-def is_android() -> bool:
-    return hasattr(sys, "getandroidapilevel") or "ANDROID_ROOT" in os.environ
 
 
 # ---------------------------------------------------------------------------

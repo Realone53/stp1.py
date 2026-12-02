@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from qse.analysis.order_flow import BookFeatures, Wall
-from qse.models import DataQuality
+from qse.models import BookTicker, DataQuality
 
 log = logging.getLogger(__name__)
 
@@ -100,6 +100,11 @@ class LocalOrderBook:
         bb = max(self.bids) if self.bids else float("nan")
         ba = min(self.asks) if self.asks else float("nan")
         return bb, ba
+
+    def ticker(self, now_ms: int) -> BookTicker:
+        """Best bid / ask as a BookTicker (lite-stream mode derives the top of book from the L2 book)."""
+        bb, ba = max(self.bids), min(self.asks)
+        return BookTicker(now_ms, bb, self.bids[bb], ba, self.asks[ba])
 
     def arrays(self, band: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
         bb, ba = self.best()

@@ -71,7 +71,9 @@ class LiveApp:
         if not self.tg.enabled:
             log.warning("Telegram disabled or not configured: signals will only be logged")
         log.info("starting QSE live engine", extra={"data": {"model": self.registry.active_version() or "prior (uncalibrated)",
-                                                             "publish_mode": self.cfg.telegram.publish_mode, "shadow": self._shadow()}})
+                                                             "publish_mode": self.cfg.telegram.publish_mode, "shadow": self._shadow(),
+                                                             "lite_streams": self.md.lite,
+                                                             "movers_n": self.cfg.scanner.movers_n}})
         if self._shadow():
             log.warning("SHADOW MODE: signals are tracked and stored but NOT sent to Telegram "
                         "(no validated calibration model; run `python main.py backtest` or set telegram.publish_mode)")
@@ -173,7 +175,14 @@ class LiveApp:
                                          exchange_degraded=self.health.degraded, degraded_reason=self.health.degraded_reason)
                 if ctx is None:
                     continue
+                mover_chg = self.scanner.movers.get(sym)
+                if mover_chg is not None:
+                    ctx.tags.add("mover")
                 res = self.pipeline.evaluate(ctx, now)
+                if mover_chg is not None:
+                    for p in res.plans:
+                        p.setup.meta["mover"] = True
+                        p.setup.meta["mover_chg"] = round(mover_chg, 2)
                 if sym not in self.top:
                     res.plans = []  # symbols kept only for tracking open signals do not generate new ones
                 self.eval_stats["plans"] += len(res.tradable())
@@ -221,7 +230,9 @@ class LiveApp:
                                                          "rows": [{"s": r.symbol, "score": round(r.score, 3), "excluded": r.excluded,
                                                                    "atr_pct": r.atr_pct, "rvol": r.rvol, "spread_bps": r.spread_bps}
                                                                   for r in self.scanner.last_rows[:60]]})
-                    log.info("scanner TOP updated", extra={"data": {"top": top, "added": sorted(added), "removed": sorted(removed)}})
+                    log.info("scanner TOP updated", extra={"data": {"top": [s for s in top if s not in self.scanner.movers],
+                                                                    "movers": self.scanner.movers,
+                                                                    "added": sorted(added), "removed": sorted(removed)}})
             except Exception:
                 log.exception("scanner iteration failed")
             await asyncio.sleep(sc.fast_interval_s)
@@ -293,10 +304,16 @@ async def run_scan_once(cfg: AppConfig) -> int:
         print(f"{'symbol':16s} {'score':>6s} {'ATR%15m':>8s} {'RVOL':>6s} {'spread':>7s}  excluded")
         for r in sorted(sc.last_rows, key=lambda r: -r.score)[:40]:
             print(f"{r.symbol:16s} {r.score:6.3f} {r.atr_pct:8.3f} {r.rvol:6.2f} {r.spread_bps:7.2f}  {r.excluded}")
-        print(f"TOP ({len(top)}/{cfg.scanner.top_n}):", ", ".join(top))
-        if len(top) < cfg.scanner.top_n:
-            print(f"Only {len(top)} symbols passed the liquidity / spread / depth / volatility filters right now "
+        quality = [s for s in top if s not in sc.movers]
+        print(f"TOP ({len(quality)}/{cfg.scanner.top_n}):", ", ".join(quality))
+        if len(quality) < cfg.scanner.top_n:
+            print(f"Only {len(quality)} symbols passed the liquidity / spread / depth / volatility filters right now "
                   "(reasons in the last column above).")
+        if sc.movers:
+            print("MOVERS (24h):", ", ".join(f"{s} {c:+.1f}%" for s, c in sc.movers.items()))
+        rejected = [r for r in sc.last_rows if r.mover and r.mover_excluded]
+        if rejected:
+            print("Movers not taken:", ", ".join(f"{r.symbol} {r.change_pct:+.1f}% ({r.mover_excluded})" for r in rejected[:12]))
         return 0
     finally:
         await rest.close()

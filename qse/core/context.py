@@ -61,6 +61,7 @@ class AnalysisContext:
     atr1: float
     live: bool = False
     data_issues: list[str] = field(default_factory=list)
+    tags: set[str] = field(default_factory=set)  # e.g. {"mover"} for the 24h gainers / losers group
 
     def pattern(self, name_prefix: str, direction: int, status: str = "confirmed", within: int = 3) -> Pattern | None:
         best = None

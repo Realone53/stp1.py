@@ -36,10 +36,13 @@ class FatalGates:
     def liquidity(self, ctx: AnalysisContext) -> list[str]:
         out = []
         sc = self.cfg.scanner
-        if math.isfinite(ctx.spread_bps) and ctx.spread_bps > sc.max_spread_bps:
-            out.append(f"spread {ctx.spread_bps:.1f} bps > {sc.max_spread_bps}")
+        mover = "mover" in ctx.tags
+        max_spread = sc.movers_max_spread_bps if mover else sc.max_spread_bps
+        min_qv = sc.movers_min_quote_volume if mover else sc.min_quote_volume_24h
+        if math.isfinite(ctx.spread_bps) and ctx.spread_bps > max_spread:
+            out.append(f"spread {ctx.spread_bps:.1f} bps > {max_spread}")
         qv = float(ctx.v5.qv[-288:].sum())
-        if qv < sc.min_quote_volume_24h * 0.6:
+        if qv < min_qv * 0.6:
             out.append(f"24h quote volume {qv / 1e6:.1f}M below minimum")
         return out
 

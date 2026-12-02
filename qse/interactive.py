@@ -5,18 +5,14 @@ command-line arguments. Started automatically when the program is run without ar
 from __future__ import annotations
 
 import os
-import sys
 import time
 from pathlib import Path
 
 from qse.config import AppConfig, load_config
 from qse.exchange.http import HttpError, blocking_request
+from qse.utils.platform import is_android
 
 ENV_FILE = ".env"
-
-
-def is_android() -> bool:
-    return hasattr(sys, "getandroidapilevel") or "ANDROID_ROOT" in os.environ
 
 
 def ask(prompt: str, default: str = "") -> str:

@@ -241,7 +241,7 @@ kullanılabilir.
 
 ### Tek dosya sürümü (`stp1.py`) — bilgisayar ve Android (Pydroid 3)
 
-Sistemin tamamı tek bir dosya olarak da gelir: [`stp1.py`](stp1.py) (~12.7k satır). Paketle aynı kod ve
+Sistemin tamamı tek bir dosya olarak da gelir: [`stp1.py`](stp1.py) (~12.8k satır). Paketle aynı kod ve
 komutlar; **zorunlu tek bağımlılık `numpy`** (pydantic/aiohttp gerekmez; `websockets`, `PyYAML`, `certifi`,
 `orjson` yüklüyse otomatik kullanılır, yoksa yerleşik standart kütüphane karşılıkları devreye girer).
 Doğrulanmış kalibrasyon modeli dosyanın **içine gömülüdür**. Argümansız çalıştırılırsa Türkçe menü açılır.
@@ -255,6 +255,21 @@ Doğrulanmış kalibrasyon modeli dosyanın **içine gömülüdür**. Argümans�
 4. **2) Bağlantı testi** ile Binance erişimini ve TOP-20 listesini doğrulayın, sonra **1) Canlı motor**.
 5. Android'de Pydroid için pil optimizasyonunu kapatın ve ekranı açık tutun; aksi halde sistem uygulamayı
    arka planda durdurabilir. Telefonda backtest tek çekirdekte sıralı çalışır (Android'de multiprocessing yok).
+
+**Hareketli coinler (en çok yükselen / düşen) ve mobil mod:**
+- Tarayıcı, kaliteli TOP-N listesine **ek olarak** 24 saatte en çok yükselen/düşen coinlerden `movers_n`
+  (varsayılan 8) tanesini de analiz eder. Şartlar: |24s değişim| ≥ `movers_min_change_pct` (%5), 24s hacim
+  ≥ `movers_min_quote_volume` (20M USDT), spread ≤ `movers_max_spread_bps` (12 bps), ±%0.5 bant derinliği
+  ≥ `movers_min_book_depth_usd` (25k), 15m ATR% ≤ `movers_max_atr_pct_15m` (12) ve en az 3 günlük listeleme.
+  Bu coinler aynı analiz/skor/kapı zincirinden geçer (yalnızca likidite kapısı mover eşiklerini kullanır);
+  Telegram mesajında **"⚡ TOP MOVER: 24h +x% — high volatility"** uyarısı çıkar. Yönü `movers_direction`
+  (`both` / `gainers` / `losers`) ile seçin, `movers_n: 0` kapatır. Tarama çıktısında `MOVERS (24h)` ve
+  alınmayanlar nedenleriyle (`Movers not taken`) listelenir.
+- Bu grup backtest'te **doğrulanmamıştır** (backtest evreni günlük TOP-N'dir). Aşırı yükselmiş coinlerde
+  ani geri dönüş ve kayma riski yüksektir; pozisyonu küçük tutun.
+- Telefonda (`binance.lite_streams: auto` → Android'de açık) sembol başına `bookTicker` akışı açılmaz, en
+  iyi alış/satış yerel L2 defterinden alınır ve derinlik farkları 500 ms'de bir gelir: veri trafiği ve
+  işlemci yükü belirgin azalır, daha fazla sembol izlenebilir.
 
 **Bilgisayar:**
 
@@ -393,7 +408,8 @@ negatif (−0.09 / −0.06R); SHORT > LONG (dönemin düşüş eğilimi; yöne s
 3. **Funding**: arşiv `fundingRate` dosyaları ay bitince yayımlanır; içinde bulunulan ayın funding maliyeti
    backtest'e eklenemez (canlıda mark price akışından gerçek oran kullanılır).
 4. **Tick size** backtest'te fiyat verisinden tahmin edilir (exchangeInfo arşivlenmez).
-5. **Evren**: arşiv havuzu TradFi perpetual'larını (XAU, CL, hisse vb.) içerebilir; istenmiyorsa
+5. **Evren**: canlıdaki "movers" (24s en çok yükselen/düşen) grubu backtest'te simüle edilmez; bu
+   coinlerden gelen sinyallerin performansı ölçülmemiştir. Arşiv havuzu TradFi perpetual'larını (XAU, CL, hisse vb.) içerebilir; istenmiyorsa
    `scanner.exclude_symbols` / `exclude_underlying_types` kullanın. Backtest günlük TOP-N'i önceki günün
    istatistikleriyle seçer; canlı tarayıcı gerçek zamanlı RVOL/spread/derinlik kullanır (daha zengin).
 6. **İstatistiksel güç**: ölçüm dönemi ~8 hafta, tek bir makro rejim; walk-forward pencereleri kısa.

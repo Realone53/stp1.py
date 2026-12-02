@@ -63,6 +63,8 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
     lines.append(f"Market Regime: {esc(p.regime_label)}")
     label = s.label + (" + " + s.meta["also"][0] if s.meta.get("also") else "")
     lines.append(f"Strategy: {esc(label)}")
+    if s.meta.get("mover"):
+        lines.append(f"⚡ TOP MOVER: 24h {float(s.meta.get('mover_chg', 0.0)):+.1f}% — high volatility, reduce position size")
     lines.append("")
     if sc is not None:
         lines.append(f"Quality Score: <b>{math.floor(sc.total)}/100</b> ({sc.grade.value})")

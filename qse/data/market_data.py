@@ -23,6 +23,7 @@ from qse.data.symbol_data import SymbolData
 from qse.exchange.rest import BinanceRest
 from qse.exchange.ws import WSManager
 from qse.models import ANALYSIS_TFS, Bar, SymbolInfo, Timeframe, Trade
+from qse.utils.platform import is_android
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +52,10 @@ class MarketDataEngine:
         self._resync_pending: set[tuple[str, str]] = set()
         self._stop = asyncio.Event()
         self.started_mono = time.monotonic()
+        b = cfg.binance
+        # lite streams: best bid/ask from the local L2 book instead of a bookTicker stream, slower depth diffs
+        self.lite = b.use_l2_book and (b.lite_streams == "on" or (b.lite_streams == "auto" and is_android()))
+        self.depth_speed = "500ms" if self.lite else b.depth_stream_speed
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
@@ -77,9 +82,10 @@ class MarketDataEngine:
         out = [f"{s}@kline_{tf.value}" for tf in ANALYSIS_TFS]
         if self.cfg.binance.use_agg_trades:
             out.append(f"{s}@aggTrade")
-        out.append(f"{s}@bookTicker")
+        if not self.lite:
+            out.append(f"{s}@bookTicker")
         if self.cfg.binance.use_l2_book:
-            out.append(f"{s}@depth@{self.cfg.binance.depth_stream_speed}")
+            out.append(f"{s}@depth@{self.depth_speed}")
         return out
 
     async def add_symbol(self, sym: str) -> bool:
@@ -275,6 +281,8 @@ class MarketDataEngine:
                 if sd is None or wt is None:
                     continue
                 try:
+                    if self.lite and book.synced and book.bids and book.asks:
+                        sd.book_ticker = book.ticker(now)
                     hi, lo = sd.flow.take_poll_range() if sd.flow is not None else (float("-inf"), float("inf"))
                     wt.update(book, now, hi, lo)
                     spread = sd.book_ticker.spread_bps if sd.book_ticker else float("nan")

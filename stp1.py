@@ -4,7 +4,7 @@
 
 GENERATED FILE — do not edit by hand. Source of truth: the ``qse/`` package.
 Rebuild with:  python tools/build_single_file.py
-Source digest: cd36298d01d70421
+Source digest: 36e7d4ad070f9f9a
 
 Usage:
   python stp1.py                       (interactive menu: Telegram setup, live engine, scan, backtest)
@@ -227,6 +227,9 @@ class BinanceConfig(_Base):
     ws_open_timeout_s: float = 15.0
     ws_ping_interval_s: float = 60.0
     ws_client: Literal["auto", "websockets", "builtin"] = "auto"  # auto: websockets package if installed, else built-in
+    # lite streams (phones): no per-symbol bookTicker stream (best bid/ask taken from the local L2 book)
+    # and order-book diffs every 500 ms instead of 100 ms -> several times less traffic / CPU. auto = on Android.
+    lite_streams: Literal["auto", "on", "off"] = "auto"
     ws_max_backoff_s: float = 60.0
     depth_snapshot_limit: int = 1000
     depth_stream_speed: Literal["100ms", "250ms", "500ms"] = "100ms"
@@ -256,6 +259,15 @@ class ScannerConfig(_Base):
     max_spread_bps: float = 6.0
     min_book_depth_usd: float = 75_000.0  # min(bid, ask) notional within +-depth_band_pct of mid, USDT
     depth_band_pct: float = 0.5
+    # "movers": the biggest 24h gainers / losers, added on top of the TOP-N with looser (but sane) filters.
+    # Their signals are flagged as high-volatility in Telegram.
+    movers_n: int = 8
+    movers_direction: Literal["both", "gainers", "losers"] = "both"
+    movers_min_change_pct: float = 5.0  # |24h change| needed to count as a mover
+    movers_min_quote_volume: float = 20_000_000.0
+    movers_max_spread_bps: float = 12.0
+    movers_min_book_depth_usd: float = 25_000.0
+    movers_max_atr_pct_15m: float = 12.0
     min_listing_age_days: float = 3.0
     exclude_symbols: list[str] = Field(
         default_factory=lambda: ["USDCUSDT", "BTCDOMUSDT", "FDUSDUSDT", "TUSDUSDT", "USDPUSDT", "DEFIUSDT"]
@@ -912,15 +924,21 @@ def blocking_request(method: str, url: str, json_body: Any = None, timeout: floa
 
 
 # ==================================================================================================
+# qse.utils.platform
+# Platform detection.
+# ==================================================================================================
+
+def is_android() -> bool:
+    """True on Android (e.g. Pydroid 3): no multiprocessing semaphores, limited CPU / battery / data."""
+    return hasattr(sys, "getandroidapilevel") or "ANDROID_ROOT" in os.environ
+
+
+# ==================================================================================================
 # qse.interactive
 # Interactive (menu-driven) front end — for phones (Pydroid 3) and anyone who prefers not to type
 # ==================================================================================================
 
 ENV_FILE = ".env"
-
-
-def is_android() -> bool:
-    return hasattr(sys, "getandroidapilevel") or "ANDROID_ROOT" in os.environ
 
 
 def ask(prompt: str, default: str = "") -> str:
@@ -6391,6 +6409,7 @@ class AnalysisContext:
     atr1: float
     live: bool = False
     data_issues: list[str] = field(default_factory=list)
+    tags: set[str] = field(default_factory=set)  # e.g. {"mover"} for the 24h gainers / losers group
 
     def pattern(self, name_prefix: str, direction: int, status: str = "confirmed", within: int = 3) -> Pattern | None:
         best = None
@@ -7319,10 +7338,13 @@ class FatalGates:
     def liquidity(self, ctx: AnalysisContext) -> list[str]:
         out = []
         sc = self.cfg.scanner
-        if math.isfinite(ctx.spread_bps) and ctx.spread_bps > sc.max_spread_bps:
-            out.append(f"spread {ctx.spread_bps:.1f} bps > {sc.max_spread_bps}")
+        mover = "mover" in ctx.tags
+        max_spread = sc.movers_max_spread_bps if mover else sc.max_spread_bps
+        min_qv = sc.movers_min_quote_volume if mover else sc.min_quote_volume_24h
+        if math.isfinite(ctx.spread_bps) and ctx.spread_bps > max_spread:
+            out.append(f"spread {ctx.spread_bps:.1f} bps > {max_spread}")
         qv = float(ctx.v5.qv[-288:].sum())
-        if qv < sc.min_quote_volume_24h * 0.6:
+        if qv < min_qv * 0.6:
             out.append(f"24h quote volume {qv / 1e6:.1f}M below minimum")
         return out
 
@@ -9041,8 +9063,6 @@ TFS = (Timeframe.M1, Timeframe.M5, Timeframe.M15, Timeframe.H1, Timeframe.H4)
 WARMUP_DAYS = {Timeframe.M1: 2, Timeframe.M5: 5, Timeframe.M15: 8, Timeframe.H1: 14, Timeframe.H4: 45}
 
 
-
-
 # ---------------------------------------------------------------------------
 # Records
 # ---------------------------------------------------------------------------
@@ -10126,6 +10146,11 @@ class LocalOrderBook:
         ba = min(self.asks) if self.asks else float("nan")
         return bb, ba
 
+    def ticker(self, now_ms: int) -> BookTicker:
+        """Best bid / ask as a BookTicker (lite-stream mode derives the top of book from the L2 book)."""
+        bb, ba = max(self.bids), min(self.asks)
+        return BookTicker(now_ms, bb, self.bids[bb], ba, self.asks[ba])
+
     def arrays(self, band: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
         bb, ba = self.best()
         mid = 0.5 * (bb + ba)
@@ -10960,6 +10985,10 @@ class MarketDataEngine:
         self._resync_pending: set[tuple[str, str]] = set()
         self._stop = asyncio.Event()
         self.started_mono = time.monotonic()
+        b = cfg.binance
+        # lite streams: best bid/ask from the local L2 book instead of a bookTicker stream, slower depth diffs
+        self.lite = b.use_l2_book and (b.lite_streams == "on" or (b.lite_streams == "auto" and is_android()))
+        self.depth_speed = "500ms" if self.lite else b.depth_stream_speed
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self) -> None:
@@ -10986,9 +11015,10 @@ class MarketDataEngine:
         out = [f"{s}@kline_{tf.value}" for tf in ANALYSIS_TFS]
         if self.cfg.binance.use_agg_trades:
             out.append(f"{s}@aggTrade")
-        out.append(f"{s}@bookTicker")
+        if not self.lite:
+            out.append(f"{s}@bookTicker")
         if self.cfg.binance.use_l2_book:
-            out.append(f"{s}@depth@{self.cfg.binance.depth_stream_speed}")
+            out.append(f"{s}@depth@{self.depth_speed}")
         return out
 
     async def add_symbol(self, sym: str) -> bool:
@@ -11184,6 +11214,8 @@ class MarketDataEngine:
                 if sd is None or wt is None:
                     continue
                 try:
+                    if self.lite and book.synced and book.bids and book.asks:
+                        sd.book_ticker = book.ticker(now)
                     hi, lo = sd.flow.take_poll_range() if sd.flow is not None else (float("-inf"), float("inf"))
                     wt.update(book, now, hi, lo)
                     spread = sd.book_ticker.spread_bps if sd.book_ticker else float("nan")
@@ -11523,6 +11555,9 @@ class ScanRow:
     atr_pct: float = float("nan")
     rvol: float = float("nan")
     roc_1h: float = float("nan")
+    change_pct: float = 0.0  # signed 24h change
+    mover: bool = False  # candidate for the "movers" group
+    mover_excluded: str = ""
     depth_usd: float = float("nan")
 
 
@@ -11563,8 +11598,9 @@ class Scanner:
         self.current: dict[str, float] = {}  # symbol -> time added (monotonic)
         self.last_rows: list[ScanRow] = []
         self.last_scan_ts = 0.0
+        self.movers: dict[str, float] = {}  # symbol -> 24h change of the current movers group
 
-    def eligible(self, info: SymbolInfo | None, ticker: dict | None, now_ms: int) -> str:
+    def eligible(self, info: SymbolInfo | None, ticker: dict | None, now_ms: int, min_qv: float | None = None) -> str:
         sc = self.cfg.scanner
         if info is None:
             return "no exchange info"
@@ -11580,20 +11616,24 @@ class Scanner:
             return "listed too recently (insufficient history)"
         if ticker is None:
             return "no ticker"
-        if ticker["quote_volume"] < sc.min_quote_volume_24h:
+        if ticker["quote_volume"] < (sc.min_quote_volume_24h if min_qv is None else min_qv):
             return "24h quote volume below minimum"
         return ""
 
     def stage1(self, infos: dict[str, SymbolInfo], tickers: dict[str, dict], now_ms: int) -> list[ScanRow]:
         rows = []
+        sc = self.cfg.scanner
+        floor = min(sc.min_quote_volume_24h, sc.movers_min_quote_volume) if sc.movers_n > 0 else sc.min_quote_volume_24h
         for sym, info in infos.items():
             t = tickers.get(sym)
-            why = self.eligible(info, t, now_ms)
+            why = self.eligible(info, t, now_ms, floor)
             if why:
                 continue
             assert t is not None
             rng = (t["high"] - t["low"]) / t["last"] * 100 if t["last"] > 0 else 0.0
-            rows.append(ScanRow(sym, quote_volume=t["quote_volume"], components={"range24": rng, "chg": abs(t.get("change_pct", 0.0) or 0.0)}))
+            chg = t.get("change_pct", 0.0)
+            chg = chg if isinstance(chg, (int, float)) and math.isfinite(chg) else 0.0
+            rows.append(ScanRow(sym, quote_volume=t["quote_volume"], change_pct=chg, components={"range24": rng, "chg": abs(chg)}))
         if not rows:
             return []
         liq = cross_rank([math.log(r.quote_volume) for r in rows])
@@ -11618,11 +11658,11 @@ class Scanner:
                     kl = await self.rest.klines(r.symbol, "15m", limit=99)
                     dp = await self.rest.depth(r.symbol, 100)
                 except Exception as e:
-                    r.excluded = f"stage2 data error: {e!r}"[:120]
+                    r.excluded = r.mover_excluded = f"stage2 data error: {e!r}"[:120]
                     return
             closed = [k for k in kl if k.closed]
             if len(closed) < 60:
-                r.excluded = "insufficient 15m history"
+                r.excluded = r.mover_excluded = "insufficient 15m history"
                 return
             h = np.array([k.high for k in closed])
             l = np.array([k.low for k in closed])
@@ -11648,7 +11688,16 @@ class Scanner:
             prep = clamp((40 - bbw_pct) / 40, 0, 1) * clamp(vol_trend, 0, 1.5) / 1.5
             r.spread_bps, r.depth_usd = book_quality(bts.get(r.symbol), dp, sc.depth_band_pct)
             r.components.update(rvol=r.rvol, atr_pct=r.atr_pct, mom=abs(r.roc_1h) + 0.5 * abs(roc4), anomaly=vz, expansion=exp_, prep=prep)
-            if math.isfinite(r.spread_bps) and r.spread_bps > sc.max_spread_bps:
+            if r.mover:
+                if math.isfinite(r.spread_bps) and r.spread_bps > sc.movers_max_spread_bps:
+                    r.mover_excluded = f"spread {r.spread_bps:.1f} bps"
+                elif r.depth_usd < sc.movers_min_book_depth_usd:
+                    r.mover_excluded = f"thin book ({r.depth_usd / 1e3:.0f}k)"
+                elif not (sc.min_atr_pct_15m * 0.5 <= r.atr_pct <= sc.movers_max_atr_pct_15m):
+                    r.mover_excluded = f"ATR% {r.atr_pct:.2f} outside mover band"
+            if r.quote_volume < sc.min_quote_volume_24h:
+                r.excluded = "24h quote volume below minimum"
+            elif math.isfinite(r.spread_bps) and r.spread_bps > sc.max_spread_bps:
                 r.excluded = f"spread {r.spread_bps:.1f} bps"
             elif r.depth_usd < sc.min_book_depth_usd:
                 r.excluded = f"thin book ({r.depth_usd / 1e3:.0f}k)"
@@ -11698,6 +11747,12 @@ class Scanner:
         for cs in sc.context_symbols:
             if cs not in final and cs in by:
                 final.append(cs)
+        # movers: biggest 24h gainers / losers that passed the (looser) mover filters, on top of the TOP-N
+        cands = sorted((r for r in rows if r.mover and not r.mover_excluded and r.symbol not in final), key=lambda r: -abs(r.change_pct))
+        held = [r for r in cands if r.symbol in self.movers and now - self.current.get(r.symbol, now) < sc.min_tenure_s]
+        movers = (held + [r for r in cands if r not in held])[: sc.movers_n]
+        self.movers = {r.symbol: r.change_pct for r in movers}
+        final += [r.symbol for r in movers]
         added = set(final) - set(self.current)
         removed = (set(self.current) - set(final)) - pinned
         for s in added:
@@ -11711,13 +11766,27 @@ class Scanner:
         s1 = self.stage1(infos, tickers, now_ms)
         if not s1:
             return list(self.current), set(), set()
-        cand = s1[: self.cfg.scanner.stage2_candidates]
+        sc = self.cfg.scanner
+        cand = [r for r in s1 if r.quote_volume >= sc.min_quote_volume_24h][: sc.stage2_candidates]
+        if sc.movers_n > 0:
+            pool = [r for r in s1 if r.quote_volume >= sc.movers_min_quote_volume and abs(r.change_pct) >= sc.movers_min_change_pct]
+            if sc.movers_direction == "gainers":
+                pool = [r for r in pool if r.change_pct > 0]
+            elif sc.movers_direction == "losers":
+                pool = [r for r in pool if r.change_pct < 0]
+            pool.sort(key=lambda r: -abs(r.change_pct))
+            names = {r.symbol for r in cand}
+            for r in pool[: 2 * sc.movers_n] + [r for r in s1 if r.symbol in self.movers]:
+                r.mover = True  # previous movers are re-checked against the mover filters too
+                if r.symbol not in names:
+                    cand.append(r)
+                    names.add(r.symbol)
         names = {r.symbol for r in cand}
+        by1 = {r.symbol: r for r in s1}
         for s in list(self.current) + self.cfg.scanner.context_symbols:
-            if s not in names:
-                extra = next((r for r in s1 if r.symbol == s), None)
-                if extra is not None:
-                    cand.append(extra)
+            if s not in names and s in by1:
+                cand.append(by1[s])
+                names.add(s)
         rows = await self.stage2(cand)
         self.last_rows = rows
         self.last_scan_ts = time.time()
@@ -11826,6 +11895,8 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
     lines.append(f"Market Regime: {esc(p.regime_label)}")
     label = s.label + (" + " + s.meta["also"][0] if s.meta.get("also") else "")
     lines.append(f"Strategy: {esc(label)}")
+    if s.meta.get("mover"):
+        lines.append(f"⚡ TOP MOVER: 24h {float(s.meta.get('mover_chg', 0.0)):+.1f}% — high volatility, reduce position size")
     lines.append("")
     if sc is not None:
         lines.append(f"Quality Score: <b>{math.floor(sc.total)}/100</b> ({sc.grade.value})")
@@ -12380,7 +12451,9 @@ class LiveApp:
         if not self.tg.enabled:
             log.warning("Telegram disabled or not configured: signals will only be logged")
         log.info("starting QSE live engine", extra={"data": {"model": self.registry.active_version() or "prior (uncalibrated)",
-                                                             "publish_mode": self.cfg.telegram.publish_mode, "shadow": self._shadow()}})
+                                                             "publish_mode": self.cfg.telegram.publish_mode, "shadow": self._shadow(),
+                                                             "lite_streams": self.md.lite,
+                                                             "movers_n": self.cfg.scanner.movers_n}})
         if self._shadow():
             log.warning("SHADOW MODE: signals are tracked and stored but NOT sent to Telegram "
                         "(no validated calibration model; run `python main.py backtest` or set telegram.publish_mode)")
@@ -12482,7 +12555,14 @@ class LiveApp:
                                          exchange_degraded=self.health.degraded, degraded_reason=self.health.degraded_reason)
                 if ctx is None:
                     continue
+                mover_chg = self.scanner.movers.get(sym)
+                if mover_chg is not None:
+                    ctx.tags.add("mover")
                 res = self.pipeline.evaluate(ctx, now)
+                if mover_chg is not None:
+                    for p in res.plans:
+                        p.setup.meta["mover"] = True
+                        p.setup.meta["mover_chg"] = round(mover_chg, 2)
                 if sym not in self.top:
                     res.plans = []  # symbols kept only for tracking open signals do not generate new ones
                 self.eval_stats["plans"] += len(res.tradable())
@@ -12530,7 +12610,9 @@ class LiveApp:
                                                          "rows": [{"s": r.symbol, "score": round(r.score, 3), "excluded": r.excluded,
                                                                    "atr_pct": r.atr_pct, "rvol": r.rvol, "spread_bps": r.spread_bps}
                                                                   for r in self.scanner.last_rows[:60]]})
-                    log.info("scanner TOP updated", extra={"data": {"top": top, "added": sorted(added), "removed": sorted(removed)}})
+                    log.info("scanner TOP updated", extra={"data": {"top": [s for s in top if s not in self.scanner.movers],
+                                                                    "movers": self.scanner.movers,
+                                                                    "added": sorted(added), "removed": sorted(removed)}})
             except Exception:
                 log.exception("scanner iteration failed")
             await asyncio.sleep(sc.fast_interval_s)
@@ -12602,10 +12684,16 @@ async def run_scan_once(cfg: AppConfig) -> int:
         print(f"{'symbol':16s} {'score':>6s} {'ATR%15m':>8s} {'RVOL':>6s} {'spread':>7s}  excluded")
         for r in sorted(sc.last_rows, key=lambda r: -r.score)[:40]:
             print(f"{r.symbol:16s} {r.score:6.3f} {r.atr_pct:8.3f} {r.rvol:6.2f} {r.spread_bps:7.2f}  {r.excluded}")
-        print(f"TOP ({len(top)}/{cfg.scanner.top_n}):", ", ".join(top))
-        if len(top) < cfg.scanner.top_n:
-            print(f"Only {len(top)} symbols passed the liquidity / spread / depth / volatility filters right now "
+        quality = [s for s in top if s not in sc.movers]
+        print(f"TOP ({len(quality)}/{cfg.scanner.top_n}):", ", ".join(quality))
+        if len(quality) < cfg.scanner.top_n:
+            print(f"Only {len(quality)} symbols passed the liquidity / spread / depth / volatility filters right now "
                   "(reasons in the last column above).")
+        if sc.movers:
+            print("MOVERS (24h):", ", ".join(f"{s} {c:+.1f}%" for s, c in sc.movers.items()))
+        rejected = [r for r in sc.last_rows if r.mover and r.mover_excluded]
+        if rejected:
+            print("Movers not taken:", ", ".join(f"{r.symbol} {r.change_pct:+.1f}% ({r.mover_excluded})" for r in rejected[:12]))
         return 0
     finally:
         await rest.close()

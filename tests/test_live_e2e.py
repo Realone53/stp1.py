@@ -39,12 +39,12 @@ async def _wait(cond, timeout):
 
 
 @pytest.mark.timeout(120)
-@pytest.mark.parametrize("ws_client", ["auto", "builtin"])
-def test_live_engine_end_to_end(fixture_data, tmp_path, ws_client):
-    run_live_e2e(fixture_data, tmp_path, ws_client)
+@pytest.mark.parametrize("ws_client,lite", [("auto", "off"), ("builtin", "on")])
+def test_live_engine_end_to_end(fixture_data, tmp_path, ws_client, lite):
+    run_live_e2e(fixture_data, tmp_path, ws_client, lite)
 
 
-def run_live_e2e(fixture_data, tmp_path, ws_client="auto"):
+def run_live_e2e(fixture_data, tmp_path, ws_client="auto", lite="off"):
     async def run():
         start = int(fixture_data["start"][0]) + 6 * 3_600_000
         fx = FakeBinance(fixture_data, ["BTCUSDT", "ETHUSDT"], start, speed_min_per_s=40)
@@ -55,6 +55,7 @@ def run_live_e2e(fixture_data, tmp_path, ws_client="auto"):
         cfg.binance.ws_market_url = f"ws://127.0.0.1:{port}/market"
         cfg.binance.derivatives_poll_s = 5
         cfg.binance.ws_client = ws_client
+        cfg.binance.lite_streams = lite
         cfg.binance.ws_stale_timeout_s = 10
         cfg.telegram.bot_token = "123456:TEST"
         cfg.telegram.chat_id = "1"
@@ -100,6 +101,10 @@ def run_live_e2e(fixture_data, tmp_path, ws_client="auto"):
     assert fx.depth_snapshots > snaps_before, "sequence gap must trigger an order-book resync"
     assert app.md.symbols["BTCUSDT"].flow is not None and len(app.md.symbols["BTCUSDT"].flow.bars) > 100
     assert health["ws"] and health["evaluator"]["evaluations"] >= 1
+    assert app.md.lite == (lite == "on")
+    if lite == "on":  # no bookTicker stream: best bid / ask comes from the local L2 book
+        assert not any("bookTicker" in s for s in app.md.streams_for("BTCUSDT"))
+        assert app.md.symbols["BTCUSDT"].book_ticker is not None
     # every Telegram message the engine sent is a real, complete signal or a status update
     for m in fx.telegram:
         if m["method"] == "sendMessage" and "QUANT SIGNAL" in m.get("text", ""):

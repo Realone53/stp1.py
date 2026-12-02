@@ -165,6 +165,9 @@ class BinanceConfig(_Base):
     ws_open_timeout_s: float = 15.0
     ws_ping_interval_s: float = 60.0
     ws_client: Literal["auto", "websockets", "builtin"] = "auto"  # auto: websockets package if installed, else built-in
+    # lite streams (phones): no per-symbol bookTicker stream (best bid/ask taken from the local L2 book)
+    # and order-book diffs every 500 ms instead of 100 ms -> several times less traffic / CPU. auto = on Android.
+    lite_streams: Literal["auto", "on", "off"] = "auto"
     ws_max_backoff_s: float = 60.0
     depth_snapshot_limit: int = 1000
     depth_stream_speed: Literal["100ms", "250ms", "500ms"] = "100ms"
@@ -194,6 +197,15 @@ class ScannerConfig(_Base):
     max_spread_bps: float = 6.0
     min_book_depth_usd: float = 75_000.0  # min(bid, ask) notional within +-depth_band_pct of mid, USDT
     depth_band_pct: float = 0.5
+    # "movers": the biggest 24h gainers / losers, added on top of the TOP-N with looser (but sane) filters.
+    # Their signals are flagged as high-volatility in Telegram.
+    movers_n: int = 8
+    movers_direction: Literal["both", "gainers", "losers"] = "both"
+    movers_min_change_pct: float = 5.0  # |24h change| needed to count as a mover
+    movers_min_quote_volume: float = 20_000_000.0
+    movers_max_spread_bps: float = 12.0
+    movers_min_book_depth_usd: float = 25_000.0
+    movers_max_atr_pct_15m: float = 12.0
     min_listing_age_days: float = 3.0
     exclude_symbols: list[str] = Field(
         default_factory=lambda: ["USDCUSDT", "BTCDOMUSDT", "FDUSDUSDT", "TUSDUSDT", "USDPUSDT", "DEFIUSDT"]
