@@ -367,10 +367,12 @@ perpetual'ları), 85.586 aday, 52.788 yayınlanabilir, **34.529 dolmuş** aday i
   EV ≥ 0 iken Telegram'a yayın (`telegram.publish_mode: calibrated_only`); model yoksa **gölge mod**
   (sinyaller izlenir, SQLite'a yazılır, gönderilmez). Depoya doğrulanmış model
   (`models/calibration-20261127-000920.json`) dahil edildi.
-- Günlük 25–40 sinyal hedefi bu veride **pozitif EV ile karşılanamıyor**; `publish_mode: always` ve
-  varsayılan eşikle ~37 sinyal/gün üretilir fakat ölçülen beklenti negatiftir. Gerçek parayla kullanmadan
-  önce: daha uzun dönem backtest, gölge modda canlı (tick + L2 kanıtlı) sonuç toplama, sonra yeniden
-  kalibrasyon önerilir. Bu çıktılar yatırım tavsiyesi değildir.
+- Günlük 25–40 sinyal hedefi bu veride **pozitif EV ile karşılanamıyor**. EV kapısını kapatmak için
+  `planning.risk.min_ev_r` çok negatif yapılır (ör. `config.json`: `{"planning": {"risk": {"min_ev_r": -9}}}`);
+  varsayılan eşikle ~37 sinyal/gün üretilir fakat ölçülen beklenti negatiftir. Not: `publish_mode: always`
+  tek başına filtreyi gevşetmez — kalibre model aktifken EV kapısı yine uygulanır; yalnızca model yokken gölge
+  modu kapatır. Gerçek parayla kullanmadan önce: daha uzun dönem backtest, gölge modda canlı (tick + L2
+  kanıtlı) sonuç toplama, sonra yeniden kalibrasyon önerilir. Bu çıktılar yatırım tavsiyesi değildir.
 
 Ek teşhisler (Faz 1, ilk %60 / son %40 dönem — her iki yarıda tutarlı): MARKET/momentum girişleri en
 kötü (≈ −0.40R, küçük örneklem ön testinde) → varsayılan kapalı; yayın anında dolan limitler en kötü
