@@ -39,6 +39,7 @@ VARIANTS: dict[str, dict] = {
     "scale50%_1.0R": {"risk": {"scale_out_r": 1.0, "scale_out_frac": 0.5}},
     "scale50%_1.2R": {"risk": {"scale_out_r": 1.2, "scale_out_frac": 0.5}},
     "scale33%_1.0R": {"risk": {"scale_out_r": 1.0, "scale_out_frac": 0.33}},
+    "tp_pull_0.15ATR": {"tp_pull_atr": 0.15},
     "tp_pull_0.30ATR": {"tp_pull_atr": 0.30},
     "scale50%_1.0R+pull0.3": {"tp_pull_atr": 0.30, "risk": {"scale_out_r": 1.0, "scale_out_frac": 0.5}},
     "inv_close_exit": {"risk": {"exit_on_invalidation_close": True}},
@@ -140,7 +141,16 @@ def main() -> int:
     ap.add_argument("--records", default=None)
     ap.add_argument("--workers", type=int, default=0)
     ap.add_argument("--symbols", default="", help="comma separated (default: the backtest universe)")
+    ap.add_argument("--variants", default="", help="comma separated subset of VARIANTS (default: all)")
     a = ap.parse_args()
+    if a.variants:
+        keep = [v.strip() for v in a.variants.split(",") if v.strip()]
+        unknown = [v for v in keep if v not in VARIANTS]
+        if unknown:
+            raise SystemExit(f"unknown variants: {unknown}")
+        for k in list(VARIANTS):
+            if k not in keep:
+                del VARIANTS[k]
     cfg = load_config(a.config, dotenv=None) if a.config else AppConfig()
     setup_logging(json_format=False)
     start, end = parse_date(a.start), parse_date(a.end) + DAY_MS - 1

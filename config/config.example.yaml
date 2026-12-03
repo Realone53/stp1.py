@@ -186,6 +186,7 @@ planning:
     allow_market_entries: false
     market_max_beyond_zone_atr: 0.15
     front_run_ticks: 2
+    proximal_bias: 0.0            # 1 = limit at the zone's near edge (more fills; measured slightly worse)
   stop:
     noise_buffer_atr: 0.3
     min_stop_atr5: 1.1

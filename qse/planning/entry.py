@@ -80,6 +80,8 @@ class EntryEngine:
             lvl = setup.meta.get("level", z.mid)
             pref = lvl + d * (ec.front_run_ticks * tick + 0.04 * a)
         pref = min(max(pref, z.low), z.high)
+        if ec.proximal_bias > 0 and style != "momentum":
+            pref += (proximal - pref) * min(ec.proximal_bias, 1.0)
         # ---- order book refinement (live L2 only): sit just in front of a resting wall inside the zone
         b = ctx.book
         if b is not None and b.synced and b.quality is DataQuality.REAL_BOOK and style != "momentum":

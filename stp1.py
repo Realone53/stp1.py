@@ -4,7 +4,7 @@
 
 GENERATED FILE — do not edit by hand. Source of truth: the ``qse/`` package.
 Rebuild with:  python tools/build_single_file.py
-Source digest: 545f4f472f96375b
+Source digest: 5b68cdc2acd3c370
 
 Usage:
   python stp1.py                       (interactive menu: Telegram setup, live engine, scan, backtest)
@@ -405,6 +405,9 @@ class EntryConfig(_Base):
     allow_market_entries: bool = False
     market_max_beyond_zone_atr: float = 0.15
     front_run_ticks: int = 2
+    # 0 = entry at the strategy's preferred price; 1 = at the zone's near (proximal) edge, i.e. the first
+    # price the market touches when it returns to the zone; values in between blend the two
+    proximal_bias: float = 0.0
 
 
 @dataclass
@@ -6689,6 +6692,8 @@ class EntryEngine:
             lvl = setup.meta.get("level", z.mid)
             pref = lvl + d * (ec.front_run_ticks * tick + 0.04 * a)
         pref = min(max(pref, z.low), z.high)
+        if ec.proximal_bias > 0 and style != "momentum":
+            pref += (proximal - pref) * min(ec.proximal_bias, 1.0)
         # ---- order book refinement (live L2 only): sit just in front of a resting wall inside the zone
         b = ctx.book
         if b is not None and b.synced and b.quality is DataQuality.REAL_BOOK and style != "momentum":

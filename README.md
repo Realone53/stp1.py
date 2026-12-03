@@ -416,6 +416,22 @@ Maliyet öncesi sonuç ≈ 0: 5m'de kırılım anı, hareketin devam edip etmeye
 taşımıyor. "Hareketin tamamını yakalayan" ≥3R işlemler işlemlerin yalnızca %1.4–2.2'si ve kalanların
 kaybını karşılamıyor.
 
+### Giriş bölge kenarında + hedef direncin daha önünde (4 ay)
+
+Canlı bir ZEC sinyalinde fiyat giriş bölgesinin kenarına (879.96) gelip tercih edilen girişe (877.43)
+inmeden döndü ve TP1'i 1.17 farkla kaçırdı. Test: [`reports/entry_study/entry_study.md`](reports/entry_study/entry_study.md).
+
+| Değişiklik | TP1 isabeti | Beklenti (R/işlem) |
+|---|---|---|
+| Mevcut | %38.2 | −0.122 |
+| Giriş bölgenin yakın kenarında (`planning.entry.proximal_bias: 1`) | %37.7 | −0.138 |
+| Hedef 0.30 ATR daha önde | %42.1 | −0.126 (eşli fark +0.013 [−0.006, +0.033]) |
+
+Gözlem gerçek: fiyatın yalnızca bölge kenarına değip döndüğü kurulumlar +0.44R (TP1 %69). Fakat bunlar
+önceden ayırt edilemiyor; kenardan giriş, fiyatın bölgenin içine indiği diğer ~22 bin işlemin her birinde
+0.065R daha kötü fiyat demek. Hedefi yaklaştırmak isabeti artırıyor ama kazanç başına ödülü düşürüyor.
+Varsayılanlar değişmedi; iki ayar da yapılandırılabilir.
+
 ### Önceki 8 haftalık test (2026-10-01 → 2026-11-25)
 
 Tam rapor: [`reports/wf_v1/report.md`](reports/wf_v1/report.md) (+ `summary.json`, `trades_full.csv`).

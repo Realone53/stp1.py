@@ -343,6 +343,9 @@ class EntryConfig(_Base):
     allow_market_entries: bool = False
     market_max_beyond_zone_atr: float = 0.15
     front_run_ticks: int = 2
+    # 0 = entry at the strategy's preferred price; 1 = at the zone's near (proximal) edge, i.e. the first
+    # price the market touches when it returns to the zone; values in between blend the two
+    proximal_bias: float = 0.0
 
 
 @dataclass

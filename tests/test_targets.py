@@ -42,3 +42,27 @@ def test_fresh_high_caps_tp1_in_front_of_it():
             assert tg[0].price < 101.6 and "recent 4h high" in tg[0].reason
         else:
             assert tg[0].price > 102.5  # no fresh obstacle: the 1h swing high zone is the target
+
+
+def test_entry_proximal_bias_moves_limit_to_the_near_zone_edge():
+    import types
+
+    from qse.config import AppConfig
+    from qse.models import ConfirmationPolicy, Direction, Setup, SymbolInfo, Zone
+    from qse.planning.entry import EntryEngine
+
+    def plan(bias: float, direction: Direction):
+        cfg = AppConfig()
+        cfg.planning.entry.proximal_bias = bias
+        long_ = direction is Direction.LONG
+        ctx = types.SimpleNamespace(atr5=10.0, atr1=4.0, price=905.0 if long_ else 855.0, spread_bps=1.0, book=None,
+                                    info=SymbolInfo("ZECUSDT", 0.01, 0.0))
+        setup = Setup("ZECUSDT", direction, "test", "t", 0, 0, Zone(875.0, 880.0, "demand" if long_ else "supply"),
+                      850.0 if long_ else 900.0, "zone", "reaction hold", ConfirmationPolicy.PREFERRED, [],
+                      entry_style="ce")
+        return EntryEngine(cfg).plan(ctx, setup, None)
+
+    assert plan(0.0, Direction.LONG).preferred == 877.5  # zone mid
+    assert plan(1.0, Direction.LONG).preferred == 880.0  # near edge for a long = zone top
+    assert plan(0.5, Direction.LONG).preferred == 878.75
+    assert plan(1.0, Direction.SHORT).preferred == 875.0  # near edge for a short = zone bottom
