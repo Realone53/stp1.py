@@ -88,3 +88,67 @@ def test_publication_rules():
     assert not ok and "confirmation" in why
     ok, _ = tr.ready_to_publish(sig_r, 100.1, T0, False, lambda: True)
     assert ok
+
+
+def _tracker(**risk):
+    cfg = AppConfig()
+    for k, v in risk.items():
+        setattr(cfg.planning.risk, k, v)
+    return SignalTracker(cfg)
+
+
+def test_break_even_trigger_turns_a_reversal_into_a_flat_exit():
+    # SHORT 100 -> stop 101, single TP 97.75 (2.25R): price runs +1.2R, then reverses through the stop
+    plan = make_plan(Direction.SHORT, 100.0, 101.0, (97.75,))
+    tr = _tracker(be_trigger_r=1.0)
+    sig = tr.create(plan, T0)
+    assert "SL→BE at +1R" in sig.meta["protect_rule"]
+    tr.publish(sig, T0, "t")
+    tr.on_bar(sig, T0, 99.7, 100.05, 99.6, 99.8)
+    assert sig.state is SignalState.ENTRY_FILLED
+    evs = tr.on_bar(sig, T0 + 60_000, 99.8, 99.85, 98.8, 98.9)  # +1.2R
+    assert any(e.data.get("kind") == "stop_moved" for e in evs)
+    assert sig.meta["protected"] and 99.9 < sig.current_stop < 100.0  # break-even incl. fees
+    tr.on_bar(sig, T0 + 120_000, 98.9, 101.5, 98.9, 101.4)
+    assert sig.state is SignalState.CLOSED and "profit protection" in sig.close_reason
+    assert -0.1 < sig.realized_r <= 0.0
+    # without the rule the same path is a full loss
+    tr0, sig0 = published(make_plan(Direction.SHORT, 100.0, 101.0, (97.75,)))
+    for i, bar in enumerate([(99.7, 100.05, 99.6, 99.8), (99.8, 99.85, 98.8, 98.9), (98.9, 101.5, 98.9, 101.4)]):
+        tr0.on_bar(sig0, T0 + i * 60_000, *bar)
+    assert sig0.state is SignalState.STOPPED and sig0.realized_r < -0.9
+
+
+def test_trigger_and_stop_in_one_bar_is_conservative():
+    plan = make_plan(Direction.LONG, 100.0, 99.0, (102.25,))
+    tr = _tracker(be_trigger_r=1.0)
+    sig = tr.create(plan, T0)
+    tr.publish(sig, T0, "t")
+    tr.on_bar(sig, T0, 100.3, 100.35, 99.9, 100.2)
+    tr.on_bar(sig, T0 + 60_000, 100.2, 101.2, 98.8, 100.0)  # +1.2R and the stop in the same bar
+    assert sig.state is SignalState.STOPPED and sig.realized_r < -0.9
+
+
+def test_scale_out_then_target_and_tp1_fraction_tracking():
+    plan = make_plan(Direction.LONG, 100.0, 99.0, (102.0,))
+    tr = _tracker(scale_out_r=1.0, scale_out_frac=0.5)
+    sig = tr.create(plan, T0)
+    tr.publish(sig, T0, "t")
+    tr.on_bar(sig, T0, 100.3, 100.35, 99.9, 100.2)
+    tr.on_bar(sig, T0 + 60_000, 100.2, 101.1, 100.1, 101.0)
+    assert sig.state is SignalState.PARTIAL_EXIT and abs(sig.remaining - 0.5) < 1e-9 and sig.meta["protected"]
+    tr.on_bar(sig, T0 + 120_000, 101.0, 102.2, 100.9, 102.1)
+    assert sig.state is SignalState.CLOSED and sig.tp_hit == 1 and sig.remaining == 0.0
+    assert 1.3 < sig.realized_r < 1.5  # half at ~1R + half at ~2R, net of fees
+
+
+def test_no_second_partial_after_an_opposite_structure_reduction():
+    plan = make_plan(Direction.LONG, 100.0, 99.0, (102.5,))
+    tr = _tracker(scale_out_r=1.0)
+    sig = tr.create(plan, T0)
+    tr.publish(sig, T0, "t")
+    tr.on_bar(sig, T0, 100.3, 100.35, 99.9, 100.2)
+    tr.on_structure(sig, T0 + 300_000, 100.5, True, 1.0)  # opposite MSS while +0.5R: reduce 50%
+    assert sig.state is SignalState.PARTIAL_EXIT
+    tr.on_bar(sig, T0 + 360_000, 100.5, 101.2, 100.4, 101.1)  # scale-out price: must not partial again
+    assert sig.state is SignalState.PARTIAL_EXIT and abs(sig.remaining - 0.5) < 1e-9

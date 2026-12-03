@@ -38,9 +38,26 @@ class SignalTracker:
         expiry = plan.setup.ts + plan.setup.expiry_bars * 300_000
         sig = Signal(id=sid, plan=plan, state=S.RAW_CANDIDATE, created_ts=now_ts, expiry_ts=expiry, updated_ts=now_ts)
         sig.current_stop = plan.stop.price
+        rule = self.protection_rule()
+        if rule:
+            sig.meta["protect_rule"] = rule
         sig.transition(S.ANALYZING, now_ts, "candidate received")
         sig.transition(S.SETUP_VALIDATED, now_ts, f"score {plan.score.total:.1f} ({plan.score.grade.value})" if plan.score else "validated")
         return sig
+
+    def protection_rule(self) -> str:
+        rc = self.rc
+        bits = []
+        if rc.scale_out_r > 0:
+            bits.append(f"{rc.scale_out_frac * 100:.0f}% at +{rc.scale_out_r:g}R")
+        trig = [f"+{rc.be_trigger_r:g}R"] if rc.be_trigger_r > 0 else []
+        if rc.be_trigger_tp1_frac > 0:
+            trig.append(f"{rc.be_trigger_tp1_frac * 100:.0f}% of the way to TP1")
+        if trig:
+            bits.append("SL→BE at " + " or ".join(trig))
+        elif rc.scale_out_r > 0:
+            bits.append("then SL→BE")
+        return ", ".join(bits)
 
     def through(self, sig: Signal, price: float) -> float:
         tick = sig.plan.setup.meta.get("tick", 0.0)
@@ -85,12 +102,41 @@ class SignalTracker:
         return now_ts - sig.zone_touch_ts > self.cfg.strategies.max_confirmation_wait_1m * 60_000
 
     # ------------------------------------------------------------------ price processing
+    def protection_prices(self, sig: Signal) -> tuple[float | None, float | None]:
+        """(stop-move trigger price, scale-out price) still pending for a filled signal before TP1."""
+        rc = self.rc
+        if sig.fill_price is None or sig.tp_hit > 0 or not sig.plan.targets:
+            return None, None
+        e, d, R = sig.fill_price, sig.d, sig.plan.stop.distance
+        d1 = (sig.plan.targets[0].price - e) * d
+        if R <= 0 or d1 <= 0:
+            return None, None
+        trig = None
+        if not sig.meta.get("protected"):
+            dists = [x for x in (rc.be_trigger_r * R, rc.be_trigger_tp1_frac * d1) if x > 0]
+            if dists and min(dists) < d1:
+                trig = e + d * min(dists)
+        so = None
+        if rc.scale_out_r > 0 and sig.state is S.ENTRY_FILLED and rc.scale_out_r * R < 0.9 * d1:
+            so = e + d * rc.scale_out_r * R
+        return trig, so
+
+    def protective_stop(self, sig: Signal, travelled: float) -> float:
+        """Break-even including the round-trip fees, plus an optional locked profit (at most half of the
+        distance price has already travelled, so the new stop is never at or beyond the market)."""
+        e = sig.fill_price
+        assert e is not None
+        fees = sig.meta.get("entry_fee", 0.0) + e * self.rc.maker_fee
+        lock = min(self.rc.be_lock_r * sig.plan.stop.distance, 0.5 * travelled)
+        return e + sig.d * (fees + max(lock, 0.0))
+
     def critical_prices(self, sig: Signal) -> list[float]:
         p = sig.plan
         if sig.state.is_filled:
             out = [sig.current_stop]
             if sig.tp_hit < len(p.targets):
                 out.append(p.targets[sig.tp_hit].price)
+            out += [x for x in self.protection_prices(sig) if x is not None]
             return out
         return [p.entry.preferred, p.targets[0].price, p.stop.price]
 
@@ -205,9 +251,12 @@ class SignalTracker:
         stop_hit = (lo <= sig.current_stop) if d > 0 else (hi >= sig.current_stop)
         if not favorable and stop_hit:
             return self._stop_out(sig, ts)
-        # favorable segment: take targets in order
+        # favorable segment: profit protection, then targets in order
+        if favorable or a == b:  # a == b: single live trade price
+            evs.extend(self._protect(sig, lo, hi, ts))
         n = len(p.targets)
         fr = p.risk.tp_fractions if p.risk.tp_fractions else [1.0]
+        base = sig.meta.get("tp_base", 1.0)  # share of the position left for the targets after a scale-out
         while sig.tp_hit < n:
             t = p.targets[sig.tp_hit]
             th = self.through(sig, t.price)
@@ -215,7 +264,7 @@ class SignalTracker:
             if not reached:
                 break
             k = sig.tp_hit
-            frac = min(fr[k] if k < len(fr) else sig.remaining, sig.remaining)
+            frac = min(fr[k] * base if k < len(fr) else sig.remaining, sig.remaining)
             if k == n - 1:
                 frac = sig.remaining
             self._exit(sig, ts, t.price, frac, f"TP{k + 1}", maker=True, slippage=0.0)
@@ -231,7 +280,7 @@ class SignalTracker:
             # stop management
             if k == 0 and self.rc.move_stop_to_be_after_tp1:
                 be = sig.fill_price + d * (sig.meta.get("entry_fee", 0.0) + sig.fill_price * self.rc.maker_fee)
-                sig.current_stop = be
+                sig.current_stop = be if (be - sig.current_stop) * d > 0 else sig.current_stop
             elif k == 1:
                 sig.current_stop = p.targets[0].price
         if favorable and stop_hit:
@@ -239,13 +288,44 @@ class SignalTracker:
             return evs + self._stop_out(sig, ts)
         return evs
 
+    def _protect(self, sig: Signal, lo: float, hi: float, ts: int) -> list[StateEvent]:
+        """Scale-out / stop-move once price has travelled far enough toward TP1 (favorable segment)."""
+        evs: list[StateEvent] = []
+        trig, so = self.protection_prices(sig)
+        d = sig.d
+        R = sig.plan.stop.distance
+        if so is not None:
+            th = self.through(sig, so)
+            if (hi >= so + th) if d > 0 else (lo <= so - th):
+                frac = self.rc.scale_out_frac * sig.remaining
+                self._exit(sig, ts, so, frac, "scale-out", maker=True, slippage=0.0)
+                sig.meta["scaled"] = True
+                sig.meta["tp_base"] = sig.remaining
+                evs.append(sig.transition(S.PARTIAL_EXIT, ts, f"scale-out {frac * 100:.0f}% at +{self.rc.scale_out_r:g}R, stop to break-even",
+                                          price=so))
+                trig = so  # protect the remainder now
+        if trig is not None and not sig.meta.get("protected"):
+            if (hi >= trig) if d > 0 else (lo <= trig):
+                stop = self.protective_stop(sig, abs(trig - sig.fill_price))
+                if (stop - sig.current_stop) * d > 0:
+                    sig.current_stop = stop
+                sig.meta["protected"] = True
+                moved = abs(trig - sig.fill_price) / R if R > 0 else 0.0
+                ev = StateEvent(ts, sig.state, sig.state, f"stop moved to break-even (+{moved:.1f}R reached)",
+                                {"kind": "stop_moved", "stop": sig.current_stop})
+                sig.events.append(ev)
+                sig.version += 1
+                evs.append(ev)
+        return evs
+
     def _stop_out(self, sig: Signal, ts: int) -> list[StateEvent]:
         evs = []
         slip = sig.plan.risk.slippage_stop
-        at_be = sig.tp_hit > 0
+        at_be = sig.tp_hit > 0 or bool(sig.meta.get("protected"))
         self._exit(sig, ts, sig.current_stop, sig.remaining, "stop" if not at_be else "protective stop", maker=False, slippage=slip)
         if at_be:
-            evs.append(sig.transition(S.CLOSED, ts, f"protective stop after TP{sig.tp_hit}"))
+            after = f"TP{sig.tp_hit}" if sig.tp_hit > 0 else "profit protection"
+            evs.append(sig.transition(S.CLOSED, ts, f"protective stop after {after}"))
         else:
             evs.append(sig.transition(S.STOPPED, ts, "stop loss"))
         self._finalize(sig)
@@ -264,6 +344,8 @@ class SignalTracker:
             return []
         self._exit(sig, ts, price, fraction * sig.remaining, reason, maker=False, slippage=sig.plan.risk.slippage_stop)
         sig.current_stop = sig.fill_price + sig.d * (sig.meta.get("entry_fee", 0.0) * 2)
+        sig.meta["protected"] = True
+        sig.meta["tp_base"] = sig.remaining
         return [sig.transition(S.PARTIAL_EXIT, ts, reason)]
 
     def apply_funding(self, sig: Signal, rate: float, price: float) -> None:

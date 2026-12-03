@@ -215,7 +215,7 @@ class SignalManager:
     @staticmethod
     def _render(sig: Signal, evs: list[StateEvent]) -> tuple[str, str]:
         reason = evs[-1].reason
-        return signal_message(sig, status_line(sig, reason)), event_reply(sig, reason)
+        return signal_message(sig, status_line(sig, reason)), event_reply(sig, reason, evs[-1].data.get("kind", ""))
 
     async def _handle(self, sig: Signal, evs: list[StateEvent], texts: tuple[str, str] | None = None) -> None:
         for ev in evs:
@@ -232,7 +232,8 @@ class SignalManager:
         if sig.published and sig.telegram_msg_id and self.cfg.telegram.edit_on_update:
             full, reply = texts or self._render(sig, evs)
             self.tg.edit(sig.telegram_msg_id, full)
-            if any(e.new.value in self.cfg.telegram.reply_on_events for e in evs):
+            if any((e.new.value in self.cfg.telegram.reply_on_events and e.new is not e.old)
+                   or (e.data.get("kind") == "stop_moved" and "STOP_MOVED" in self.cfg.telegram.reply_on_events) for e in evs):
                 self.tg.send(reply, reply_to=sig.telegram_msg_id)
 
     def snapshot(self) -> dict:

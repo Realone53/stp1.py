@@ -241,7 +241,7 @@ kullanılabilir.
 
 ### Tek dosya sürümü (`stp1.py`) — bilgisayar ve Android (Pydroid 3)
 
-Sistemin tamamı tek bir dosya olarak da gelir: [`stp1.py`](stp1.py) (~12.8k satır). Paketle aynı kod ve
+Sistemin tamamı tek bir dosya olarak da gelir: [`stp1.py`](stp1.py) (~13.1k satır). Paketle aynı kod ve
 komutlar; **zorunlu tek bağımlılık `numpy`** (pydantic/aiohttp gerekmez; `websockets`, `PyYAML`, `certifi`,
 `orjson` yüklüyse otomatik kullanılır, yoksa yerleşik standart kütüphane karşılıkları devreye girer).
 Doğrulanmış kalibrasyon modeli dosyanın **içine gömülüdür**. Argümansız çalıştırılırsa Türkçe menü açılır.
@@ -394,6 +394,37 @@ kötü (≈ −0.40R, küçük örneklem ön testinde) → varsayılan kapalı; 
 (ters seçilim) → "limit seviyesinde yayın yok" kuralı; `structure_shift_retrace` her iki yarıda en az
 negatif (−0.09 / −0.06R); SHORT > LONG (dönemin düşüş eğilimi; yöne sabit bir tercih kodlanmadı).
 
+### Çıkış yönetimi (kâr koruma) çalışması
+
+Soru: "Fiyat hedefe yaklaşıp dönünce tam stop olmasın" — stopu girişe çekmek, kısmi kâr almak veya hedefi
+yaklaştırmak sonucu iyileştirir mi? Ölçüm: aynı 8 hafta, aynı 30 sembol; **aynı yayınlanmış sinyaller**
+her kuralla ayrıca yönetildi (giriş birebir aynı, yalnızca çıkış farklı). Rapor:
+[`reports/exit_study/exit_study.md`](reports/exit_study/exit_study.md); araç: `python tools/exit_study.py`.
+
+| Kural | Kazanan % | TP1 % | Tam stop % | Eşli fark (R/işlem) [95% GA] |
+|---|---|---|---|---|
+| Mevcut (koruma yok) | 37.6 | 35.4 | 57.6 | — |
+| SL→giriş +1R'de | 28.9 | 28.1 | 48.1 | −0.016 [−0.042, +0.010] |
+| SL→giriş +1.5R'de | 34.5 | 32.9 | 53.7 | +0.003 [−0.013, +0.019] |
+| SL→giriş TP1 yolunun %75'inde | 32.3 | 30.5 | 53.4 | −0.018 [−0.037, 0.000] |
+| %50 kâr al +1.0R, kalan BE | 49.3 | 28.5 | 48.0 | −0.001 [−0.029, +0.028] |
+| %50 kâr al +1.2R, kalan BE | 45.2 | 30.4 | 51.4 | +0.008 [−0.017, +0.032] |
+| Hedef 0.3 ATR daha önde | 40.1 | 38.4 | 55.6 | −0.000 [−0.019, +0.018] |
+
+**Sonuç:** hiçbir kural işlem başına beklentiyi anlamlı değiştirmedi (tüm güven aralıkları sıfırı
+kapsıyor). Örneğin "SL→giriş +1R'de" 520 işlemi kurtardı (+422R) ama +1R'ye gidip girişe dönen ve
+sonra hedefe ulaşacak 312 işlemi erken kapattı (−446R). Bu kurallar sonuçların **dağılımını** değiştirir
+(daha çok küçük kazanç / daha az tam stop), kenar (edge) yaratmaz; belirleyici olan giriş kalitesidir
+(kalibre EV). Bu yüzden varsayılanlar **kapalı**; tercih edenler `planning.risk` altında açabilir:
+`be_trigger_r`, `be_trigger_tp1_frac`, `be_lock_r`, `scale_out_r`, `scale_out_frac`. Açıkken Telegram
+mesajında "Profit protection" satırı görünür, stop taşındığında "🛡 stop moved to break-even" yanıtı
+gelir ve EV hesabı kuralı hesaba katar (kalibre model "TP1 orijinal stoptan önce" olasılığını verir;
+kural etkisi sürüklenmesiz ilk-geçiş oranlarıyla eşlenir — yaklaşık).
+
+Aynı çalışmada modelin görmediği son 11 günde EV eşiği taraması (mevcut kurallar): EV kapısı kapalı
+24.2 işlem/gün, −0.20R · EV ≥ −0.1: 8.9/gün, −0.18R · EV ≥ −0.05: 3.8/gün, −0.14R · EV ≥ 0: 1.1/gün,
++0.19R (n=12, anlamlı değil). Kalibre modelde EV < 0 olan sinyaller Telegram'da
+**"⚠️ NEGATIVE EXPECTED VALUE — observation only"** satırıyla işaretlenir.
 
 ## Bilinen sınırlamalar
 

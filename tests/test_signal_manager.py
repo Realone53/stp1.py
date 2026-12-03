@@ -127,3 +127,30 @@ def test_shadow_mode_tracks_but_does_not_send(tmp_path):
         await db.close()
 
     asyncio.run(run())
+
+
+def test_profit_protection_is_announced_and_closes_flat(tmp_path):
+    async def run():
+        cfg = AppConfig()
+        cfg.planning.risk.be_trigger_r = 1.0
+        db = Database(str(tmp_path / "p.sqlite3"))
+        await db.init()
+        tg = FakeTG()
+        pipe = SignalPipeline(cfg, ContextBuilder(cfg))
+        mgr = SignalManager(cfg, pipe, PortfolioManager(cfg.portfolio), db, tg, micro_fn=lambda s: True)
+        ctx = SimpleNamespace(price=100.6, info=SymbolInfo("TESTUSDT", 0.01, 0.001), symbol="TESTUSDT")
+        await mgr._consider(make_plan(tps=(102.5,)), ctx, T0)
+        await mgr.on_minute("TESTUSDT", 100.5, T0 + 60_000)
+        assert "Profit protection: SL→BE at +1R" in tg.sent[0]
+        sig = next(iter(mgr.active.values()))
+        for ts, p in ((T0 + 61_000, 100.3), (T0 + 62_000, 99.98), (T0 + 63_000, 101.1), (T0 + 64_000, 100.5),
+                      (T0 + 65_000, 99.9)):
+            mgr.on_trade("TESTUSDT", ts, p)
+            await asyncio.sleep(0)
+        await asyncio.sleep(0.05)
+        assert any("🛡 stop moved to break-even" in t for _, t in tg.replies)
+        assert any("stop at break-even" in t and "Stop now:" in t for _, t in tg.edits)
+        assert sig.state is SignalState.CLOSED and -0.1 < sig.realized_r <= 0.0
+        await db.close()
+
+    asyncio.run(run())

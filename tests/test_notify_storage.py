@@ -20,6 +20,12 @@ def test_message_contains_required_sections_and_escapes_html():
                  "PRIOR — uncalibrated"):
         assert part in msg, part
     assert "SWEEP &lt;&amp;&gt; RECLAIM" in msg
+    assert "EXPECTED VALUE" not in msg.upper().split("TAKE PROFIT")[0]  # uncalibrated: no EV banner
+    plan.risk.calibration_n, plan.risk.expected_value_r = 26603, -0.22
+    assert "NEGATIVE EXPECTED VALUE (-0.22R)" in F.signal_message(sig)
+    plan.risk.expected_value_r = 0.15
+    assert "Positive expected value (+0.15R" in F.signal_message(sig)
+    plan.risk.calibration_n = 0
     tr.on_bar(sig, T0, 100.3, 100.35, 99.9, 100.2)
     edited = F.signal_message(sig, F.status_line(sig))
     assert edited.startswith("<b>STATUS: ✅ ENTRY FILLED")

@@ -385,6 +385,12 @@ class RiskConfig(_Base):
     min_tp1_net_pct: float = 0.12
     min_tp1_cost_multiple: float = 3.0
     move_stop_to_be_after_tp1: bool = True
+    # profit protection before TP1 (0 = off). The protective stop sits at break-even (fees covered) + be_lock_r R.
+    be_trigger_r: float = 0.0  # move the stop once the open profit reaches this many R ...
+    be_trigger_tp1_frac: float = 0.0  # ... or once price has covered this fraction of the way to TP1 (earlier one wins)
+    be_lock_r: float = 0.0
+    scale_out_r: float = 0.0  # take scale_out_frac off at this many R (resting limit) before TP1, then protect the rest
+    scale_out_frac: float = 0.5
     max_hold_bars_5m: int = 48
     max_leverage_display: float = 20.0
 
@@ -506,7 +512,7 @@ class TelegramConfig(_Base):
     api_base: str = "https://api.telegram.org"
     edit_on_update: bool = True
     reply_on_events: list[str] = Field(
-        default_factory=lambda: ["ENTRY_FILLED", "TP1_HIT", "TP2_HIT", "TP3_HIT", "STOPPED", "CLOSED"]
+        default_factory=lambda: ["ENTRY_FILLED", "PARTIAL_EXIT", "STOP_MOVED", "TP1_HIT", "TP2_HIT", "TP3_HIT", "STOPPED", "CLOSED"]
     )
     min_interval_s: float = 1.1  # per chat
     timeout_s: float = 15.0

@@ -57,7 +57,13 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
     lines: list[str] = []
     if status_line:
         lines += [f"<b>STATUS: {esc(status_line)}</b>", ""]
-    lines += [f"<b>{head}</b>", ""]
+    lines += [f"<b>{head}</b>"]
+    if r.calibration_n > 0:
+        if r.expected_value_r < 0:
+            lines.append(f"⚠️ <b>NEGATIVE EXPECTED VALUE ({r.expected_value_r:+.2f}R)</b> — observation only, not a trade candidate")
+        else:
+            lines.append(f"✅ Positive expected value ({r.expected_value_r:+.2f}R, calibrated)")
+    lines.append("")
     lines.append(f"Symbol: #{esc(p.symbol)}")
     lines.append("Timeframe: 5m")
     lines.append(f"Market Regime: {esc(p.regime_label)}")
@@ -83,6 +89,8 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
         lines.append(f"Valid Until: {fmt_hm(sig.expiry_ts)}")
     lines += ["", "<b>🛑 STOP LOSS</b>"]
     lines.append(f"{px(sig, st.price)}  ({'-' if long_ else '+'}{st.pct:.2f}%, {st.atr_multiple:.1f} ATR)")
+    if sig.meta.get("protected") and sig.state.is_filled:
+        lines.append(f"🛡 Stop now: {px(sig, sig.current_stop)} (break-even — profit protection)")
     lines.append(f"Structural Invalidation: {px(sig, s.structural_invalidation)}")
     lines.append(f"Basis: {esc(st.reason)}")
     lev = r.leverage_needed
@@ -97,6 +105,8 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
         plan_bits.append(f"TP{i + 1} {f * 100:.0f}%")
     if plan_bits:
         lines.append("Exits: " + " · ".join(plan_bits) + (" · SL→BE after TP1" if len(p.targets) > 1 else ""))
+    if sig.meta.get("protect_rule"):
+        lines.append(f"Profit protection: {esc(sig.meta['protect_rule'])}")
     if r.calibration_n > 0:
         lines.append(f"Expected Value: {r.expected_value_r:+.2f}R (calibrated)")
     else:
@@ -120,6 +130,8 @@ def status_line(sig: Signal, reason: str = "") -> str:
     extra = ""
     if sig.state is SignalState.ENTRY_FILLED and sig.fill_price is not None:
         extra = f" @ {px(sig, sig.fill_price)}"
+    if sig.meta.get("protected") and sig.state.is_filled and sig.tp_hit == 0:
+        extra += " · 🛡 stop at break-even"
     if sig.realized_r is not None and sig.state.is_terminal:
         extra += f" | result {sig.realized_r:+.2f}R"
     if reason and sig.state in (SignalState.INVALIDATED, SignalState.CANCELLED, SignalState.CLOSED, SignalState.PARTIAL_EXIT):
@@ -127,5 +139,9 @@ def status_line(sig: Signal, reason: str = "") -> str:
     return base + extra
 
 
-def event_reply(sig: Signal, reason: str) -> str:
-    return f"{esc(status_line(sig, reason))}\n#{esc(sig.symbol)} · <code>{esc(sig.id)}</code>"
+def event_reply(sig: Signal, reason: str, kind: str = "") -> str:
+    if kind == "stop_moved":
+        head = f"🛡 {reason} — new stop {px(sig, sig.current_stop)}"
+    else:
+        head = status_line(sig, reason)
+    return f"{esc(head)}\n#{esc(sig.symbol)} · <code>{esc(sig.id)}</code>"

@@ -56,3 +56,24 @@ def test_cusum_detects_degradation_not_noise():
     det.reset()
     hits = [det.update(0.55, float(rng.random() < 0.20)) for _ in range(200)]  # predicts 55%, reality 20%
     assert any(hits) and hits.index(True) < 120
+
+
+def test_expected_value_with_profit_protection():
+    from qse.planning.risk import Protection, protection_from_config
+
+    cfg = AppConfig().planning.risk
+    assert protection_from_config(cfg, 2.0, 0.95, -0.02, -0.05) is None  # off by default
+    cfg.be_trigger_r = 1.0
+    prot = protection_from_config(cfg, 2.0, 0.95, -0.02, -0.05)
+    assert prot == Protection(1.0, 2.0, -0.05, 0.0, 0.0)
+    # driftless, cost-free: P(TP1 before stop) = R/(R+D) = 1/3 -> EV 0 with or without protection
+    ev_np, _ = expected_value([2.0], [1.0], 1 / 3, [], 0.0)
+    ev, _ = expected_value([2.0], [1.0], 1 / 3, [], 0.0, Protection(1.0, 2.0, 0.0))
+    assert abs(ev_np) < 1e-12 and abs(ev) < 1e-12  # a fair game stays fair: protection reshapes outcomes only
+    ev_s, _ = expected_value([2.0], [1.0], 1 / 3, [], 0.0, Protection(1.0, 2.0, 0.0, 0.5, 1.0))
+    assert abs(ev_s) < 1e-12
+    # with an edge (p1 above the driftless odds) protection keeps a positive EV positive
+    assert expected_value([2.0], [1.0], 0.45, [], 0.0, Protection(1.0, 2.0, 0.0))[0] > 0
+    cfg.be_trigger_r, cfg.scale_out_r = 0.0, 1.0
+    s = protection_from_config(cfg, 2.0, 1.0, 0.0, 0.0)
+    assert s.trigger_r == 1.0 and s.scale_frac == 0.5 and s.scale_r_net == 1.0

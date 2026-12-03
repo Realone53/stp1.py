@@ -4,7 +4,7 @@
 
 GENERATED FILE — do not edit by hand. Source of truth: the ``qse/`` package.
 Rebuild with:  python tools/build_single_file.py
-Source digest: 36e7d4ad070f9f9a
+Source digest: 7503babfde17b5da
 
 Usage:
   python stp1.py                       (interactive menu: Telegram setup, live engine, scan, backtest)
@@ -447,6 +447,12 @@ class RiskConfig(_Base):
     min_tp1_net_pct: float = 0.12
     min_tp1_cost_multiple: float = 3.0
     move_stop_to_be_after_tp1: bool = True
+    # profit protection before TP1 (0 = off). The protective stop sits at break-even (fees covered) + be_lock_r R.
+    be_trigger_r: float = 0.0  # move the stop once the open profit reaches this many R ...
+    be_trigger_tp1_frac: float = 0.0  # ... or once price has covered this fraction of the way to TP1 (earlier one wins)
+    be_lock_r: float = 0.0
+    scale_out_r: float = 0.0  # take scale_out_frac off at this many R (resting limit) before TP1, then protect the rest
+    scale_out_frac: float = 0.5
     max_hold_bars_5m: int = 48
     max_leverage_display: float = 20.0
 
@@ -568,7 +574,7 @@ class TelegramConfig(_Base):
     api_base: str = "https://api.telegram.org"
     edit_on_update: bool = True
     reply_on_events: list[str] = Field(
-        default_factory=lambda: ["ENTRY_FILLED", "TP1_HIT", "TP2_HIT", "TP3_HIT", "STOPPED", "CLOSED"]
+        default_factory=lambda: ["ENTRY_FILLED", "PARTIAL_EXIT", "STOP_MOVED", "TP1_HIT", "TP2_HIT", "TP3_HIT", "STOPPED", "CLOSED"]
     )
     min_interval_s: float = 1.1  # per chat
     timeout_s: float = 15.0
@@ -6824,7 +6830,9 @@ class RiskEngine:
         p1 = clamp(p1, 0.02, 0.98)
         # ---- expected value in R (net), with partial exits and stop management
         be_r = -(fee_in + slip_in + e * rc.maker_fee) / risk_net if (risk_net > 0 and rc.move_stop_to_be_after_tp1) else -1.0
-        ev, win = expected_value(rr_n, fr, p1, p_next, be_r)
+        prot = protection_from_config(rc, rr_g[0] if rr_g else 0.0, R / risk_net if risk_net > 0 else 1.0, be_r,
+                                      -(fee_in + slip_in + e * rc.maker_fee + sl_slip) / risk_net if risk_net > 0 else -1.0)
+        ev, win = expected_value(rr_n, fr, p1, p_next, be_r, prot)
         gross_win = p1 * max(win, 0.0)
         gross_loss = (1.0 - p1) * 1.0
         pf = gross_win / gross_loss if gross_loss > 0 else float("inf")
@@ -6845,9 +6853,48 @@ class RiskEngine:
         return entry.preferred * entry_fee_rate(rc, entry.execution) + entry.expected_slippage + tp1 * rc.maker_fee
 
 
-def expected_value(rr_net: list[float], fractions: list[float], p1: float, p_next: list[float], be_r: float) -> tuple[float, float]:
-    """EV in R with partial exits: TP1 (stop -> break-even), TP2 (stop -> TP1), TP3.
+@dataclass(frozen=True, slots=True)
+class Protection:
+    """Pre-TP1 profit protection in R units: price reaching ``trigger_r`` (gross) moves the stop to
+    break-even (net result ``prot_r``) and, with a scale-out, banks ``scale_frac`` at ``scale_r_net``."""
 
+    trigger_r: float
+    tp1_r: float  # gross distance to TP1 in R
+    prot_r: float
+    scale_frac: float = 0.0
+    scale_r_net: float = 0.0
+
+
+def protection_from_config(rc, tp1_rr_gross: float, net_per_gross: float, be_r: float, prot_r: float) -> Protection | None:
+    """Protection implied by the RiskConfig for a trade whose TP1 is ``tp1_rr_gross`` R away (same rules as the tracker).
+
+    ``net_per_gross`` converts a gross move in R into net R (stop distance / net risk), ``be_r`` is the net
+    result of a maker exit at the entry price (round-trip fees) and ``prot_r`` the net result of the
+    protective stop (fees + stop slippage)."""
+    if tp1_rr_gross <= 0:
+        return None
+    trig = [x for x in (rc.be_trigger_r, rc.be_trigger_tp1_frac * tp1_rr_gross) if x > 0]
+    trigger = min(trig) if trig and min(trig) < tp1_rr_gross else 0.0
+    scale_frac = scale_net = 0.0
+    if rc.scale_out_r > 0 and rc.scale_out_r < 0.9 * tp1_rr_gross:
+        scale_frac = rc.scale_out_frac
+        scale_net = rc.scale_out_r * net_per_gross + be_r
+        trigger = min(trigger, rc.scale_out_r) if trigger > 0 else rc.scale_out_r
+    if trigger <= 0:
+        return None
+    return Protection(trigger, tp1_rr_gross, prot_r, scale_frac, scale_net)
+
+
+def expected_value(rr_net: list[float], fractions: list[float], p1: float, p_next: list[float], be_r: float,
+                   protect: Protection | None = None) -> tuple[float, float]:
+    """EV in R with partial exits: TP1 (stop -> break-even), TP2 (stop -> TP1), TP3, and optional
+    pre-TP1 profit protection.
+
+    ``p1`` is always P(price reaches TP1 before the original stop) — a property of the price path that
+    does not depend on how the position is managed, so the calibrated model stays valid whatever exit
+    rule is configured. With protection the outcomes are mapped with driftless first-passage ratios
+    (an approximation): P(trigger first) = p1 * (1 + D) / (1 + T) (bounded to [p1, 1]); from the trigger,
+    TP1 comes before a return to break-even with probability T / D; the rest ends at ~break-even.
     Returns (ev, win) where ``win`` is the expected R conditional on reaching TP1.
     """
     n = len(rr_net)
@@ -6864,7 +6911,15 @@ def expected_value(rr_net: list[float], fractions: list[float], p1: float, p_nex
         f2, f3 = fractions[1], fractions[2]
         after2 = q3 * rr_net[2] + (1 - q3) * rr_net[0]
         win = f1 * rr_net[0] + q2 * (f2 * rr_net[1] + f3 * after2) + (1 - q2) * (f2 + f3) * be_r
-    return -(1.0 - p1) + p1 * win, win
+    if protect is None:
+        return -(1.0 - p1) + p1 * win, win
+    s = protect.scale_frac
+    win = s * protect.scale_r_net + (1 - s) * win
+    D, T = protect.tp1_r, protect.trigger_r
+    p_reach = min(1.0, max(p1, p1 * (1.0 + D) / (1.0 + T)))
+    p_tp1 = p_reach * min(1.0, T / D)
+    protected = s * protect.scale_r_net + (1 - s) * protect.prot_r
+    return p_tp1 * win + (p_reach - p_tp1) * protected - (1.0 - p_reach), win
 
 
 # ==================================================================================================
@@ -8656,9 +8711,26 @@ class SignalTracker:
         expiry = plan.setup.ts + plan.setup.expiry_bars * 300_000
         sig = Signal(id=sid, plan=plan, state=S.RAW_CANDIDATE, created_ts=now_ts, expiry_ts=expiry, updated_ts=now_ts)
         sig.current_stop = plan.stop.price
+        rule = self.protection_rule()
+        if rule:
+            sig.meta["protect_rule"] = rule
         sig.transition(S.ANALYZING, now_ts, "candidate received")
         sig.transition(S.SETUP_VALIDATED, now_ts, f"score {plan.score.total:.1f} ({plan.score.grade.value})" if plan.score else "validated")
         return sig
+
+    def protection_rule(self) -> str:
+        rc = self.rc
+        bits = []
+        if rc.scale_out_r > 0:
+            bits.append(f"{rc.scale_out_frac * 100:.0f}% at +{rc.scale_out_r:g}R")
+        trig = [f"+{rc.be_trigger_r:g}R"] if rc.be_trigger_r > 0 else []
+        if rc.be_trigger_tp1_frac > 0:
+            trig.append(f"{rc.be_trigger_tp1_frac * 100:.0f}% of the way to TP1")
+        if trig:
+            bits.append("SL→BE at " + " or ".join(trig))
+        elif rc.scale_out_r > 0:
+            bits.append("then SL→BE")
+        return ", ".join(bits)
 
     def through(self, sig: Signal, price: float) -> float:
         tick = sig.plan.setup.meta.get("tick", 0.0)
@@ -8703,12 +8775,41 @@ class SignalTracker:
         return now_ts - sig.zone_touch_ts > self.cfg.strategies.max_confirmation_wait_1m * 60_000
 
     # ------------------------------------------------------------------ price processing
+    def protection_prices(self, sig: Signal) -> tuple[float | None, float | None]:
+        """(stop-move trigger price, scale-out price) still pending for a filled signal before TP1."""
+        rc = self.rc
+        if sig.fill_price is None or sig.tp_hit > 0 or not sig.plan.targets:
+            return None, None
+        e, d, R = sig.fill_price, sig.d, sig.plan.stop.distance
+        d1 = (sig.plan.targets[0].price - e) * d
+        if R <= 0 or d1 <= 0:
+            return None, None
+        trig = None
+        if not sig.meta.get("protected"):
+            dists = [x for x in (rc.be_trigger_r * R, rc.be_trigger_tp1_frac * d1) if x > 0]
+            if dists and min(dists) < d1:
+                trig = e + d * min(dists)
+        so = None
+        if rc.scale_out_r > 0 and sig.state is S.ENTRY_FILLED and rc.scale_out_r * R < 0.9 * d1:
+            so = e + d * rc.scale_out_r * R
+        return trig, so
+
+    def protective_stop(self, sig: Signal, travelled: float) -> float:
+        """Break-even including the round-trip fees, plus an optional locked profit (at most half of the
+        distance price has already travelled, so the new stop is never at or beyond the market)."""
+        e = sig.fill_price
+        assert e is not None
+        fees = sig.meta.get("entry_fee", 0.0) + e * self.rc.maker_fee
+        lock = min(self.rc.be_lock_r * sig.plan.stop.distance, 0.5 * travelled)
+        return e + sig.d * (fees + max(lock, 0.0))
+
     def critical_prices(self, sig: Signal) -> list[float]:
         p = sig.plan
         if sig.state.is_filled:
             out = [sig.current_stop]
             if sig.tp_hit < len(p.targets):
                 out.append(p.targets[sig.tp_hit].price)
+            out += [x for x in self.protection_prices(sig) if x is not None]
             return out
         return [p.entry.preferred, p.targets[0].price, p.stop.price]
 
@@ -8823,9 +8924,12 @@ class SignalTracker:
         stop_hit = (lo <= sig.current_stop) if d > 0 else (hi >= sig.current_stop)
         if not favorable and stop_hit:
             return self._stop_out(sig, ts)
-        # favorable segment: take targets in order
+        # favorable segment: profit protection, then targets in order
+        if favorable or a == b:  # a == b: single live trade price
+            evs.extend(self._protect(sig, lo, hi, ts))
         n = len(p.targets)
         fr = p.risk.tp_fractions if p.risk.tp_fractions else [1.0]
+        base = sig.meta.get("tp_base", 1.0)  # share of the position left for the targets after a scale-out
         while sig.tp_hit < n:
             t = p.targets[sig.tp_hit]
             th = self.through(sig, t.price)
@@ -8833,7 +8937,7 @@ class SignalTracker:
             if not reached:
                 break
             k = sig.tp_hit
-            frac = min(fr[k] if k < len(fr) else sig.remaining, sig.remaining)
+            frac = min(fr[k] * base if k < len(fr) else sig.remaining, sig.remaining)
             if k == n - 1:
                 frac = sig.remaining
             self._exit(sig, ts, t.price, frac, f"TP{k + 1}", maker=True, slippage=0.0)
@@ -8849,7 +8953,7 @@ class SignalTracker:
             # stop management
             if k == 0 and self.rc.move_stop_to_be_after_tp1:
                 be = sig.fill_price + d * (sig.meta.get("entry_fee", 0.0) + sig.fill_price * self.rc.maker_fee)
-                sig.current_stop = be
+                sig.current_stop = be if (be - sig.current_stop) * d > 0 else sig.current_stop
             elif k == 1:
                 sig.current_stop = p.targets[0].price
         if favorable and stop_hit:
@@ -8857,13 +8961,44 @@ class SignalTracker:
             return evs + self._stop_out(sig, ts)
         return evs
 
+    def _protect(self, sig: Signal, lo: float, hi: float, ts: int) -> list[StateEvent]:
+        """Scale-out / stop-move once price has travelled far enough toward TP1 (favorable segment)."""
+        evs: list[StateEvent] = []
+        trig, so = self.protection_prices(sig)
+        d = sig.d
+        R = sig.plan.stop.distance
+        if so is not None:
+            th = self.through(sig, so)
+            if (hi >= so + th) if d > 0 else (lo <= so - th):
+                frac = self.rc.scale_out_frac * sig.remaining
+                self._exit(sig, ts, so, frac, "scale-out", maker=True, slippage=0.0)
+                sig.meta["scaled"] = True
+                sig.meta["tp_base"] = sig.remaining
+                evs.append(sig.transition(S.PARTIAL_EXIT, ts, f"scale-out {frac * 100:.0f}% at +{self.rc.scale_out_r:g}R, stop to break-even",
+                                          price=so))
+                trig = so  # protect the remainder now
+        if trig is not None and not sig.meta.get("protected"):
+            if (hi >= trig) if d > 0 else (lo <= trig):
+                stop = self.protective_stop(sig, abs(trig - sig.fill_price))
+                if (stop - sig.current_stop) * d > 0:
+                    sig.current_stop = stop
+                sig.meta["protected"] = True
+                moved = abs(trig - sig.fill_price) / R if R > 0 else 0.0
+                ev = StateEvent(ts, sig.state, sig.state, f"stop moved to break-even (+{moved:.1f}R reached)",
+                                {"kind": "stop_moved", "stop": sig.current_stop})
+                sig.events.append(ev)
+                sig.version += 1
+                evs.append(ev)
+        return evs
+
     def _stop_out(self, sig: Signal, ts: int) -> list[StateEvent]:
         evs = []
         slip = sig.plan.risk.slippage_stop
-        at_be = sig.tp_hit > 0
+        at_be = sig.tp_hit > 0 or bool(sig.meta.get("protected"))
         self._exit(sig, ts, sig.current_stop, sig.remaining, "stop" if not at_be else "protective stop", maker=False, slippage=slip)
         if at_be:
-            evs.append(sig.transition(S.CLOSED, ts, f"protective stop after TP{sig.tp_hit}"))
+            after = f"TP{sig.tp_hit}" if sig.tp_hit > 0 else "profit protection"
+            evs.append(sig.transition(S.CLOSED, ts, f"protective stop after {after}"))
         else:
             evs.append(sig.transition(S.STOPPED, ts, "stop loss"))
         self._finalize(sig)
@@ -8882,6 +9017,8 @@ class SignalTracker:
             return []
         self._exit(sig, ts, price, fraction * sig.remaining, reason, maker=False, slippage=sig.plan.risk.slippage_stop)
         sig.current_stop = sig.fill_price + sig.d * (sig.meta.get("entry_fee", 0.0) * 2)
+        sig.meta["protected"] = True
+        sig.meta["tp_base"] = sig.remaining
         return [sig.transition(S.PARTIAL_EXIT, ts, reason)]
 
     def apply_funding(self, sig: Signal, rate: float, price: float) -> None:
@@ -9109,6 +9246,8 @@ class CandidateRecord:
     await_retest: bool
     day: str
     exits: list[tuple[int, float, float, str]] = field(default_factory=list)
+    # exit-policy study: outcome of the same published signal under alternative exit rules
+    variants: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @property
     def filled(self) -> bool:
@@ -9277,6 +9416,57 @@ def _opposite_shift(ctx, d: int) -> bool:
     return False
 
 
+class ExitVariants:
+    """Shadow copies of every published signal, managed with alternative exit rules.
+
+    Entries are identical (a copy is forked at publication); only the post-publication management
+    differs (``risk`` overrides such as break-even triggers or scale-outs, and ``tp_pull_atr`` which
+    moves every target that many ATR closer to the entry). Used to compare exit policies on exactly
+    the same trades.
+    """
+
+    def __init__(self, cfg_dump: dict[str, Any], specs: dict[str, dict[str, Any]]) -> None:
+        self.trackers: dict[str, tuple[SignalTracker, float]] = {}
+        for name, spec in specs.items():
+            vc = AppConfig.model_validate(cfg_dump)
+            for k, v in spec.get("risk", {}).items():
+                setattr(vc.planning.risk, k, v)
+            self.trackers[name] = (SignalTracker(vc), float(spec.get("tp_pull_atr", 0.0)))
+        self.shadows: dict[str, dict[str, Signal]] = {}
+
+    def fork(self, sig: Signal) -> None:
+        out = {}
+        for name, (tr, pull) in self.trackers.items():
+            v = copy.deepcopy(sig)
+            if pull > 0 and v.plan.stop.atr_multiple > 0:
+                atr = v.plan.stop.distance / v.plan.stop.atr_multiple
+                e = v.plan.entry.preferred
+                for t in v.plan.targets:
+                    new = t.price - v.d * pull * atr
+                    if (new - e) * v.d > 0.25 * v.plan.stop.distance:
+                        t.price = new
+            rule = tr.protection_rule()
+            if rule:
+                v.meta["protect_rule"] = rule
+            out[name] = v
+        self.shadows[sig.id] = out
+
+    def active(self):
+        for sid, vs in self.shadows.items():
+            for name, v in vs.items():
+                if v.is_active:
+                    yield self.trackers[name][0], v
+
+    def result(self, sid: str) -> dict[str, dict[str, Any]]:
+        out = {}
+        for name, v in self.shadows.get(sid, {}).items():
+            out[name] = {"state": v.state.value, "realized_r": v.realized_r, "close_ts": v.close_ts, "fill_ts": v.fill_ts,
+                         "tp_hit": v.tp_hit, "mfe_r": round(v.mfe_r, 3), "mae_r": round(v.mae_r, 3),
+                         "funding_r": v.funding_paid / v.plan.risk.risk_net if v.plan.risk.risk_net > 0 else 0.0,
+                         "close_reason": v.close_reason}
+        return out
+
+
 def simulate_symbol(job: dict[str, Any]) -> dict[str, Any]:
     t_start = time.time()
     cfg = AppConfig.model_validate(job["cfg"])
@@ -9306,6 +9496,7 @@ def simulate_symbol(job: dict[str, Any]) -> dict[str, Any]:
     builder = ContextBuilder(cfg)
     pipe = SignalPipeline(cfg, builder)
     tracker = SignalTracker(cfg)
+    shadows = ExitVariants(job["cfg"], job["variants"]) if job.get("variants") else None
     pending: dict[str, Signal] = {}
     tracked: list[Signal] = []
     finished: list[Signal] = []
@@ -9329,14 +9520,21 @@ def simulate_symbol(job: dict[str, Any]) -> dict[str, Any]:
         # 1) existing signals see this bar
         for sig in list(tracked) + list(pending.values()):
             tracker.on_bar(sig, b.open_time, o, h, l, c)
+        vact = list(shadows.active()) if shadows is not None else []
+        for vt, vs in vact:
+            vt.on_bar(vs, b.open_time, o, h, l, c)
         # 2) funding
         while fptr < len(funding_ts) and funding_ts[fptr] <= ts:
             for sig in tracked:
                 tracker.apply_funding(sig, funding_rates[fptr], c)
+            for vt, vs in vact:
+                vt.apply_funding(vs, funding_rates[fptr], c)
             fptr += 1
         # 3) time based
         for sig in list(tracked) + list(pending.values()):
             tracker.on_time(sig, ts, c)
+        for vt, vs in vact:
+            vt.on_time(vs, ts, c)
         # 4) publication of pending setups
         for k, sig in list(pending.items()):
             if not sig.is_active:
@@ -9354,6 +9552,8 @@ def simulate_symbol(job: dict[str, Any]) -> dict[str, Any]:
                 tracker.publish(sig, ts, why)
                 tracked.append(sig)
                 del pending[k]
+                if shadows is not None:
+                    shadows.fork(sig)
         # 5) 5m evaluation
         day_active = date_str(ts - 1) in active_days
         if Timeframe.M5 in closed and (day_active or tracked or pending):
@@ -9370,6 +9570,10 @@ def simulate_symbol(job: dict[str, Any]) -> dict[str, Any]:
                 for sig in list(tracked) + list(pending.values()):
                     fit = regime_fit(sig.plan.setup.strategy, sig.d, ctx.regime)
                     tracker.on_structure(sig, ts, close5, _opposite_shift(ctx, sig.d), fit)
+                if shadows is not None:
+                    for vt, vs in list(shadows.active()):
+                        fit = regime_fit(vs.plan.setup.strategy, vs.d, ctx.regime)
+                        vt.on_structure(vs, ts, close5, _opposite_shift(ctx, vs.d), fit)
                 if day_active:
                     n_eval += 1
                     res = pipe.evaluate(ctx, score_floor=floor)
@@ -9388,6 +9592,8 @@ def simulate_symbol(job: dict[str, Any]) -> dict[str, Any]:
                             tracker.publish(sig, ts, "market execution")
                             tracked.append(sig)
                             pending.pop(key, None)
+                            if shadows is not None:
+                                shadows.fork(sig)
                         else:
                             pending[key] = sig
         for sig in list(tracked):
@@ -9396,7 +9602,12 @@ def simulate_symbol(job: dict[str, Any]) -> dict[str, Any]:
                 tracked.remove(sig)
     finished.extend(tracked)
     finished.extend(pending.values())
-    recs = [asdict(record_from_signal(s)) for s in finished]
+    recs = []
+    for s in finished:
+        r = asdict(record_from_signal(s))
+        if shadows is not None and s.id in shadows.shadows:
+            r["variants"] = shadows.result(s.id)
+        recs.append(r)
     return {"symbol": sym, "records": recs, "evals": n_eval, "errors": errors, "seconds": time.time() - t_start, "tick": tick}
 
 
@@ -9454,7 +9665,10 @@ class PortfolioSimulator:
             if model is not None:
                 p1, pn, n = model.predict(features_from_record(rec), rec.p_tp1_prior, list(rec.p_next_prior))
                 if n > 0:
-                    ev, _ = expected_value(rec.rr_net, rec.fractions, p1, pn, rec.be_r)
+                    g1 = rec.rr_gross[0] if rec.rr_gross else 0.0
+                    npg = (rec.rr_net[0] - rec.be_r) / g1 if (g1 > 0 and rec.rr_net) else 1.0
+                    prot = protection_from_config(cfg.planning.risk, g1, npg, rec.be_r, rec.be_r)
+                    ev, _ = expected_value(rec.rr_net, rec.fractions, p1, pn, rec.be_r, prot)
                     if ev < cfg.planning.risk.min_ev_r:
                         continue
             # same symbol handling
@@ -9499,7 +9713,7 @@ def _cancelled(rec: CandidateRecord, ts: int) -> CandidateRecord:
 
 
 def run_phase1(cfg: AppConfig, start_ms: int, end_ms: int, symbols: list[str] | None = None, workers: int = 0,
-               progress: bool = True) -> tuple[list[CandidateRecord], dict[str, Any]]:
+               progress: bool = True, variants: dict[str, dict[str, Any]] | None = None) -> tuple[list[CandidateRecord], dict[str, Any]]:
     bc = cfg.backtest
     ac = ArchiveClient(bc.cache_dir, bc.archive_base_url, bc.archive_list_url)
     t0 = time.time()
@@ -9520,7 +9734,7 @@ def run_phase1(cfg: AppConfig, start_ms: int, end_ms: int, symbols: list[str] | 
     for day, syms in tops.items():
         for s in syms:
             days_by_sym.setdefault(s, []).append(day)
-    jobs = [{"cfg": cfg.model_dump(), "symbol": s, "start": start_ms, "end": end_ms, "active_days": days}
+    jobs = [{"cfg": cfg.model_dump(), "symbol": s, "start": start_ms, "end": end_ms, "active_days": days, "variants": variants}
             for s, days in days_by_sym.items()]
     n_workers = workers or bc.workers or (1 if is_android() else (os.cpu_count() or 2))
     records: list[CandidateRecord] = []
@@ -11889,7 +12103,13 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
     lines: list[str] = []
     if status_line:
         lines += [f"<b>STATUS: {esc(status_line)}</b>", ""]
-    lines += [f"<b>{head}</b>", ""]
+    lines += [f"<b>{head}</b>"]
+    if r.calibration_n > 0:
+        if r.expected_value_r < 0:
+            lines.append(f"⚠️ <b>NEGATIVE EXPECTED VALUE ({r.expected_value_r:+.2f}R)</b> — observation only, not a trade candidate")
+        else:
+            lines.append(f"✅ Positive expected value ({r.expected_value_r:+.2f}R, calibrated)")
+    lines.append("")
     lines.append(f"Symbol: #{esc(p.symbol)}")
     lines.append("Timeframe: 5m")
     lines.append(f"Market Regime: {esc(p.regime_label)}")
@@ -11915,6 +12135,8 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
         lines.append(f"Valid Until: {fmt_hm(sig.expiry_ts)}")
     lines += ["", "<b>🛑 STOP LOSS</b>"]
     lines.append(f"{px(sig, st.price)}  ({'-' if long_ else '+'}{st.pct:.2f}%, {st.atr_multiple:.1f} ATR)")
+    if sig.meta.get("protected") and sig.state.is_filled:
+        lines.append(f"🛡 Stop now: {px(sig, sig.current_stop)} (break-even — profit protection)")
     lines.append(f"Structural Invalidation: {px(sig, s.structural_invalidation)}")
     lines.append(f"Basis: {esc(st.reason)}")
     lev = r.leverage_needed
@@ -11929,6 +12151,8 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
         plan_bits.append(f"TP{i + 1} {f * 100:.0f}%")
     if plan_bits:
         lines.append("Exits: " + " · ".join(plan_bits) + (" · SL→BE after TP1" if len(p.targets) > 1 else ""))
+    if sig.meta.get("protect_rule"):
+        lines.append(f"Profit protection: {esc(sig.meta['protect_rule'])}")
     if r.calibration_n > 0:
         lines.append(f"Expected Value: {r.expected_value_r:+.2f}R (calibrated)")
     else:
@@ -11952,6 +12176,8 @@ def status_line(sig: Signal, reason: str = "") -> str:
     extra = ""
     if sig.state is SignalState.ENTRY_FILLED and sig.fill_price is not None:
         extra = f" @ {px(sig, sig.fill_price)}"
+    if sig.meta.get("protected") and sig.state.is_filled and sig.tp_hit == 0:
+        extra += " · 🛡 stop at break-even"
     if sig.realized_r is not None and sig.state.is_terminal:
         extra += f" | result {sig.realized_r:+.2f}R"
     if reason and sig.state in (SignalState.INVALIDATED, SignalState.CANCELLED, SignalState.CLOSED, SignalState.PARTIAL_EXIT):
@@ -11959,8 +12185,12 @@ def status_line(sig: Signal, reason: str = "") -> str:
     return base + extra
 
 
-def event_reply(sig: Signal, reason: str) -> str:
-    return f"{esc(status_line(sig, reason))}\n#{esc(sig.symbol)} · <code>{esc(sig.id)}</code>"
+def event_reply(sig: Signal, reason: str, kind: str = "") -> str:
+    if kind == "stop_moved":
+        head = f"🛡 {reason} — new stop {px(sig, sig.current_stop)}"
+    else:
+        head = status_line(sig, reason)
+    return f"{esc(head)}\n#{esc(sig.symbol)} · <code>{esc(sig.id)}</code>"
 
 
 # ==================================================================================================
@@ -12386,7 +12616,7 @@ class SignalManager:
     @staticmethod
     def _render(sig: Signal, evs: list[StateEvent]) -> tuple[str, str]:
         reason = evs[-1].reason
-        return signal_message(sig, status_line(sig, reason)), event_reply(sig, reason)
+        return signal_message(sig, status_line(sig, reason)), event_reply(sig, reason, evs[-1].data.get("kind", ""))
 
     async def _handle(self, sig: Signal, evs: list[StateEvent], texts: tuple[str, str] | None = None) -> None:
         for ev in evs:
@@ -12403,7 +12633,8 @@ class SignalManager:
         if sig.published and sig.telegram_msg_id and self.cfg.telegram.edit_on_update:
             full, reply = texts or self._render(sig, evs)
             self.tg.edit(sig.telegram_msg_id, full)
-            if any(e.new.value in self.cfg.telegram.reply_on_events for e in evs):
+            if any((e.new.value in self.cfg.telegram.reply_on_events and e.new is not e.old)
+                   or (e.data.get("kind") == "stop_moved" and "STOP_MOVED" in self.cfg.telegram.reply_on_events) for e in evs):
                 self.tg.send(reply, reply_to=sig.telegram_msg_id)
 
     def snapshot(self) -> dict:

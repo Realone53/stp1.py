@@ -226,6 +226,12 @@ planning:
     min_tp1_net_pct: 0.12
     min_tp1_cost_multiple: 3.0
     move_stop_to_be_after_tp1: true
+    # profit protection before TP1 (0 = off; see README "Çıkış yönetimi" — measured EV-neutral)
+    be_trigger_r: 0.0            # stop -> break-even once +X R is reached
+    be_trigger_tp1_frac: 0.0     # ... or once price covered this fraction of the way to TP1
+    be_lock_r: 0.0               # protective stop at break-even + X R instead
+    scale_out_r: 0.0             # take scale_out_frac off at +X R, then protect the rest
+    scale_out_frac: 0.5
     max_hold_bars_5m: 48
     max_leverage_display: 20.0
 scoring:
@@ -311,6 +317,8 @@ telegram:
   edit_on_update: true
   reply_on_events:
   - ENTRY_FILLED
+  - PARTIAL_EXIT
+  - STOP_MOVED
   - TP1_HIT
   - TP2_HIT
   - TP3_HIT

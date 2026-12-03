@@ -9,6 +9,7 @@ calibrated model trained on backtest/live outcomes when one is installed (see
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Protocol
 
 from qse.config import AppConfig
@@ -92,7 +93,9 @@ class RiskEngine:
         p1 = clamp(p1, 0.02, 0.98)
         # ---- expected value in R (net), with partial exits and stop management
         be_r = -(fee_in + slip_in + e * rc.maker_fee) / risk_net if (risk_net > 0 and rc.move_stop_to_be_after_tp1) else -1.0
-        ev, win = expected_value(rr_n, fr, p1, p_next, be_r)
+        prot = protection_from_config(rc, rr_g[0] if rr_g else 0.0, R / risk_net if risk_net > 0 else 1.0, be_r,
+                                      -(fee_in + slip_in + e * rc.maker_fee + sl_slip) / risk_net if risk_net > 0 else -1.0)
+        ev, win = expected_value(rr_n, fr, p1, p_next, be_r, prot)
         gross_win = p1 * max(win, 0.0)
         gross_loss = (1.0 - p1) * 1.0
         pf = gross_win / gross_loss if gross_loss > 0 else float("inf")
@@ -113,9 +116,48 @@ class RiskEngine:
         return entry.preferred * entry_fee_rate(rc, entry.execution) + entry.expected_slippage + tp1 * rc.maker_fee
 
 
-def expected_value(rr_net: list[float], fractions: list[float], p1: float, p_next: list[float], be_r: float) -> tuple[float, float]:
-    """EV in R with partial exits: TP1 (stop -> break-even), TP2 (stop -> TP1), TP3.
+@dataclass(frozen=True, slots=True)
+class Protection:
+    """Pre-TP1 profit protection in R units: price reaching ``trigger_r`` (gross) moves the stop to
+    break-even (net result ``prot_r``) and, with a scale-out, banks ``scale_frac`` at ``scale_r_net``."""
 
+    trigger_r: float
+    tp1_r: float  # gross distance to TP1 in R
+    prot_r: float
+    scale_frac: float = 0.0
+    scale_r_net: float = 0.0
+
+
+def protection_from_config(rc, tp1_rr_gross: float, net_per_gross: float, be_r: float, prot_r: float) -> Protection | None:
+    """Protection implied by the RiskConfig for a trade whose TP1 is ``tp1_rr_gross`` R away (same rules as the tracker).
+
+    ``net_per_gross`` converts a gross move in R into net R (stop distance / net risk), ``be_r`` is the net
+    result of a maker exit at the entry price (round-trip fees) and ``prot_r`` the net result of the
+    protective stop (fees + stop slippage)."""
+    if tp1_rr_gross <= 0:
+        return None
+    trig = [x for x in (rc.be_trigger_r, rc.be_trigger_tp1_frac * tp1_rr_gross) if x > 0]
+    trigger = min(trig) if trig and min(trig) < tp1_rr_gross else 0.0
+    scale_frac = scale_net = 0.0
+    if rc.scale_out_r > 0 and rc.scale_out_r < 0.9 * tp1_rr_gross:
+        scale_frac = rc.scale_out_frac
+        scale_net = rc.scale_out_r * net_per_gross + be_r
+        trigger = min(trigger, rc.scale_out_r) if trigger > 0 else rc.scale_out_r
+    if trigger <= 0:
+        return None
+    return Protection(trigger, tp1_rr_gross, prot_r, scale_frac, scale_net)
+
+
+def expected_value(rr_net: list[float], fractions: list[float], p1: float, p_next: list[float], be_r: float,
+                   protect: Protection | None = None) -> tuple[float, float]:
+    """EV in R with partial exits: TP1 (stop -> break-even), TP2 (stop -> TP1), TP3, and optional
+    pre-TP1 profit protection.
+
+    ``p1`` is always P(price reaches TP1 before the original stop) — a property of the price path that
+    does not depend on how the position is managed, so the calibrated model stays valid whatever exit
+    rule is configured. With protection the outcomes are mapped with driftless first-passage ratios
+    (an approximation): P(trigger first) = p1 * (1 + D) / (1 + T) (bounded to [p1, 1]); from the trigger,
+    TP1 comes before a return to break-even with probability T / D; the rest ends at ~break-even.
     Returns (ev, win) where ``win`` is the expected R conditional on reaching TP1.
     """
     n = len(rr_net)
@@ -132,4 +174,12 @@ def expected_value(rr_net: list[float], fractions: list[float], p1: float, p_nex
         f2, f3 = fractions[1], fractions[2]
         after2 = q3 * rr_net[2] + (1 - q3) * rr_net[0]
         win = f1 * rr_net[0] + q2 * (f2 * rr_net[1] + f3 * after2) + (1 - q2) * (f2 + f3) * be_r
-    return -(1.0 - p1) + p1 * win, win
+    if protect is None:
+        return -(1.0 - p1) + p1 * win, win
+    s = protect.scale_frac
+    win = s * protect.scale_r_net + (1 - s) * win
+    D, T = protect.tp1_r, protect.trigger_r
+    p_reach = min(1.0, max(p1, p1 * (1.0 + D) / (1.0 + T)))
+    p_tp1 = p_reach * min(1.0, T / D)
+    protected = s * protect.scale_r_net + (1 - s) * protect.prot_r
+    return p_tp1 * win + (p_reach - p_tp1) * protected - (1.0 - p_reach), win

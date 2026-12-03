@@ -15,6 +15,7 @@ Because Phase 2 is cheap, threshold / min-R:R choices can be walk-forward optimi
 from __future__ import annotations
 
 import concurrent.futures as cf
+import copy
 import logging
 import math
 import os
@@ -33,7 +34,7 @@ from qse.core.pipeline import SignalPipeline
 from qse.data.symbol_data import SymbolData
 from qse.learning.features import features_from_record
 from qse.models import ExecutionType, SignalState, SymbolInfo, Timeframe
-from qse.planning.risk import ProbabilityModel, expected_value
+from qse.planning.risk import ProbabilityModel, expected_value, protection_from_config
 from qse.signals.lifecycle import SignalTracker
 from qse.signals.portfolio import PortfolioManager
 from qse.signals.state import Signal
@@ -92,6 +93,8 @@ class CandidateRecord:
     await_retest: bool
     day: str
     exits: list[tuple[int, float, float, str]] = field(default_factory=list)
+    # exit-policy study: outcome of the same published signal under alternative exit rules
+    variants: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     @property
     def filled(self) -> bool:
@@ -260,6 +263,57 @@ def _opposite_shift(ctx, d: int) -> bool:
     return False
 
 
+class ExitVariants:
+    """Shadow copies of every published signal, managed with alternative exit rules.
+
+    Entries are identical (a copy is forked at publication); only the post-publication management
+    differs (``risk`` overrides such as break-even triggers or scale-outs, and ``tp_pull_atr`` which
+    moves every target that many ATR closer to the entry). Used to compare exit policies on exactly
+    the same trades.
+    """
+
+    def __init__(self, cfg_dump: dict[str, Any], specs: dict[str, dict[str, Any]]) -> None:
+        self.trackers: dict[str, tuple[SignalTracker, float]] = {}
+        for name, spec in specs.items():
+            vc = AppConfig.model_validate(cfg_dump)
+            for k, v in spec.get("risk", {}).items():
+                setattr(vc.planning.risk, k, v)
+            self.trackers[name] = (SignalTracker(vc), float(spec.get("tp_pull_atr", 0.0)))
+        self.shadows: dict[str, dict[str, Signal]] = {}
+
+    def fork(self, sig: Signal) -> None:
+        out = {}
+        for name, (tr, pull) in self.trackers.items():
+            v = copy.deepcopy(sig)
+            if pull > 0 and v.plan.stop.atr_multiple > 0:
+                atr = v.plan.stop.distance / v.plan.stop.atr_multiple
+                e = v.plan.entry.preferred
+                for t in v.plan.targets:
+                    new = t.price - v.d * pull * atr
+                    if (new - e) * v.d > 0.25 * v.plan.stop.distance:
+                        t.price = new
+            rule = tr.protection_rule()
+            if rule:
+                v.meta["protect_rule"] = rule
+            out[name] = v
+        self.shadows[sig.id] = out
+
+    def active(self):
+        for sid, vs in self.shadows.items():
+            for name, v in vs.items():
+                if v.is_active:
+                    yield self.trackers[name][0], v
+
+    def result(self, sid: str) -> dict[str, dict[str, Any]]:
+        out = {}
+        for name, v in self.shadows.get(sid, {}).items():
+            out[name] = {"state": v.state.value, "realized_r": v.realized_r, "close_ts": v.close_ts, "fill_ts": v.fill_ts,
+                         "tp_hit": v.tp_hit, "mfe_r": round(v.mfe_r, 3), "mae_r": round(v.mae_r, 3),
+                         "funding_r": v.funding_paid / v.plan.risk.risk_net if v.plan.risk.risk_net > 0 else 0.0,
+                         "close_reason": v.close_reason}
+        return out
+
+
 def simulate_symbol(job: dict[str, Any]) -> dict[str, Any]:
     t_start = time.time()
     cfg = AppConfig.model_validate(job["cfg"])
@@ -289,6 +343,7 @@ def simulate_symbol(job: dict[str, Any]) -> dict[str, Any]:
     builder = ContextBuilder(cfg)
     pipe = SignalPipeline(cfg, builder)
     tracker = SignalTracker(cfg)
+    shadows = ExitVariants(job["cfg"], job["variants"]) if job.get("variants") else None
     pending: dict[str, Signal] = {}
     tracked: list[Signal] = []
     finished: list[Signal] = []
@@ -312,14 +367,21 @@ def simulate_symbol(job: dict[str, Any]) -> dict[str, Any]:
         # 1) existing signals see this bar
         for sig in list(tracked) + list(pending.values()):
             tracker.on_bar(sig, b.open_time, o, h, l, c)
+        vact = list(shadows.active()) if shadows is not None else []
+        for vt, vs in vact:
+            vt.on_bar(vs, b.open_time, o, h, l, c)
         # 2) funding
         while fptr < len(funding_ts) and funding_ts[fptr] <= ts:
             for sig in tracked:
                 tracker.apply_funding(sig, funding_rates[fptr], c)
+            for vt, vs in vact:
+                vt.apply_funding(vs, funding_rates[fptr], c)
             fptr += 1
         # 3) time based
         for sig in list(tracked) + list(pending.values()):
             tracker.on_time(sig, ts, c)
+        for vt, vs in vact:
+            vt.on_time(vs, ts, c)
         # 4) publication of pending setups
         for k, sig in list(pending.items()):
             if not sig.is_active:
@@ -337,6 +399,8 @@ def simulate_symbol(job: dict[str, Any]) -> dict[str, Any]:
                 tracker.publish(sig, ts, why)
                 tracked.append(sig)
                 del pending[k]
+                if shadows is not None:
+                    shadows.fork(sig)
         # 5) 5m evaluation
         day_active = date_str(ts - 1) in active_days
         if Timeframe.M5 in closed and (day_active or tracked or pending):
@@ -353,6 +417,10 @@ def simulate_symbol(job: dict[str, Any]) -> dict[str, Any]:
                 for sig in list(tracked) + list(pending.values()):
                     fit = regime_fit(sig.plan.setup.strategy, sig.d, ctx.regime)
                     tracker.on_structure(sig, ts, close5, _opposite_shift(ctx, sig.d), fit)
+                if shadows is not None:
+                    for vt, vs in list(shadows.active()):
+                        fit = regime_fit(vs.plan.setup.strategy, vs.d, ctx.regime)
+                        vt.on_structure(vs, ts, close5, _opposite_shift(ctx, vs.d), fit)
                 if day_active:
                     n_eval += 1
                     res = pipe.evaluate(ctx, score_floor=floor)
@@ -371,6 +439,8 @@ def simulate_symbol(job: dict[str, Any]) -> dict[str, Any]:
                             tracker.publish(sig, ts, "market execution")
                             tracked.append(sig)
                             pending.pop(key, None)
+                            if shadows is not None:
+                                shadows.fork(sig)
                         else:
                             pending[key] = sig
         for sig in list(tracked):
@@ -379,7 +449,12 @@ def simulate_symbol(job: dict[str, Any]) -> dict[str, Any]:
                 tracked.remove(sig)
     finished.extend(tracked)
     finished.extend(pending.values())
-    recs = [asdict(record_from_signal(s)) for s in finished]
+    recs = []
+    for s in finished:
+        r = asdict(record_from_signal(s))
+        if shadows is not None and s.id in shadows.shadows:
+            r["variants"] = shadows.result(s.id)
+        recs.append(r)
     return {"symbol": sym, "records": recs, "evals": n_eval, "errors": errors, "seconds": time.time() - t_start, "tick": tick}
 
 
@@ -437,7 +512,10 @@ class PortfolioSimulator:
             if model is not None:
                 p1, pn, n = model.predict(features_from_record(rec), rec.p_tp1_prior, list(rec.p_next_prior))
                 if n > 0:
-                    ev, _ = expected_value(rec.rr_net, rec.fractions, p1, pn, rec.be_r)
+                    g1 = rec.rr_gross[0] if rec.rr_gross else 0.0
+                    npg = (rec.rr_net[0] - rec.be_r) / g1 if (g1 > 0 and rec.rr_net) else 1.0
+                    prot = protection_from_config(cfg.planning.risk, g1, npg, rec.be_r, rec.be_r)
+                    ev, _ = expected_value(rec.rr_net, rec.fractions, p1, pn, rec.be_r, prot)
                     if ev < cfg.planning.risk.min_ev_r:
                         continue
             # same symbol handling
@@ -482,7 +560,7 @@ def _cancelled(rec: CandidateRecord, ts: int) -> CandidateRecord:
 
 
 def run_phase1(cfg: AppConfig, start_ms: int, end_ms: int, symbols: list[str] | None = None, workers: int = 0,
-               progress: bool = True) -> tuple[list[CandidateRecord], dict[str, Any]]:
+               progress: bool = True, variants: dict[str, dict[str, Any]] | None = None) -> tuple[list[CandidateRecord], dict[str, Any]]:
     bc = cfg.backtest
     ac = ArchiveClient(bc.cache_dir, bc.archive_base_url, bc.archive_list_url)
     t0 = time.time()
@@ -503,7 +581,7 @@ def run_phase1(cfg: AppConfig, start_ms: int, end_ms: int, symbols: list[str] | 
     for day, syms in tops.items():
         for s in syms:
             days_by_sym.setdefault(s, []).append(day)
-    jobs = [{"cfg": cfg.model_dump(), "symbol": s, "start": start_ms, "end": end_ms, "active_days": days}
+    jobs = [{"cfg": cfg.model_dump(), "symbol": s, "start": start_ms, "end": end_ms, "active_days": days, "variants": variants}
             for s, days in days_by_sym.items()]
     n_workers = workers or bc.workers or (1 if is_android() else (os.cpu_count() or 2))
     records: list[CandidateRecord] = []
