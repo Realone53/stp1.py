@@ -24,7 +24,7 @@ def test_message_contains_required_sections_and_escapes_html():
     plan.risk.calibration_n, plan.risk.expected_value_r = 26603, -0.22
     assert "NEGATIVE EXPECTED VALUE (-0.22R)" in F.signal_message(sig)
     plan.risk.expected_value_r = 0.15
-    assert "Positive expected value (+0.15R" in F.signal_message(sig)
+    assert "Model EV +0.15R (estimate only" in F.signal_message(sig)
     plan.risk.calibration_n = 0
     tr.on_bar(sig, T0, 100.3, 100.35, 99.9, 100.2)
     edited = F.signal_message(sig, F.status_line(sig))

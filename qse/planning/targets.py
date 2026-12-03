@@ -87,6 +87,18 @@ class TargetEngine:
             hard = bool(z.meta.get("hard", True))
             cands.append(_Cand(near - d * fr, near, z.strength, "zone", [", ".join(srcs)],
                                obstacle=hard and z.strength >= tc.obstacle_strength))
+        # ---- running extremes: the last 4h high/low and today's high/low. A fresh extreme is the first
+        # obstacle a target meets, but swing logic only confirms it several bars later -> hard obstacle now.
+        v5 = ctx.v5
+        ext = []
+        if len(v5) >= 12:
+            ext.append((float(v5.h[-48:].max()) if d > 0 else float(v5.l[-48:].min()), f"recent 4h {'high' if d > 0 else 'low'}"))
+        dx = ctx.liq.day_high if d > 0 else ctx.liq.day_low
+        if math.isfinite(dx):
+            ext.append((float(dx), f"today's {'high' if d > 0 else 'low'}"))
+        for px_, label in ext:
+            if (px_ - e) * d > min_d:
+                cands.append(_Cand(px_ - d * fr, px_, tc.extreme_strength, "extreme", [label], obstacle=True))
         # ---- strategy target hints (measured moves, range edges)
         for hnt in setup.target_hints:
             dist = (hnt.price - e) * d

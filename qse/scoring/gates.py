@@ -62,6 +62,9 @@ class FatalGates:
         reward_net = risk.rr_net[0] * risk.risk_net
         if cost > 0 and reward_net < rc.min_tp1_cost_multiple * cost:
             out.append(f"TP1 net reward only {reward_net / cost:.1f}x round-trip cost")
+        if risk.risk_net > 0 and cost / risk.risk_net > rc.max_cost_to_risk:
+            out.append(f"stop too tight: round-trip cost is {100 * cost / risk.risk_net:.0f}% of the risk "
+                       f"(max {100 * rc.max_cost_to_risk:.0f}%)")
         # EV is only a hard gate when probabilities are calibrated on measured outcomes;
         # with the uncalibrated prior (no assumed edge) it is reported but cannot be trusted either way.
         if risk.calibration_n > 0 and risk.expected_value_r < rc.min_ev_r:

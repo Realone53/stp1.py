@@ -41,6 +41,7 @@ VARIANTS: dict[str, dict] = {
     "scale33%_1.0R": {"risk": {"scale_out_r": 1.0, "scale_out_frac": 0.33}},
     "tp_pull_0.30ATR": {"tp_pull_atr": 0.30},
     "scale50%_1.0R+pull0.3": {"tp_pull_atr": 0.30, "risk": {"scale_out_r": 1.0, "scale_out_frac": 0.5}},
+    "inv_close_exit": {"risk": {"exit_on_invalidation_close": True}},
 }
 
 KEYS = ("filled", "win_rate", "expectancy_r", "net_r", "profit_factor", "max_drawdown_r", "tp1_hit_rate", "stop_hit_rate")

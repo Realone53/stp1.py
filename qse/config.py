@@ -367,6 +367,7 @@ class TargetConfig(_Base):
     min_reach_tp1: float = 0.30
     min_reach_tp3: float = 0.12
     obstacle_strength: float = 0.68
+    extreme_strength: float = 0.6  # strength of the running 4h / day extreme as a target obstacle
     holding_horizon_bars: int = 36
     fractions: dict[int, list[float]] = Field(
         default_factory=lambda: {1: [1.0], 2: [0.6, 0.4], 3: [0.5, 0.3, 0.2]}
@@ -384,6 +385,9 @@ class RiskConfig(_Base):
     min_ev_r: float = 0.0  # calibrated net EV must be positive (only enforced with a validated model)
     min_tp1_net_pct: float = 0.12
     min_tp1_cost_multiple: float = 3.0
+    # round-trip cost (fees + entry slippage) as a fraction of the net risk; above this the stop is too tight
+    # for 5m noise + costs (4-month backtest: expectancy fell monotonically with this ratio in both halves)
+    max_cost_to_risk: float = 0.08
     move_stop_to_be_after_tp1: bool = True
     # profit protection before TP1 (0 = off). The protective stop sits at break-even (fees covered) + be_lock_r R.
     be_trigger_r: float = 0.0  # move the stop once the open profit reaches this many R ...
@@ -391,6 +395,8 @@ class RiskConfig(_Base):
     be_lock_r: float = 0.0
     scale_out_r: float = 0.0  # take scale_out_frac off at this many R (resting limit) before TP1, then protect the rest
     scale_out_frac: float = 0.5
+    # after the fill and before TP1: exit at market on a 5m close beyond the structural invalidation
+    exit_on_invalidation_close: bool = False
     max_hold_bars_5m: int = 48
     max_leverage_display: float = 20.0
 

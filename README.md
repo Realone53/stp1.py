@@ -330,8 +330,8 @@ PyYAML olmadan** da koşturuldu (Pydroid koşulları).
 
 ```
 $ pytest -q
-.......................................                                  [100%]
-40 passed in 59.15s          (Python 3.13, 4 vCPU)
+.......................................................                  [100%]
+55 passed in 59.79s          (Python 3.13, 4 vCPU; Python 3.11 + yalnızca numpy: 52 passed)
 ```
 
 Kapsam: indikatörlerin pandas referansıyla birebir doğrulanması; bar tamponu (boşluk/sıra/geçersiz bar
@@ -346,6 +346,58 @@ yeniden başlatma kurtarma; Faz 2 portföy kuralları; **canlı uçtan uca test*
 Telegram ile `LiveApp`'in tam çalıştırılması.
 
 ## Performans ölçüm raporu
+
+### Güncel sonuç: 4 aylık test (2026-08-01 → 2026-11-25) — önce bunu okuyun
+
+Tam rapor: [`reports/wf_v2/report.md`](reports/wf_v2/report.md), modelin görmediği dönemde EV kapısı testi
+[`reports/wf_v2/ev_oos.md`](reports/wf_v2/ev_oos.md), kalibrasyon ve maliyet teşhisleri
+[`reports/wf_v2/diagnostics.md`](reports/wf_v2/diagnostics.md). Yeniden üretmek için:
+`python main.py backtest --start 2026-08-01 --end 2026-11-25 --out reports/wf_v2` ve
+`python tools/ev_oos.py --records reports/wf_v2/records.jsonl.gz --start 2026-08-01 --end 2026-11-25`.
+
+Kapsam: 30 sembollük havuz, 164.844 aday, 64.463 dolmuş aday işlem (Faz 1, ~30 dk / 4 çekirdek).
+
+| Politika (yalnızca modelin görmediği dönem) | Dolan işlem | /gün | Beklenti (R/işlem) | 95% GA |
+|---|---|---|---|---|
+| Walk-forward, parametre aramalı | 655 | — | **−0.120** | [−0.204, −0.043] |
+| Canlı politika (eşik + kalibre EV kapısı) | 1.978 | — | **−0.155** | [−0.198, −0.110] |
+| Haftalık yeniden eğitim, EV kapısı yok | 2.021 | 22.7 | **−0.170** | [−0.212, −0.130] |
+| … EV ≥ −0.10 | 237 | 2.7 | −0.195 | [−0.311, −0.073] |
+| … EV ≥ −0.05 | 56 | 0.6 | −0.211 | [−0.470, +0.055] |
+| … EV ≥ 0 | 9 | 0.1 | −0.056 | [−0.616, +0.530] |
+| Tam dönem, varsayılan eşik, **maliyet kapısı yok** | 2.672 | 23 | −0.169 | [−0.204, −0.134] |
+| Tam dönem, varsayılan eşik, **yeni maliyet kapısı (%8)** | 1.535 | 13 | −0.119 | [−0.165, −0.069] |
+
+**Dürüst sonuç:**
+- 8 haftalık testte görülen "EV ≥ 0 alt kümesi pozitif" bulgusu 4 ayda **tekrarlanmadı**. Uzun
+  modelin-görmediği dönemde hiçbir EV eşiği pozitif beklenti üretmedi. Model, adayları kütlede doğru
+  sıralıyor (tahmin edilen ve gerçekleşen EV kovaları monoton), fakat en üst kovada aşırı iyimser
+  (tahmini TP1 %54, gerçekleşen %40).
+- Komisyon öncesi (brüt) beklenti de yaklaşık **−0.11R**: girişlerin 5m'de maliyetten bağımsız bir
+  avantajı ölçülemedi; maliyetler (ortalama 0.10R) kaybı büyütüyor. Maliyet/risk oranı yükseldikçe
+  (dar stop) sonuç her iki yarıda da monoton kötüleşiyor → yeni varsayılan kapı
+  `planning.risk.max_cost_to_risk: 0.08` (komisyon+giriş kayması riskin %8'ini aşarsa sinyal yok).
+  Kaybı ~%30 azaltır; **beklentiyi pozitife çevirmez.**
+- Yeni kalibrasyon modeli (`models/calibration-20261203-171802.json`, 50.326 işlemle eğitildi, holdout
+  Brier 0.2333 < prior 0.2353) aktive edildi ve `stp1.py`'ye gömüldü. Daha muhafazakâr: EV ≥ 0 sinyal
+  sayısı günde ~0.1–0.4.
+- **Bu kanıtlarla sinyalleri gerçek parayla işlem için kullanmak önerilmez.** Sistem bir araştırma /
+  izleme aracıdır; kâr iddiası yoktur. Telegram'da EV ≥ 0 sinyaller artık "✅ Positive" yerine
+  "ℹ️ Model EV … (estimate only — an edge is not proven out-of-sample)" olarak işaretlenir.
+
+**TRUMPUSDT incelemesinde bulunan ve düzeltilen analiz hataları** (aynı 8 hafta, aynı 30 sembol, önceki
+sürümle karşılaştırma: aday beklentisi −0.177→−0.161R, portföy −0.124→−0.116R, TP1 %35.4→%39.2,
+tam stop %57.6→%54.9):
+1. Hedefler, fiyatın az önce yaptığı **taze tepe/dibi** (son 4 saatin ve günün en yüksek/düşüğü) engel
+   saymıyordu → TP1 artık bu seviyelerin önünde (`planning.targets.extreme_strength`).
+2. Mesajdaki "+ 1m confirmation" ifadesi yanıltıcıydı (dinlenen limit emir onay beklemez) → giriş tetik
+   metni düzeltildi.
+3. INVALIDATION satırı girişten sonra da geçerliymiş gibi okunuyordu → "Before entry: …" ve
+   "After entry: the stop … manages the risk (do not widen it)" olarak ikiye ayrıldı.
+4. "Girişten sonra 5m kapanış invalidation'ın ötesindeyse piyasadan çık" kuralı test edildi ve **daha kötü**
+   bulundu (eşli fark −0.048R [−0.074, −0.022]) → `planning.risk.exit_on_invalidation_close: false`.
+
+### Önceki 8 haftalık test (2026-10-01 → 2026-11-25)
 
 Tam rapor: [`reports/wf_v1/report.md`](reports/wf_v1/report.md) (+ `summary.json`, `trades_full.csv`).
 Yeniden üretmek için: `python main.py backtest --start 2026-10-01 --end 2026-11-25 --out reports/wf_v1`
@@ -378,6 +430,7 @@ perpetual'ları), 85.586 aday, 52.788 yayınlanabilir, **34.529 dolmuş** aday i
   −0.25→−0.19, −0.15→−0.12, +0.02→+0.04, +0.08→+0.09). EV ≥ 0 kapısı holdout'ta sinyal sayısını
   ~38/günden ~1.6/güne düşürüp sonucu −0.13R'den +0.10R'ye taşıdı — **ancak n=12, istatistiksel olarak
   anlamlı değildir.**
+- (4 aylık test bu holdout bulgusunu doğrulamadı — yukarıdaki güncel sonuca bakın.)
 - Bu nedenle varsayılan canlı davranış: yalnızca doğrulanmış kalibrasyon modeli aktifken ve kalibre net
   EV ≥ 0 iken Telegram'a yayın (`telegram.publish_mode: calibrated_only`); model yoksa **gölge mod**
   (sinyaller izlenir, SQLite'a yazılır, gönderilmez). Depoya doğrulanmış model
@@ -423,7 +476,7 @@ kural etkisi sürüklenmesiz ilk-geçiş oranlarıyla eşlenir — yaklaşık).
 
 Aynı çalışmada modelin görmediği son 11 günde EV eşiği taraması (mevcut kurallar): EV kapısı kapalı
 24.2 işlem/gün, −0.20R · EV ≥ −0.1: 8.9/gün, −0.18R · EV ≥ −0.05: 3.8/gün, −0.14R · EV ≥ 0: 1.1/gün,
-+0.19R (n=12, anlamlı değil). Kalibre modelde EV < 0 olan sinyaller Telegram'da
++0.19R (n=12, anlamlı değil). 4 aylık modelin-görmediği-dönem testinde bu sonuç tekrarlanmadı (yukarıda). Kalibre modelde EV < 0 olan sinyaller Telegram'da
 **"⚠️ NEGATIVE EXPECTED VALUE — observation only"** satırıyla işaretlenir.
 
 ## Bilinen sınırlamalar

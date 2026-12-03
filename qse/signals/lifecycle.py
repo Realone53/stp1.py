@@ -388,6 +388,8 @@ class SignalTracker:
             if regime_fit < 0.3:
                 return [sig.transition(S.CANCELLED, now_ts, f"regime changed (fit {regime_fit:.2f})")]
             return []
+        if self.rc.exit_on_invalidation_close and sig.tp_hit == 0 and (close5 - inv) * d < 0:
+            return self.close_market(sig, now_ts, close5, f"5m close beyond structural invalidation {inv:.8g}")
         if opposite_shift and sig.state is S.ENTRY_FILLED and sig.fill_price is not None:
             r_now = (close5 - sig.fill_price) * d / p.stop.distance
             if r_now >= 0.3:

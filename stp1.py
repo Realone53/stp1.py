@@ -4,7 +4,7 @@
 
 GENERATED FILE — do not edit by hand. Source of truth: the ``qse/`` package.
 Rebuild with:  python tools/build_single_file.py
-Source digest: 7503babfde17b5da
+Source digest: 545f4f472f96375b
 
 Usage:
   python stp1.py                       (interactive menu: Telegram setup, live engine, scan, backtest)
@@ -429,6 +429,7 @@ class TargetConfig(_Base):
     min_reach_tp1: float = 0.30
     min_reach_tp3: float = 0.12
     obstacle_strength: float = 0.68
+    extreme_strength: float = 0.6  # strength of the running 4h / day extreme as a target obstacle
     holding_horizon_bars: int = 36
     fractions: dict[int, list[float]] = Field(
         default_factory=lambda: {1: [1.0], 2: [0.6, 0.4], 3: [0.5, 0.3, 0.2]}
@@ -446,6 +447,9 @@ class RiskConfig(_Base):
     min_ev_r: float = 0.0  # calibrated net EV must be positive (only enforced with a validated model)
     min_tp1_net_pct: float = 0.12
     min_tp1_cost_multiple: float = 3.0
+    # round-trip cost (fees + entry slippage) as a fraction of the net risk; above this the stop is too tight
+    # for 5m noise + costs (4-month backtest: expectancy fell monotonically with this ratio in both halves)
+    max_cost_to_risk: float = 0.08
     move_stop_to_be_after_tp1: bool = True
     # profit protection before TP1 (0 = off). The protective stop sits at break-even (fees covered) + be_lock_r R.
     be_trigger_r: float = 0.0  # move the stop once the open profit reaches this many R ...
@@ -453,6 +457,8 @@ class RiskConfig(_Base):
     be_lock_r: float = 0.0
     scale_out_r: float = 0.0  # take scale_out_frac off at this many R (resting limit) before TP1, then protect the rest
     scale_out_frac: float = 0.5
+    # after the fill and before TP1: exit at market on a 5m close beyond the structural invalidation
+    exit_on_invalidation_close: bool = False
     max_hold_bars_5m: int = 48
     max_leverage_display: float = 20.0
 
@@ -7067,6 +7073,18 @@ class TargetEngine:
             hard = bool(z.meta.get("hard", True))
             cands.append(_Cand(near - d * fr, near, z.strength, "zone", [", ".join(srcs)],
                                obstacle=hard and z.strength >= tc.obstacle_strength))
+        # ---- running extremes: the last 4h high/low and today's high/low. A fresh extreme is the first
+        # obstacle a target meets, but swing logic only confirms it several bars later -> hard obstacle now.
+        v5 = ctx.v5
+        ext = []
+        if len(v5) >= 12:
+            ext.append((float(v5.h[-48:].max()) if d > 0 else float(v5.l[-48:].min()), f"recent 4h {'high' if d > 0 else 'low'}"))
+        dx = ctx.liq.day_high if d > 0 else ctx.liq.day_low
+        if math.isfinite(dx):
+            ext.append((float(dx), f"today's {'high' if d > 0 else 'low'}"))
+        for px_, label in ext:
+            if (px_ - e) * d > min_d:
+                cands.append(_Cand(px_ - d * fr, px_, tc.extreme_strength, "extreme", [label], obstacle=True))
         # ---- strategy target hints (measured moves, range edges)
         for hnt in setup.target_hints:
             dist = (hnt.price - e) * d
@@ -7419,6 +7437,9 @@ class FatalGates:
         reward_net = risk.rr_net[0] * risk.risk_net
         if cost > 0 and reward_net < rc.min_tp1_cost_multiple * cost:
             out.append(f"TP1 net reward only {reward_net / cost:.1f}x round-trip cost")
+        if risk.risk_net > 0 and cost / risk.risk_net > rc.max_cost_to_risk:
+            out.append(f"stop too tight: round-trip cost is {100 * cost / risk.risk_net:.0f}% of the risk "
+                       f"(max {100 * rc.max_cost_to_risk:.0f}%)")
         # EV is only a hard gate when probabilities are calibrated on measured outcomes;
         # with the uncalibrated prior (no assumed edge) it is reported but cannot be trusted either way.
         if risk.calibration_n > 0 and risk.expected_value_r < rc.min_ev_r:
@@ -9061,6 +9082,8 @@ class SignalTracker:
             if regime_fit < 0.3:
                 return [sig.transition(S.CANCELLED, now_ts, f"regime changed (fit {regime_fit:.2f})")]
             return []
+        if self.rc.exit_on_invalidation_close and sig.tp_hit == 0 and (close5 - inv) * d < 0:
+            return self.close_market(sig, now_ts, close5, f"5m close beyond structural invalidation {inv:.8g}")
         if opposite_shift and sig.state is S.ENTRY_FILLED and sig.fill_price is not None:
             r_now = (close5 - sig.fill_price) * d / p.stop.distance
             if r_now >= 0.3:
@@ -10057,7 +10080,7 @@ def walk_forward(cfg: AppConfig, records: list[CandidateRecord], start_ms: int, 
 # Calibration model embedded in the single-file build.
 # ==================================================================================================
 
-EMBEDDED_MODEL_JSON: str | None = '{"version":"20261127-000920","logistic":{"l2":25.0,"mu":[1.372378156598919,0.7262300266886971,0.8858656504904848,0.22117042814724758,0.14647413825508454,0.8514812164041811,0.09133555989926165,-0.06409051610720595,-0.18081711461113475,1.390528631896161,1.0525856218990592,-0.019047859536263496,1.822463631921212,0.3113269180167729,0.0,0.010074051798669322,0.953272469270327,0.11333308273502989,0.0393188738112243,0.0728865165582829,0.13434575047926925,0.16032026463180843,0.005074615644852084,0.03995789948502049,0.04646092545953464,0.028455437356689095,0.042062925233996164,0.2517385257301808,0.06604518287411194,0.0663083110927339,0.10446190279291809,0.10401082584670902,0.14979513588693005,0.21065293387963763,0.00672856444761869,0.010449949253843552,0.3475923767996091,0.23185355035146413,0.16268841859940608,0.10378528737360448,0.08713303010938615,0.41453971356613917],"sd":[0.590663416426473,0.5716159519938849,0.771383385577251,0.24078897435252902,0.5591256027575463,0.14577781615282026,0.08868307426337903,0.9979440894883784,0.5489820433313297,0.46752788933972667,0.46555605107704046,0.3496304871367262,0.6466001733243766,0.2309460399475014,1.0,0.09986273218286235,0.19694989491749082,0.31699951907348545,0.19435251470829265,0.2599501341839328,0.3410234153360192,0.36690281735108,0.07105535814354734,0.19586032205066742,0.21048113422581263,0.16627003771436047,0.20073274659299511,0.43401179752792823,0.248361061145289,0.24882025434589033,0.3058588132746788,0.30527458779504424,0.35687049913318086,0.4077723327145814,0.08175139673482738,0.10168946756886264,0.47620575006009974,0.4220159730874847,0.36908115239469086,0.3049818051923015,0.2820299012044067,0.49264240524206715],"w":[-0.04952062488575539,0.07246228255813933,0.0342329692998874,0.013235272754566879,0.01523227130987599,0.03112690788117414,0.010038504599399103,-0.08857938043137817,0.009879144958946283,-0.09175898220021238,-0.21719398115458396,0.1533985641460018,-0.0070545331813419,-0.024918366971037498,0.0,-0.04123053519175469,-0.006772070976590268,-0.07571544930266393,0.06029690844939927,0.017616689342077285,0.012014069778685072,-0.024726538207968052,0.014686145472325508,0.010338892273373304,0.043357346554743055,0.03878507491128064,0.044375078109058906,-0.03252571312247698,-0.0030423192653754394,0.012585991436568324,-0.04041861772592396,-0.014556278855819343,0.007981269863797068,-0.006234895261325697,0.01427940908299761,-0.0006440189022023908,0.025759179124846758,-0.010655717353471686,0.014077833051755768,-0.014157097535084465,-0.018207671176408508,0.017769044756126888],"b":-0.15144257435702219},"next_lift":{"*":[0.9671741214783565,0.8983735514512509],"breakout_retest":[0.9454698454593035,0.9635846671505782],"compression_breakout":[0.9780976890856029,1.0104649044455645],"demand_supply_reaction":[0.956499712537396,0.9764482723425423],"flag_continuation":[1.0063537032653764,1.0326593502806332],"fvg_continuation":[0.9054745105207712,0.8762244352454895],"liquidity_sweep_reclaim":[1.0157534489321618,0.9508731893369942],"orderflow_absorption":[1.0485777231175064,0.9583316106571864],"pattern_breakout":[1.0528647456187696,0.8337211600110132],"range_reversal":[1.0086810636856347,0.8555938585250008],"structure_shift_retrace":[1.0742329976700893,0.8293881212314256],"trend_pullback":[0.9015410185818694,0.7247227392478288],"vwap_reclaim":[0.9004863523209516,0.995703801444425]},"n_train":26603,"meta":{"positives":10412,"base_rate":0.39138443032740666,"validation":{"train":{"n":26603,"brier_model":0.22803613697033664,"brier_prior":0.23090685191135674,"auc_model":0.6210810013758871,"auc_prior":0.6079607503331401,"mean_pred":0.39138443032740666,"base_rate":0.39138443032740666},"holdout":{"n":7832,"brier_model":0.22970998046640018,"brier_prior":0.23164430733609687,"auc_model":0.6159421054771422,"auc_prior":0.6135158954350189,"mean_pred":0.4002157015109411,"base_rate":0.3969611848825332},"split":"2026-11-14","passed":true,"holdout_policy_with_model":{"signals":18,"filled":12,"win_rate":0.5833333333333334,"profit_factor":1.2522102118310818,"expectancy_r":0.10317798103253285,"net_r":1.2381357723903943,"max_drawdown_r":1.9977173720002985},"holdout_policy_without_model":{"signals":419,"filled":285,"win_rate":0.3473684210526316,"profit_factor":0.7430676316345934,"expectancy_r":-0.12954879001046093,"net_r":-36.921405152981364,"max_drawdown_r":53.49472372711996}}},"features":["g_structure","g_liquidity","g_order_flow","g_volume","g_mtf","g_entry","g_momentum","dir","dir_x_mtf","stop_atr","rr1","log_rr1","n_targets","micro","market","required_conf","regime_fit","s_liquidity_sweep_reclaim","s_structure_shift_retrace","s_breakout_retest","s_trend_pullback","s_fvg_continuation","s_orderflow_absorption","s_range_reversal","s_compression_breakout","s_flag_continuation","s_vwap_reclaim","s_demand_supply_reaction","s_pattern_breakout","r_STRONG_BULLISH_TREND","r_WEAK_BULLISH_TREND","r_STRONG_BEARISH_TREND","r_WEAK_BEARISH_TREND","r_SIDEWAYS","r_ACCUMULATION","r_DISTRIBUTION","r_TRANSITIONAL","v_VOLATILITY_COMPRESSION","v_VOLATILITY_EXPANSION","v_HIGH_VOLATILITY","v_LOW_VOLATILITY","v_NORMAL_VOLATILITY"]}'
+EMBEDDED_MODEL_JSON: str | None = '{"version":"20261203-171802","logistic":{"l2":25.0,"mu":[1.36834772483443,0.7454909410643131,0.8718670309579821,0.22053170528158056,0.16249866271907396,0.8428682450423209,0.09210929936813021,-0.002503676032269602,0.01727749274728777,1.3609011101093123,0.9994258104894886,-0.05457896204841286,1.7841672296625999,0.30284067877437887,0.0,0.010133926797281723,0.9571648352739783,0.11765290307197075,0.040317132297420816,0.07707745499344275,0.14060326670110876,0.18294718435798593,0.005007352064539204,0.03757501092874459,0.035369391566983266,0.021917100504709297,0.034693796447164485,0.24142590311171164,0.0654135039542185,0.09144378651194214,0.13654969598219607,0.08848309025155983,0.13150260302825578,0.20975241425903113,0.006279060525374558,0.011286412589913763,0.32470293685172674,0.23727298016929618,0.1710249175376545,0.11163215832770337,0.07369947939434884,0.4063704645709971],"sd":[0.6006166844489075,0.5660642172443716,0.7761889671449386,0.2439968725222399,0.5538229997611769,0.15599359593134907,0.08659751232085784,0.9999968657983446,0.5769117945530369,0.43566041813683837,0.3774059224570343,0.3099833545934356,0.6456581660941326,0.2317337233772769,1.0,0.1001560298980611,0.19482541108169613,0.32219667513912637,0.19670196018539005,0.2667143058128411,0.3476118353767857,0.38662321722001824,0.0705852568872934,0.19016605765081995,0.18471166099409025,0.14641291339969745,0.18300310635412143,0.4279479365745659,0.24725407469770277,0.28823917225174905,0.3433713390914581,0.2839961848176936,0.3379492098305877,0.40713184470324204,0.07899135347803768,0.10563630758770437,0.4682637500934728,0.42541099310065933,0.3765307359549831,0.3149133524554513,0.2612812012588609,0.49115528104181855],"w":[0.04786844371717483,0.01808007550885165,0.008422009505830176,0.0016400721423399367,0.04357035850107404,-0.0030584267188561924,0.0031552245324386044,-0.039483684205842355,0.005021516928468978,-0.11159425822261866,-0.06962845930748204,0.042747388573198736,-0.00434452751814505,0.015598807871943494,0.0,-0.007357052779493567,-0.007196137442660678,0.007629824905690508,0.021476622700761668,-0.01068803028567077,0.00853747910056109,-0.030612874897639905,0.001631350282029706,0.011529386858223061,0.011609391638441732,0.004397962169121227,0.014140126753768446,-0.004633967276854476,-0.002688627875545775,0.005151467743859425,-0.015564948327963315,-0.0038751692485945945,-0.014014244664994128,0.02047635293590247,0.013404463142952771,-0.01040336560181805,0.0029895537363197064,-0.014207180314871382,0.018089997949047733,0.013217010986461109,0.002734673613366634,-0.011491847523757514],"b":-0.15126530866054602},"next_lift":{"*":[0.9858823973406728,0.9181168477499783],"breakout_retest":[0.9652179303963252,0.8606949919928362],"compression_breakout":[0.9775374683563876,0.973718451581723],"demand_supply_reaction":[0.9761360015086686,0.9003096041061308],"flag_continuation":[0.9343658279628948,0.7335002683719212],"fvg_continuation":[0.9715371037434608,1.0485884436838024],"liquidity_sweep_reclaim":[1.0349502235545938,0.7915613138538116],"orderflow_absorption":[0.9135037696370482,0.9340588717732925],"pattern_breakout":[1.0238862744133703,0.943037777777673],"range_reversal":[1.1365853220319668,0.9573130044020596],"structure_shift_retrace":[1.051225987639029,0.8778993958258036],"trend_pullback":[0.845164959963347,0.7753594170440323],"vwap_reclaim":[0.9868774814655523,0.8558675249337586]},"n_train":50326,"meta":{"positives":19576,"base_rate":0.38898382545801374,"validation":{"train":{"n":50326,"brier_model":0.2304800448297133,"brier_prior":0.2325279878768685,"auc_model":0.6020099441492984,"auc_prior":0.5954181792206152,"mean_pred":0.38898382545801374,"base_rate":0.38898382545801374},"holdout":{"n":14094,"brier_model":0.23332031905958467,"brier_prior":0.23531077761175437,"auc_model":0.5971823019428656,"auc_prior":0.5920082649828008,"mean_pred":0.40476229498392974,"base_rate":0.4013764722576983},"split":"2026-11-01","passed":true,"holdout_policy_with_model":{"signals":9,"filled":5,"win_rate":0.6,"profit_factor":1.3821154552491135,"expectancy_r":0.15284966574268188,"net_r":0.7642483287134094,"max_drawdown_r":2.000045583644795},"holdout_policy_without_model":{"signals":754,"filled":503,"win_rate":0.3538767395626243,"profit_factor":0.5901788268232193,"expectancy_r":-0.22213137850809483,"net_r":-111.7320833895717,"max_drawdown_r":115.78823611800527}}},"features":["g_structure","g_liquidity","g_order_flow","g_volume","g_mtf","g_entry","g_momentum","dir","dir_x_mtf","stop_atr","rr1","log_rr1","n_targets","micro","market","required_conf","regime_fit","s_liquidity_sweep_reclaim","s_structure_shift_retrace","s_breakout_retest","s_trend_pullback","s_fvg_continuation","s_orderflow_absorption","s_range_reversal","s_compression_breakout","s_flag_continuation","s_vwap_reclaim","s_demand_supply_reaction","s_pattern_breakout","r_STRONG_BULLISH_TREND","r_WEAK_BULLISH_TREND","r_STRONG_BEARISH_TREND","r_WEAK_BEARISH_TREND","r_SIDEWAYS","r_ACCUMULATION","r_DISTRIBUTION","r_TRANSITIONAL","v_VOLATILITY_COMPRESSION","v_VOLATILITY_EXPANSION","v_HIGH_VOLATILITY","v_LOW_VOLATILITY","v_NORMAL_VOLATILITY"]}'
 
 
 # ==================================================================================================
@@ -12108,7 +12131,7 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
         if r.expected_value_r < 0:
             lines.append(f"⚠️ <b>NEGATIVE EXPECTED VALUE ({r.expected_value_r:+.2f}R)</b> — observation only, not a trade candidate")
         else:
-            lines.append(f"✅ Positive expected value ({r.expected_value_r:+.2f}R, calibrated)")
+            lines.append(f"ℹ️ Model EV {r.expected_value_r:+.2f}R (estimate only — an edge is not proven out-of-sample)")
     lines.append("")
     lines.append(f"Symbol: #{esc(p.symbol)}")
     lines.append("Timeframe: 5m")
@@ -12130,7 +12153,13 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
     if e.alternative is not None:
         lines.append(f"Alternative Entry: {px(sig, e.alternative)}")
     lines.append(f"Execution: {e.execution.value}")
-    lines.append(f"Entry Trigger: {esc(e.trigger)}")
+    trig = e.trigger
+    if s.confirmation is ConfirmationPolicy.REQUIRED:
+        trig += " (published only after the 1m confirmation)"
+    elif "1m confirmation" in trig:
+        trig = trig.replace(" + 1m confirmation", "").replace("1m confirmation", "").strip(" +") + \
+            " — resting limit; 1m confirmation is not awaited"
+    lines.append(f"Entry Trigger: {esc(trig)}")
     if e.execution is ExecutionType.LIMIT:
         lines.append(f"Valid Until: {fmt_hm(sig.expiry_ts)}")
     lines += ["", "<b>🛑 STOP LOSS</b>"]
@@ -12166,7 +12195,9 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
             for text, pts in sc.negatives[:3]:
                 lines.append(f"• {esc(text)}")
     lines += ["", "<b>⚠️ INVALIDATION</b>"]
-    lines.append(f"5m close {'below' if long_ else 'above'} {px(sig, s.structural_invalidation)} ({esc(s.invalidation_reason)}).")
+    lines.append(f"Before entry: setup cancelled on a 5m close {'below' if long_ else 'above'} "
+                 f"{px(sig, s.structural_invalidation)} ({esc(s.invalidation_reason)}).")
+    lines.append(f"After entry: the stop {px(sig, sig.current_stop)} manages the risk (do not widen it).")
     lines += ["", f"Signal ID: <code>{esc(sig.id)}</code>", f"Generated At: {fmt_ts(sig.published_ts or sig.created_ts)}"]
     return "\n".join(lines)
 

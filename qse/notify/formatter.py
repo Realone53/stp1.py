@@ -5,7 +5,7 @@ from __future__ import annotations
 import html
 import math
 
-from qse.models import ExecutionType, SignalState
+from qse.models import ConfirmationPolicy, ExecutionType, SignalState
 from qse.signals.state import Signal
 from qse.utils.timeutil import fmt_hm, fmt_ts
 
@@ -62,7 +62,7 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
         if r.expected_value_r < 0:
             lines.append(f"⚠️ <b>NEGATIVE EXPECTED VALUE ({r.expected_value_r:+.2f}R)</b> — observation only, not a trade candidate")
         else:
-            lines.append(f"✅ Positive expected value ({r.expected_value_r:+.2f}R, calibrated)")
+            lines.append(f"ℹ️ Model EV {r.expected_value_r:+.2f}R (estimate only — an edge is not proven out-of-sample)")
     lines.append("")
     lines.append(f"Symbol: #{esc(p.symbol)}")
     lines.append("Timeframe: 5m")
@@ -84,7 +84,13 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
     if e.alternative is not None:
         lines.append(f"Alternative Entry: {px(sig, e.alternative)}")
     lines.append(f"Execution: {e.execution.value}")
-    lines.append(f"Entry Trigger: {esc(e.trigger)}")
+    trig = e.trigger
+    if s.confirmation is ConfirmationPolicy.REQUIRED:
+        trig += " (published only after the 1m confirmation)"
+    elif "1m confirmation" in trig:
+        trig = trig.replace(" + 1m confirmation", "").replace("1m confirmation", "").strip(" +") + \
+            " — resting limit; 1m confirmation is not awaited"
+    lines.append(f"Entry Trigger: {esc(trig)}")
     if e.execution is ExecutionType.LIMIT:
         lines.append(f"Valid Until: {fmt_hm(sig.expiry_ts)}")
     lines += ["", "<b>🛑 STOP LOSS</b>"]
@@ -120,7 +126,9 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
             for text, pts in sc.negatives[:3]:
                 lines.append(f"• {esc(text)}")
     lines += ["", "<b>⚠️ INVALIDATION</b>"]
-    lines.append(f"5m close {'below' if long_ else 'above'} {px(sig, s.structural_invalidation)} ({esc(s.invalidation_reason)}).")
+    lines.append(f"Before entry: setup cancelled on a 5m close {'below' if long_ else 'above'} "
+                 f"{px(sig, s.structural_invalidation)} ({esc(s.invalidation_reason)}).")
+    lines.append(f"After entry: the stop {px(sig, sig.current_stop)} manages the risk (do not widen it).")
     lines += ["", f"Signal ID: <code>{esc(sig.id)}</code>", f"Generated At: {fmt_ts(sig.published_ts or sig.created_ts)}"]
     return "\n".join(lines)
 

@@ -1,5 +1,5 @@
 {
- "active": "20261127-000920",
+ "active": "20261203-171802",
  "history": [
   {
    "version": "20261127-000920",
@@ -46,6 +46,52 @@
    },
    "activated": true,
    "previous_active": null
+  },
+  {
+   "version": "20261203-171802",
+   "created": 1796318285,
+   "validation": {
+    "train": {
+     "n": 50326,
+     "brier_model": 0.2304800448297133,
+     "brier_prior": 0.2325279878768685,
+     "auc_model": 0.6020099441492984,
+     "auc_prior": 0.5954181792206152,
+     "mean_pred": 0.38898382545801374,
+     "base_rate": 0.38898382545801374
+    },
+    "holdout": {
+     "n": 14094,
+     "brier_model": 0.23332031905958467,
+     "brier_prior": 0.23531077761175437,
+     "auc_model": 0.5971823019428656,
+     "auc_prior": 0.5920082649828008,
+     "mean_pred": 0.40476229498392974,
+     "base_rate": 0.4013764722576983
+    },
+    "split": "2026-11-01",
+    "passed": true,
+    "holdout_policy_with_model": {
+     "signals": 9,
+     "filled": 5,
+     "win_rate": 0.6,
+     "profit_factor": 1.3821154552491135,
+     "expectancy_r": 0.15284966574268188,
+     "net_r": 0.7642483287134094,
+     "max_drawdown_r": 2.000045583644795
+    },
+    "holdout_policy_without_model": {
+     "signals": 754,
+     "filled": 503,
+     "win_rate": 0.3538767395626243,
+     "profit_factor": 0.5901788268232193,
+     "expectancy_r": -0.22213137850809483,
+     "net_r": -111.7320833895717,
+     "max_drawdown_r": 115.78823611800527
+    }
+   },
+   "activated": true,
+   "previous_active": "20261127-000920"
   }
  ]
 }

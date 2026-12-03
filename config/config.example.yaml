@@ -225,6 +225,7 @@ planning:
     min_ev_r: 0.0
     min_tp1_net_pct: 0.12
     min_tp1_cost_multiple: 3.0
+    max_cost_to_risk: 0.08         # reject when fees+slippage exceed 8% of the risk (too-tight stop)
     move_stop_to_be_after_tp1: true
     # profit protection before TP1 (0 = off; see README "Çıkış yönetimi" — measured EV-neutral)
     be_trigger_r: 0.0            # stop -> break-even once +X R is reached

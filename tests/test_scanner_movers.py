@@ -133,3 +133,23 @@ def test_liquidity_gate_uses_mover_limits_only_for_movers():
     ctx.spread_bps = math.nan
     ctx.v5.qv = np.full(288, 5e6 / 288)
     assert any("volume" in x for x in g.liquidity(ctx))
+
+
+def test_plan_gate_rejects_stops_too_tight_for_costs():
+    from qse.models import EntryPlan, ExecutionType, RiskMetrics, StopPlan, TargetLevel
+
+    cfg = AppConfig()
+    g = FatalGates(cfg)
+    ctx = types.SimpleNamespace(price=100.2)
+    entry = EntryPlan(100.0, 99.9, 100.1, None, "limit", 99.0, ExecutionType.LIMIT, 0.0, 0.5)
+    tp = [TargetLevel(101.0, 1.0, 2.0, 1.6, "level")]
+
+    def risk(risk_net: float) -> RiskMetrics:
+        # fees 0.02 + 0.02 price units: 8% of a 0.5 risk, 4% of a 1.0 risk
+        return RiskMetrics(0.02, 0.02, 0.05, 0.0, 0.0, 0.0, risk_net, [2.0], [1.6], [1.0], 0.5, [], "prior",
+                           0.0, 1.0, 0.8, 10.0, 1.0)
+
+    stop = StopPlan(99.0, 1.0, 1.0, 99.1, "swing", 0.1, 1.5)
+    assert not any("too tight" in x for x in g.plan(ctx, entry, stop, tp, risk(1.0)))
+    tight = g.plan(ctx, entry, stop, tp, risk(0.4))  # 0.04 / 0.4 = 10% > 8%
+    assert any("stop too tight" in x for x in tight)
