@@ -4,6 +4,7 @@
   python main.py                       (no arguments: interactive Turkish menu — e.g. Pydroid 3 "Run" button)
   python main.py live      [--config config/config.yaml]
   python main.py scan      (one-off TOP-N scan against the live exchange)
+  python main.py swing-scan  (one-off 4h swing scan: last closed 4h bar + watchlist)
   python main.py setup     (Telegram token / chat id wizard -> .env)
   python main.py test-telegram
   python main.py backtest  --start 2026-10-01 --end 2026-11-25 [--symbols BTCUSDT,ETHUSDT] [--out reports/run1]
@@ -36,6 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("live", help="run the live signal engine")
     sub.add_parser("scan", help="one-off dynamic TOP-N scan (needs exchange access)")
+    sub.add_parser("swing-scan", help="one-off 4h swing scan: signals on the last closed 4h bar + watchlist")
     sub.add_parser("setup", help="Telegram setup wizard (writes .env)")
     sub.add_parser("test-telegram", help="send a Telegram test message")
     sub.add_parser("menu", help="interactive menu")
@@ -97,6 +99,10 @@ def run_command(args: argparse.Namespace) -> int:
         from qse.core.app import run_scan_once
 
         return asyncio.run(run_scan_once(cfg))
+    if args.cmd == "swing-scan":
+        from qse.swing.engine import run_swing_scan
+
+        return asyncio.run(run_swing_scan(cfg))
     if args.cmd == "setup":
         setup_telegram(cfg)
         return 0

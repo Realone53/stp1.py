@@ -1,0 +1,9 @@
+Pre-registered before running 2026 (written after the 2025 dev run only):
+primary:   breakout20_4h_trail   (2025: +0.172R [+0.015,+0.334], both halves +)
+secondary: breakout20_4h_tp1trail (2025: +0.106R, win 51%)
+           breakout55_4h_trail    (2025: +0.137R)
+           pullback_rsi_4h_tp2    (2025: +0.072R)
+Success criterion on 2026: mean R > 0 with the day-clustered 95% CI lower bound > -0.05 and both halves > 0,
+and better than the trend-aligned random-entry control.
+All other configs are reported for transparency only.
+Thu Dec  3 19:09:32 UTC 2026

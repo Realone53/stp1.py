@@ -228,6 +228,7 @@ python main.py --config config/config.yaml live
 
 # Diğer
 python main.py scan                         # tek seferlik TOP-N taraması
+python main.py swing-scan                   # tek seferlik 4h swing taraması (sinyaller + izleme listesi)
 python main.py report --records reports/run1/records.jsonl.gz --start ... --end ... --out reports/run1b
 python main.py model list | rollback | activate <version> | prior
 pytest -q                                   # testler
@@ -241,7 +242,7 @@ kullanılabilir.
 
 ### Tek dosya sürümü (`stp1.py`) — bilgisayar ve Android (Pydroid 3)
 
-Sistemin tamamı tek bir dosya olarak da gelir: [`stp1.py`](stp1.py) (~13.1k satır). Paketle aynı kod ve
+Sistemin tamamı tek bir dosya olarak da gelir: [`stp1.py`](stp1.py) (~13.7k satır). Paketle aynı kod ve
 komutlar; **zorunlu tek bağımlılık `numpy`** (pydantic/aiohttp gerekmez; `websockets`, `PyYAML`, `certifi`,
 `orjson` yüklüyse otomatik kullanılır, yoksa yerleşik standart kütüphane karşılıkları devreye girer).
 Doğrulanmış kalibrasyon modeli dosyanın **içine gömülüdür**. Argümansız çalıştırılırsa Türkçe menü açılır.
@@ -276,7 +277,7 @@ Doğrulanmış kalibrasyon modeli dosyanın **içine gömülüdür**. Argümans�
 ```bash
 pip install numpy websockets certifi        # yalnızca numpy zorunlu
 python stp1.py                               # menü (Telegram kurulumu, canlı motor, tarama, backtest)
-python stp1.py live | scan | setup | test-telegram | model list
+python stp1.py live | scan | swing-scan | setup | test-telegram | model list
 python stp1.py backtest --start 2026-10-01 --end 2026-11-25 --out reports/run1
 ```
 
@@ -330,8 +331,8 @@ PyYAML olmadan** da koşturuldu (Pydroid koşulları).
 
 ```
 $ pytest -q
-.......................................................                  [100%]
-55 passed in 59.79s          (Python 3.13, 4 vCPU; Python 3.11 + yalnızca numpy: 52 passed)
+.....................................................................    [100%]
+69 passed in 62.35s          (Python 3.13, 4 vCPU; Python 3.11 + yalnızca numpy: 64 passed, 2 skipped — pandas gerektiren karşılaştırmalar)
 ```
 
 Kapsam: indikatörlerin pandas referansıyla birebir doğrulanması; bar tamponu (boşluk/sıra/geçersiz bar
@@ -343,11 +344,67 @@ lojistik model; CUSUM; gerçek veride pipeline değişmezleri (stop iptal seviye
 net<brüt R/R, TP1 sert engelin ötesinde değil); Telegram biçimi ve HTML kaçışı; SQLite kalıcılık +
 yeniden başlatma kurtarma; Faz 2 portföy kuralları; **canlı uçtan uca test**: yerel sahte Binance
 (gerçek arşiv kline'larını REST + yönlendirmeli WS üzerinden oynatır, sıra boşluğu enjekte eder) ve sahte
-Telegram ile `LiveApp`'in tam çalıştırılması.
+Telegram ile `LiveApp`'in tam çalıştırılması; **4h swing modu**: canlı kuralın araştırma koduyla aynı mumlarda
+aynı stopla tetiklenmesi, TP1 → başa baş → TP2 / önce stop / boşlukta açılış fiyatı / süre sonu, mesaj biçimi,
+tarama → yayın → takip → yeniden başlatmada geri yükleme.
 
 ## Performans ölçüm raporu
 
-### Güncel sonuç: 4 aylık test (2026-08-01 → 2026-11-25) — önce bunu okuyun
+### En güncel: 4 saatlik swing modu (1h/4h araştırması, 2024–2026) — önce bunu okuyun
+
+5m sinyallerinin maliyet sonrası avantajı yok (aşağıdaki 4 aylık test). Bu yüzden 1h ve 4h zaman dilimleri
+33 aylık Binance arşiv verisiyle test edildi:
+- **Evren:** her ay, önceki ayın hacmine göre ilk 60 USDT vadeli kontrat (listeden çıkan coinler dahil).
+- **Maliyet:** komisyon, kayma ve fonlama dahil.
+- **Kurallar:** 24 kural 2025'te denendi, ön-kayıttan sonra 2026'da test edildi, 2024 ayrıca kontrol edildi.
+
+Tam rapor: [`reports/swing_study/swing_study.md`](reports/swing_study/swing_study.md).
+
+**Tutan tek kural (4h, yalnızca SHORT):**
+- **Koşul:** düşüş trendi (EMA50 < EMA200 ve kapanış < EMA200) içindeki tepki yükselişinin sonu: RSI14 60'ın
+  üstündeyken 4h kapanışında 60'a veya altına iniyor.
+- **Giriş:** piyasa fiyatından, hemen.
+- **Stop:** son 3 mumun tepesi + 0,5 ATR (0,8–3 ATR arası, ortalama fiyatın %6–8'i).
+- **TP1:** 1R. Pozisyonun %50'si kapanır, stop başa başa çekilir.
+- **TP2:** 2,5R.
+- **Süre sınırı:** 10 gün.
+
+| Sinyal başına ortalama | 2024 | 2025 | 2026 (Oca–Kas) |
+|---|---:|---:|---:|
+| Kural (short) | −0,01R | **+0,17R** | **+0,19R** |
+| Rastgele giriş, aynı trend ve çıkışlar (kontrol) | −0,06R | −0,00R | +0,00R |
+| Aynı kural, LONG tarafı | −0,18R | −0,17R | −0,12R |
+| Kazanan sinyal oranı | %50 | %57 | %60 |
+| Aynı anda en fazla 10 sinyal alınırsa | +0,01R | +0,07R | +0,07R |
+| ↳ en kötü düşüş (R) | 42R | 48R | 33R |
+
+**Dürüst yorum:**
+- Kural, altcoinler düşüş trendindeyken para kazandırdı.
+- 2024'ün altcoin yükselişinde kazandırmadı; zarar da etmedi.
+- Long tarafı ve tüm 1h kuralları her yıl zarar etti.
+- Kırılım (breakout) kuralı 2025'te iyiydi ama 2026'da tutmadı.
+- Short-only seçimi 2025–2026 sonuçları görüldükten sonra yapıldı. Tek bağımsız testi 2024 ve orada sonuç düz.
+- Sinyaller kümeleniyor: altcoinler birlikte düştüğünde aynı anda çok sinyal geliyor. Bu yüzden canlı modda
+  aynı anda en fazla 10 açık sinyal var ve önerilen risk **sinyal başına hesabın %0,25'i**. 10 açık
+  sinyal toplam %2,5 risk demek; tarihsel 48R'lik düşüş hesabın yaklaşık %12'sine denk geliyor.
+- Hiçbir başarı oranı garanti edilmez.
+
+**Kullanım:**
+- **Varsayılan:** `swing.enabled: true`. Canlı motor her 4h kapanışından 20 sn sonra hacimce ilk 60
+  coini tarar ve sinyal varsa Telegram'a **"🌊 SWING SIGNAL — SHORT (4h)"** mesajı gönderir.
+- **Takip:** sinyal 1 dakikalık mumlarla izlenir. TP1, başa baş stop, TP2, stop ve süre sonu bildirimleri
+  ana mesaja yanıt olarak gelir.
+- **Yeniden başlatma:** açık sinyaller SQLite'ta saklanır ve kaldığı yerden devam eder.
+- **Tek seferlik tarama:** `python stp1.py swing-scan` ya da menüde **7)**. Bu tarama Telegram'a göndermez.
+  Son kapanan 4h mumundaki sinyalleri, izleme listesini (düşüş trendi + RSI > 60, yani bir sonraki
+  adaylar) ve piyasa genişliğini yazar.
+- **Ayarlar:** `swing.max_open`, `swing.risk_pct`, `swing.direction` (`short` / `long` / `both`;
+  long önerilmez), `swing.enabled: false` (kapatır).
+- **Uyarı:** stopu genişletmeyin.
+- **Doğrulama:** canlı kural araştırma koduyla aynı mumlarda, aynı stopla tetikleniyor. Bunu
+  `tests/test_swing.py` doğruluyor. Araştırmayı yeniden üretmek için `tools/swing/` içindeki betikleri kullanın.
+
+### Güncel sonuç: 4 aylık test (2026-08-01 → 2026-11-25) — 5m motoru
 
 Tam rapor: [`reports/wf_v2/report.md`](reports/wf_v2/report.md), modelin görmediği dönemde EV kapısı testi
 [`reports/wf_v2/ev_oos.md`](reports/wf_v2/ev_oos.md), kalibrasyon ve maliyet teşhisleri

@@ -4,7 +4,7 @@
 
 GENERATED FILE — do not edit by hand. Source of truth: the ``qse/`` package.
 Rebuild with:  python tools/build_single_file.py
-Source digest: 5b68cdc2acd3c370
+Source digest: c8a727ac53030305
 
 Usage:
   python stp1.py                       (interactive menu: Telegram setup, live engine, scan, backtest)
@@ -664,6 +664,44 @@ class LearningConfig(_Base):
 
 
 @dataclass
+class SwingConfig(_Base):
+    """4h swing signals: fade rallies inside a 4h downtrend (see reports/swing_study/swing_study.md).
+
+    Measured on Binance archive data (monthly top-60 USDT perpetuals, fees + slippage + funding approx.), per
+    signal: 2024 -0.01R, 2025 +0.17R, 2026 (Jan-Nov) +0.19R. Taking at most 10 at once (``max_open``) the
+    average was +0.01 / +0.07 / +0.07R with drawdowns up to ~48R -- hence the small default risk per signal.
+    Long dip-buying in 4h uptrends was negative in all three years, so ``direction`` defaults to "short".
+    """
+    enabled: bool = True
+    direction: str = "short"  # short | long | both
+    universe_top_n: int = 60  # by 24h quote volume
+    min_quote_volume_24h: float = 20_000_000.0
+    min_history_bars: int = 210  # EMA200 needs ~200 closed 4h bars (~35 days of listing)
+    history_bars: int = 1000  # 4h bars fetched per scan; a long warm-up keeps EMA200 equal to the study's values
+    ema_fast: int = 50
+    ema_slow: int = 200
+    rsi_period: int = 14
+    rsi_short_level: float = 60.0  # short: RSI was above and closes back at/below this level
+    rsi_long_level: float = 40.0
+    atr_period: int = 14
+    stop_lookback_bars: int = 3
+    stop_buffer_atr: float = 0.5
+    min_stop_atr: float = 0.8
+    max_stop_atr: float = 3.0
+    tp1_r: float = 1.0
+    tp1_frac: float = 0.5
+    tp2_r: float = 2.5
+    max_hold_hours: float = 240.0
+    max_open: int = 10
+    risk_pct: float = 0.25  # suggested account risk per signal shown in the message (10 open -> 2.5% total)
+    check_interval_s: float = 60.0
+    scan_delay_s: float = 20.0  # wait after the 4h close before fetching the closed bar
+    taker_fee: float = 0.0008  # market fills: 0.05% fee + slippage allowance, as in the study
+    maker_fee: float = 0.0002  # TP limit fills
+    tp_through_frac: float = 0.0002  # a TP counts as filled only once price trades 0.02% through it (study rule)
+
+
+@dataclass
 class AppConfig(_Base):
     binance: BinanceConfig = Field(default_factory=BinanceConfig)
     scanner: ScannerConfig = Field(default_factory=ScannerConfig)
@@ -679,6 +717,7 @@ class AppConfig(_Base):
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     backtest: BacktestConfig = Field(default_factory=BacktestConfig)
     learning: LearningConfig = Field(default_factory=LearningConfig)
+    swing: SwingConfig = Field(default_factory=SwingConfig)
 
     def __post_init__(self) -> None:
         pass  # (bundled) from qse.models import FACTOR_GROUPS
@@ -1084,6 +1123,7 @@ def run_menu(config_path: str | None, run_command) -> int:
         print(" 4) Telegram test mesajı gönder")
         print(" 5) Backtest (geçmiş veriyle test)")
         print(" 6) Model durumu")
+        print(f" 7) 4 saatlik swing taraması (swing modu: {'AÇIK' if cfg.swing.enabled else 'KAPALI'})")
         print(" 0) Çıkış")
         choice = ask("Seçiminiz", "1")
         if choice == "0":
@@ -1112,6 +1152,8 @@ def run_menu(config_path: str | None, run_command) -> int:
                 run_command(["backtest", "--start", start, "--end", end, "--symbols", syms, "--out", "reports/menu"])
             elif choice == "6":
                 run_command(["model", "list"])
+            elif choice == "7":
+                run_command(["swing-scan"])
             else:
                 print("Geçersiz seçim.")
         except KeyboardInterrupt:
@@ -12680,6 +12722,542 @@ class SignalManager:
 
 
 # ==================================================================================================
+# qse.swing.core
+# 4h swing signals: indicators, the entry rule, the trade plan and the position tracker.
+# ==================================================================================================
+
+SW_H_MS = 3_600_000
+SW_BAR_MS = 4 * SW_H_MS
+
+# ---------------------------------------------------------------------------- indicators
+
+
+def sw_ema(x: np.ndarray, span: int) -> np.ndarray:
+    """Exponential moving average, recursive form seeded with the first value (pandas ``ewm(span, adjust=False,
+    min_periods=span)``)."""
+    a = 2.0 / (span + 1.0)
+    out = np.empty(len(x))
+    y = math.nan
+    for i, v in enumerate(x):
+        y = v if i == 0 else a * v + (1 - a) * y
+        out[i] = y
+    out[: span - 1] = math.nan
+    return out
+
+
+def sw_wilder(x: np.ndarray, period: int, start: int = 0) -> np.ndarray:
+    """Wilder smoothing (``ewm(alpha=1/period, adjust=False)``) starting at index ``start``."""
+    a = 1.0 / period
+    out = np.full(len(x), math.nan)
+    y = math.nan
+    for i in range(start, len(x)):
+        y = x[i] if i == start else a * x[i] + (1 - a) * y
+        out[i] = y
+    return out
+
+
+def sw_atr(h: np.ndarray, l: np.ndarray, c: np.ndarray, period: int = 14) -> np.ndarray:
+    tr = np.empty(len(c))
+    tr[0] = h[0] - l[0]
+    if len(c) > 1:
+        pc = c[:-1]
+        tr[1:] = np.maximum(h[1:] - l[1:], np.maximum(np.abs(h[1:] - pc), np.abs(l[1:] - pc)))
+    out = sw_wilder(tr, period)
+    out[: period - 1] = math.nan
+    return out
+
+
+def sw_rsi(c: np.ndarray, period: int = 14) -> np.ndarray:
+    out = np.full(len(c), math.nan)
+    if len(c) < 2:
+        return out
+    d = np.diff(c)
+    up = np.concatenate(([math.nan], np.clip(d, 0, None)))
+    dn = np.concatenate(([math.nan], np.clip(-d, 0, None)))
+    au, ad = sw_wilder(up, period, 1), sw_wilder(dn, period, 1)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        rs = au / ad
+        out = 100.0 - 100.0 / (1.0 + rs)
+    out[(ad == 0) & (au > 0)] = 100.0
+    return out
+
+
+def sw_rolling_max(x: np.ndarray, n: int) -> np.ndarray:
+    out = np.full(len(x), math.nan)
+    for i in range(n - 1, len(x)):
+        out[i] = x[i - n + 1: i + 1].max()
+    return out
+
+
+def sw_rolling_min(x: np.ndarray, n: int) -> np.ndarray:
+    return -sw_rolling_max(-x, n)
+
+
+# ---------------------------------------------------------------------------- rule
+
+
+@dataclass(slots=True)
+class SwingSetup:
+    symbol: str
+    direction: int  # +1 long, -1 short
+    bar_open_ts: int  # open time of the 4h bar whose close produced the setup
+    close: float
+    atr: float
+    rsi_prev: float
+    rsi: float
+    ema_fast: float
+    ema_slow: float
+    stop_distance: float  # price units, already clipped
+    extreme: float  # 3-bar high (short) / low (long) used for the stop
+
+
+def swing_detect(sc: SwingConfig, symbol: str, t: np.ndarray, h: np.ndarray, l: np.ndarray, c: np.ndarray) -> list[SwingSetup]:
+    """All setups in the series (one per bar where the rule fires); the live engine uses the last closed bar."""
+    n = len(c)
+    if n < max(sc.ema_slow, sc.min_history_bars // 2) + 2:
+        return []
+    ef, es = sw_ema(c, sc.ema_fast), sw_ema(c, sc.ema_slow)
+    r = sw_rsi(c, sc.rsi_period)
+    a = sw_atr(h, l, c, sc.atr_period)
+    hi = sw_rolling_max(h, sc.stop_lookback_bars)
+    lo = sw_rolling_min(l, sc.stop_lookback_bars)
+    out = []
+    for i in range(1, n):
+        if not (math.isfinite(es[i]) and math.isfinite(a[i]) and a[i] >= 0.001 * c[i] and math.isfinite(r[i]) and math.isfinite(r[i - 1])):
+            continue
+        d = 0
+        if sc.direction in ("short", "both") and ef[i] < es[i] and c[i] < es[i] and r[i - 1] > sc.rsi_short_level >= r[i]:
+            d = -1
+        elif sc.direction in ("long", "both") and ef[i] > es[i] and c[i] > es[i] and r[i - 1] < sc.rsi_long_level <= r[i]:
+            d = 1
+        if d == 0:
+            continue
+        ext = hi[i] if d < 0 else lo[i]
+        raw = (ext + sc.stop_buffer_atr * a[i] - c[i]) if d < 0 else (c[i] - (ext - sc.stop_buffer_atr * a[i]))
+        dist = min(max(raw, sc.min_stop_atr * a[i]), sc.max_stop_atr * a[i])
+        out.append(SwingSetup(symbol, d, int(t[i]), float(c[i]), float(a[i]), float(r[i - 1]), float(r[i]), float(ef[i]),
+                              float(es[i]), float(dist), float(ext)))
+    return out
+
+
+# ---------------------------------------------------------------------------- plan + tracker
+
+
+@dataclass
+class SwingSignal:
+    id: str
+    symbol: str
+    direction: int
+    created_ts: int  # ms, when the signal was issued (entry time)
+    setup_bar_ts: int
+    entry: float
+    stop: float
+    initial_stop: float
+    tp1: float
+    tp2: float
+    tp1_frac: float
+    expiry_ts: int
+    atr: float
+    rsi: float
+    remaining: float = 1.0
+    tp_hit: int = 0
+    pnl: float = 0.0  # price units per 1 unit of size, net of fees
+    status: str = "OPEN"  # OPEN | CLOSED
+    close_reason: str = ""
+    close_ts: int | None = None
+    close_price: float | None = None
+    msg_id: int | None = None
+    last_check_ts: int = 0
+    mfe: float = 0.0
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def risk(self) -> float:
+        return abs(self.entry - self.initial_stop)
+
+    @property
+    def realized_r(self) -> float:
+        return self.pnl / self.risk if self.risk > 0 else 0.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {k: getattr(self, k) for k in self.__dataclass_fields__}
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "SwingSignal":
+        return cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
+
+
+def swing_make_signal(sc: SwingConfig, s: SwingSetup, entry: float, now_ms: int, tick: float = 0.0) -> SwingSignal:
+    d, dist = s.direction, s.stop_distance
+
+    def rnd(p: float, mode: str) -> float:
+        if tick <= 0:
+            return p
+        q = p / tick
+        q = math.floor(q + 1e-9) if mode == "down" else math.ceil(q - 1e-9) if mode == "up" else round(q)
+        return round(q * tick, 12)
+
+    # stop rounded away from the entry, targets rounded towards it (conservative)
+    stop = rnd(entry - d * dist, "down" if d > 0 else "up")
+    tp1 = rnd(entry + d * sc.tp1_r * dist, "down" if d > 0 else "up")
+    tp2 = rnd(entry + d * sc.tp2_r * dist, "down" if d > 0 else "up")
+    sid = f"SW-{s.symbol.replace('USDT', '')}-{'S' if d < 0 else 'L'}-{s.bar_open_ts // 1000 % 10_000_000:07d}"
+    return SwingSignal(sid, s.symbol, d, now_ms, s.bar_open_ts, entry, stop, stop, tp1, tp2, sc.tp1_frac,
+                       now_ms + int(sc.max_hold_hours * SW_H_MS), s.atr, s.rsi, pnl=-sc.taker_fee * entry)
+
+
+def swing_update(sc: SwingConfig, sig: SwingSignal, bars: list[tuple[int, float, float, float, float]]) -> list[tuple[str, float, int]]:
+    """Advance an open signal through 1m bars (open_ts, o, h, l, c), oldest first.
+
+    Conservative ordering inside a bar: the stop is checked before the targets, and a target counts only once
+    price trades ``tp_through_frac`` through it (a resting limit is not filled by a mere touch). Returns events
+    (kind, price, ts) with kind in TP1, TP2, STOP, BE_STOP, TIME.
+    """
+    ev: list[tuple[str, float, int]] = []
+    d = sig.direction
+    for ts, o, h, l, c in bars:
+        if sig.status != "OPEN" or ts < sig.last_check_ts:
+            continue
+        sig.last_check_ts = ts + 60_000
+        sig.mfe = max(sig.mfe, ((h - sig.entry) if d > 0 else (sig.entry - l)) / sig.risk if sig.risk > 0 else 0.0)
+        if ts >= sig.expiry_ts:
+            _swing_close(sc, sig, o, ts, "TIME", maker=False)
+            ev.append(("TIME", o, ts))
+            break
+        hit_stop = (l <= sig.stop) if d > 0 else (h >= sig.stop)
+        if hit_stop:
+            px = min(o, sig.stop) if d > 0 else max(o, sig.stop)
+            kind = "BE_STOP" if sig.tp_hit else "STOP"
+            _swing_close(sc, sig, px, ts, kind, maker=False)
+            ev.append((kind, px, ts))
+            break
+        thr = 1 + d * sc.tp_through_frac
+        if sig.tp_hit == 0 and ((h >= sig.tp1 * thr) if d > 0 else (l <= sig.tp1 * thr)):
+            q = min(sig.tp1_frac, sig.remaining)
+            sig.pnl += q * ((sig.tp1 - sig.entry) * d - sc.maker_fee * sig.tp1)
+            sig.remaining -= q
+            sig.tp_hit = 1
+            # break-even stop that also covers the round-trip fees of the remainder
+            sig.stop = sig.entry + d * 2 * sc.taker_fee * sig.entry
+            ev.append(("TP1", sig.tp1, ts))
+        if sig.tp_hit == 1 and ((h >= sig.tp2 * thr) if d > 0 else (l <= sig.tp2 * thr)):
+            sig.pnl += sig.remaining * ((sig.tp2 - sig.entry) * d - sc.maker_fee * sig.tp2)
+            sig.remaining = 0.0
+            sig.tp_hit = 2
+            sig.status, sig.close_reason, sig.close_ts, sig.close_price = "CLOSED", "TP2", ts, sig.tp2
+            ev.append(("TP2", sig.tp2, ts))
+            break
+    return ev
+
+
+def _swing_close(sc: SwingConfig, sig: SwingSignal, px: float, ts: int, reason: str, maker: bool) -> None:
+    fee = (sc.maker_fee if maker else sc.taker_fee) * px
+    sig.pnl += sig.remaining * ((px - sig.entry) * sig.direction - fee)
+    sig.remaining = 0.0
+    sig.status, sig.close_reason, sig.close_ts, sig.close_price = "CLOSED", reason, ts, px
+
+
+# ==================================================================================================
+# qse.swing.engine
+# Live 4h swing signal engine: scans the top USDT perpetuals at every 4h close, publishes setups to
+# ==================================================================================================
+
+SWING_EVIDENCE = ("Backtest, top-60 USDT perps, fees incl., avg per signal: 2024 −0.01R · 2025 +0.17R · 2026 (Jan–Nov) "
+                  "+0.19R, ≈55% winners. Taking max 10 at once: +0.01 / +0.07 / +0.07R, worst drawdown ≈48R. "
+                  "Works while altcoins trend down; flat in the 2024 bull market. Not a guarantee.")
+
+
+def _sw_decimals(tick: float, price: float) -> int:
+    if 0 < tick < 1:
+        s = f"{tick:.10f}".rstrip("0")
+        return len(s.split(".")[1]) if "." in s else 0
+    if tick >= 1:
+        return 0
+    return 2 if price >= 10 else 6
+
+
+def _sw_px(v: float, dec: int) -> str:
+    return f"{v:,.{dec}f}"
+
+
+def swing_message(cfg: AppConfig, sig: SwingSignal, tick: float = 0.0) -> str:
+    sc = cfg.swing
+    dec = _sw_decimals(tick, sig.entry)
+    side = "SHORT" if sig.direction < 0 else "LONG"
+    risk_pct = sig.risk / sig.entry * 100
+    notional = sc.risk_pct / risk_pct * 100 if risk_pct > 0 else 0.0
+    pct = lambda p: (p - sig.entry) / sig.entry * 100  # noqa: E731
+    trend = "EMA50 < EMA200, close < EMA200" if sig.direction < 0 else "EMA50 > EMA200, close > EMA200"
+    trig = (f"RSI14 back below {sc.rsi_short_level:.0f} ({sig.meta.get('rsi_prev', 0):.0f} → {sig.rsi:.0f})" if sig.direction < 0
+            else f"RSI14 back above {sc.rsi_long_level:.0f} ({sig.meta.get('rsi_prev', 0):.0f} → {sig.rsi:.0f})")
+    lines = [
+        f"<b>🌊 SWING SIGNAL — {side} (4h)</b>",
+        "",
+        f"Symbol: #{html.escape(sig.symbol)}",
+        "Timeframe: 4h · holding up to " f"{sc.max_hold_hours / 24:.0f} days",
+        f"Setup: {'fade the relief rally inside a 4h downtrend' if sig.direction < 0 else 'buy the dip inside a 4h uptrend'}",
+        f"• Trend: {trend}",
+        f"• Trigger: {trig} on the 4h close {fmt_ts(sig.setup_bar_ts + SW_BAR_MS)}",
+        "",
+        "<b>📍 ENTRY</b>",
+        f"Entry: {_sw_px(sig.entry, dec)} (market, now)",
+        "",
+        "<b>🛑 STOP LOSS</b>",
+        f"{_sw_px(sig.stop, dec)}  ({pct(sig.stop):+.2f}%, {sig.risk / sig.atr:.1f} ATR4h) — beyond the last 3 bars "
+        f"{'high' if sig.direction < 0 else 'low'} + 0.5 ATR",
+        f"Sizing: risk {sc.risk_pct:g}% of the account → notional ≈ {notional:.0f}% of equity",
+        "",
+        "<b>🎯 TAKE PROFIT</b>",
+        f"TP1: {_sw_px(sig.tp1, dec)} ({pct(sig.tp1):+.2f}%) — {sc.tp1_r:g}R · close {sig.tp1_frac * 100:.0f}%, then stop → break-even",
+        f"TP2: {_sw_px(sig.tp2, dec)} ({pct(sig.tp2):+.2f}%) — {sc.tp2_r:g}R · close the rest",
+        f"Time exit: {fmt_ts(sig.expiry_ts)} at market if neither is hit",
+        "",
+        "<b>📊 EVIDENCE</b>",
+        html.escape(SWING_EVIDENCE),
+        f"⚠️ Max {sc.max_open} swing signals open at once; they are correlated (altcoins move together).",
+        "",
+        f"Signal ID: <code>{html.escape(sig.id)}</code>",
+        f"Generated At: {fmt_ts(sig.created_ts)}",
+    ]
+    return "\n".join(lines)
+
+
+def swing_reply(sig: SwingSignal, kind: str, price: float, tick: float = 0.0) -> str:
+    dec = _sw_decimals(tick, sig.entry)
+    tag = f"#{sig.symbol} {('SHORT' if sig.direction < 0 else 'LONG')} 4h ({sig.id})"
+    if kind == "TP1":
+        return (f"✅ TP1 hit @ {_sw_px(price, dec)} — {tag}\n{sig.tp1_frac * 100:.0f}% closed; stop moved to break-even "
+                f"{_sw_px(sig.stop, dec)}. Remaining target TP2 {_sw_px(sig.tp2, dec)}.")
+    res = f"result {sig.realized_r:+.2f}R (fees incl.)"
+    if kind == "TP2":
+        return f"🎯 TP2 hit @ {_sw_px(price, dec)} — {tag}\nSignal closed, {res}."
+    if kind == "BE_STOP":
+        return f"🛡 Break-even stop hit @ {_sw_px(price, dec)} — {tag}\nSignal closed after TP1, {res}."
+    if kind == "STOP":
+        return f"🛑 Stop loss hit @ {_sw_px(price, dec)} — {tag}\nSignal closed, {res}."
+    if kind == "TIME":
+        return f"⏱ Time exit @ {_sw_px(price, dec)} — {tag}\nHolding limit reached, {res}."
+    return f"{kind} @ {_sw_px(price, dec)} — {tag}"
+
+
+class SwingEngine:
+    STATE_KEY = "swing_state"
+
+    def __init__(self, cfg: AppConfig, rest, tg=None, db=None) -> None:
+        self.cfg = cfg
+        self.sc = cfg.swing
+        self.rest = rest
+        self.tg = tg
+        self.db = db
+        self.open: list[SwingSignal] = []
+        self.history: list[dict[str, Any]] = []
+        self.seen: list[str] = []
+        self.info: dict[str, Any] = {}
+        self.stats = {"scans": 0, "signals": 0, "last_scan_ms": 0, "errors": 0}
+
+    # ------------------------------------------------------------------ state
+    async def start(self) -> None:
+        if self.db is not None:
+            st = await self.db.kv_get(self.STATE_KEY) or {}
+            self.open = [SwingSignal.from_dict(d) for d in st.get("open", [])]
+            self.history = st.get("history", [])
+            self.seen = st.get("seen", [])
+            if self.open:
+                log.info("swing signals restored", extra={"data": {"open": [s.id for s in self.open]}})
+
+    async def _save(self) -> None:
+        if self.db is not None:
+            await self.db.kv_set(self.STATE_KEY, {"open": [s.to_dict() for s in self.open], "history": self.history[-300:],
+                                                  "seen": self.seen[-1000:]})
+
+    def tick(self, sym: str) -> float:
+        i = self.info.get(sym)
+        return float(getattr(i, "tick_size", 0.0) or 0.0) if i is not None else 0.0
+
+    # ------------------------------------------------------------------ universe + scan
+    async def universe(self) -> list[str]:
+        if not self.info:
+            self.info = await self.rest.exchange_info()
+        excl = set(self.cfg.scanner.exclude_symbols)
+        rows = []
+        for t in await self.rest.tickers_24h():
+            s = t.get("symbol", "")
+            i = self.info.get(s)
+            if i is None or s in excl or not s.endswith("USDT"):
+                continue
+            if getattr(i, "contract_type", "PERPETUAL") not in ("PERPETUAL", "") or getattr(i, "status", "TRADING") not in ("TRADING", ""):
+                continue
+            qv = float(t.get("quoteVolume", 0.0) or 0.0)
+            if qv >= self.sc.min_quote_volume_24h:
+                rows.append((qv, s))
+        rows.sort(reverse=True)
+        return [s for _, s in rows[: self.sc.universe_top_n]]
+
+    async def evaluate(self, sym: str, now_ms: int) -> tuple[SwingSetup | None, dict[str, Any]]:
+        """Setup on the last *closed* 4h bar (if any) and a status snapshot for the watchlist."""
+        bars = await self.rest.klines(sym, "4h", limit=max(self.sc.history_bars, self.sc.min_history_bars + 1))
+        closed = [b for b in bars if b.close_time < now_ms]
+        live_px = bars[-1].close if bars else math.nan
+        snap: dict[str, Any] = {"symbol": sym, "bars": len(closed), "price": live_px}
+        if len(closed) < self.sc.min_history_bars:
+            snap["note"] = "history too short"
+            return None, snap
+        t = np.array([b.open_time for b in closed], dtype=np.int64)
+        h = np.array([b.high for b in closed])
+        l = np.array([b.low for b in closed])
+        c = np.array([b.close for b in closed])
+        setups = swing_detect(self.sc, sym, t, h, l, c)
+        es, ef, r = sw_ema(c, self.sc.ema_slow), sw_ema(c, self.sc.ema_fast), sw_rsi(c, self.sc.rsi_period)
+        snap.update({"downtrend": bool(ef[-1] < es[-1] and c[-1] < es[-1]), "uptrend": bool(ef[-1] > es[-1] and c[-1] > es[-1]),
+                     "rsi": float(r[-1]), "last_close_ts": int(t[-1]) + SW_BAR_MS})
+        last = setups[-1] if setups and setups[-1].bar_open_ts == int(t[-1]) else None
+        return last, snap
+
+    async def scan_once(self, now_ms: int | None = None, publish: bool = True) -> tuple[list[SwingSignal], list[dict[str, Any]]]:
+        now_ms = now_ms or int(time.time() * 1000)
+        uni = await self.universe()
+        new: list[SwingSignal] = []
+        snaps: list[dict[str, Any]] = []
+        open_syms = {s.symbol for s in self.open}
+        for sym in uni:
+            try:
+                setup, snap = await self.evaluate(sym, now_ms)
+            except Exception as e:  # one bad symbol must not stop the scan
+                self.stats["errors"] += 1
+                log.warning("swing evaluate failed", extra={"data": {"symbol": sym, "error": repr(e)}})
+                continue
+            snaps.append(snap)
+            if setup is None:
+                continue
+            key = f"{sym}:{setup.bar_open_ts}"
+            late = now_ms - (setup.bar_open_ts + SW_BAR_MS)
+            snap["setup"] = "SHORT" if setup.direction < 0 else "LONG"
+            if key in self.seen or sym in open_syms or late > 30 * 60_000:
+                continue
+            if len(self.open) >= self.sc.max_open:
+                snap["skipped"] = "max open swing signals reached"
+                continue
+            entry = float(snap["price"]) if math.isfinite(snap["price"]) else setup.close
+            sig = swing_make_signal(self.sc, setup, entry, now_ms, self.tick(sym))
+            sig.meta["rsi_prev"] = setup.rsi_prev
+            sig.last_check_ts = now_ms - now_ms % 60_000
+            self.seen.append(key)
+            new.append(sig)
+            if publish:
+                self.open.append(sig)
+                open_syms.add(sym)
+                self.stats["signals"] += 1
+                log.info("swing signal", extra={"data": {"id": sig.id, "symbol": sym, "entry": sig.entry, "stop": sig.stop,
+                                                         "tp1": sig.tp1, "tp2": sig.tp2}})
+                if self.tg is not None:
+                    try:
+                        sig.msg_id = await self.tg.send(swing_message(self.cfg, sig, self.tick(sym)))
+                    except Exception as e:
+                        log.warning("swing telegram send failed: %r", e)
+        self.stats["scans"] += 1
+        self.stats["last_scan_ms"] = now_ms
+        if publish:
+            await self._save()
+        return new, snaps
+
+    # ------------------------------------------------------------------ tracking
+    async def track_once(self, now_ms: int | None = None) -> list[tuple[SwingSignal, str, float]]:
+        now_ms = now_ms or int(time.time() * 1000)
+        out = []
+        for sig in list(self.open):
+            minutes = int((now_ms - sig.last_check_ts) / 60_000) + 2
+            if minutes < 2:
+                continue
+            try:
+                bars = await self.rest.klines(sig.symbol, "1m", limit=min(1000, max(minutes, 2)))
+            except Exception as e:
+                self.stats["errors"] += 1
+                log.warning("swing track failed", extra={"data": {"symbol": sig.symbol, "error": repr(e)}})
+                continue
+            rows = [(b.open_time, b.open, b.high, b.low, b.close) for b in bars if b.close_time < now_ms]
+            for kind, price, ts in swing_update(self.sc, sig, rows):
+                out.append((sig, kind, price))
+                log.info("swing event", extra={"data": {"id": sig.id, "event": kind, "price": price, "r": round(sig.realized_r, 3)}})
+                if self.tg is not None:
+                    try:
+                        self.tg.send(swing_reply(sig, kind, price, self.tick(sig.symbol)), reply_to=sig.msg_id)
+                    except Exception as e:
+                        log.warning("swing telegram reply failed: %r", e)
+            if sig.status != "OPEN":
+                self.open.remove(sig)
+                self.history.append({"id": sig.id, "symbol": sig.symbol, "direction": sig.direction, "created_ts": sig.created_ts,
+                                     "close_ts": sig.close_ts, "reason": sig.close_reason, "r": round(sig.realized_r, 4),
+                                     "tp_hit": sig.tp_hit})
+        if out:
+            await self._save()
+        return out
+
+    # ------------------------------------------------------------------ loop
+    async def run(self, stop: asyncio.Event) -> None:
+        log.info("swing engine started", extra={"data": {"direction": self.sc.direction, "top_n": self.sc.universe_top_n,
+                                                         "open": len(self.open)}})
+        next_scan = 0.0
+        while not stop.is_set():
+            now = time.time()
+            if now >= next_scan:
+                bar_close = (int(now * 1000) // SW_BAR_MS) * SW_BAR_MS
+                if int(now * 1000) - bar_close >= self.sc.scan_delay_s * 1000:
+                    try:
+                        await self.scan_once()
+                    except Exception as e:
+                        self.stats["errors"] += 1
+                        log.warning("swing scan failed: %r", e)
+                        await asyncio.sleep(30)
+                        continue
+                    next_scan = (bar_close + SW_BAR_MS) / 1000 + self.sc.scan_delay_s
+                else:
+                    next_scan = bar_close / 1000 + self.sc.scan_delay_s
+            try:
+                await self.track_once()
+            except Exception as e:
+                self.stats["errors"] += 1
+                log.warning("swing tracking failed: %r", e)
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=max(5.0, min(self.sc.check_interval_s, next_scan - time.time())))
+            except asyncio.TimeoutError:
+                pass
+
+
+async def run_swing_scan(cfg: AppConfig) -> int:
+    """One-off scan printed to the console (no Telegram, no state change)."""
+    pass  # (bundled) from qse.exchange.rest import BinanceRest
+
+    rest = BinanceRest(cfg.binance)
+    eng = SwingEngine(cfg, rest)
+    now = int(time.time() * 1000)
+    try:
+        new, snaps = await eng.scan_once(now, publish=False)
+    except Exception as e:  # network / exchange errors: explain instead of a traceback
+        print(f"4h swing scan failed: {str(e)[:300]}")
+        if "451" in str(e):
+            print("HTTP 451: Binance blocks this network location. Run it from a network that can reach Binance.")
+        return 1
+    finally:
+        await rest.close()
+    print(f"\n4h swing scan — {fmt_ts(now)} — universe {len(snaps)} symbols (direction: {cfg.swing.direction})")
+    print("Signals on the last closed 4h bar:" if new else "No new signal on the last closed 4h bar.")
+    for s in new:
+        print(f"  {s.symbol:14s} {'SHORT' if s.direction < 0 else 'LONG'} entry {s.entry:.6g} stop {s.stop:.6g} "
+              f"TP1 {s.tp1:.6g} TP2 {s.tp2:.6g}")
+    lvl = cfg.swing.rsi_short_level
+    watch = sorted([x for x in snaps if x.get("downtrend") and math.isfinite(x.get("rsi", math.nan)) and x["rsi"] > lvl],
+                   key=lambda x: x["rsi"])
+    print(f"\nWatchlist — 4h downtrend with RSI above {lvl:.0f} (a SHORT fires when a 4h bar closes back at/below {lvl:.0f}):")
+    for x in watch[:15]:
+        print(f"  {x['symbol']:14s} RSI {x['rsi']:5.1f}  price {x['price']:.6g}")
+    if not watch:
+        print("  (none right now)")
+    dn = sum(1 for x in snaps if x.get("downtrend"))
+    print(f"\nMarket breadth: {dn}/{len(snaps)} symbols in a 4h downtrend.")
+    return 0
+
+
+# ==================================================================================================
 # qse.core.app
 # Live application orchestrator.
 # ==================================================================================================
@@ -12700,6 +13278,7 @@ class LiveApp:
         self.health = HealthMonitor(cfg.health)
         self.signals = SignalManager(cfg, self.pipeline, self.portfolio, self.db, self.tg, self._micro_ok, on_drift=self._on_drift,
                                      shadow_fn=self._shadow)
+        self.swing = SwingEngine(cfg, self.rest, self.tg, self.db) if cfg.swing.enabled else None
         self.top: list[str] = []
         self.eval_q: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
         self._stop = asyncio.Event()
@@ -12720,7 +13299,8 @@ class LiveApp:
         log.info("starting QSE live engine", extra={"data": {"model": self.registry.active_version() or "prior (uncalibrated)",
                                                              "publish_mode": self.cfg.telegram.publish_mode, "shadow": self._shadow(),
                                                              "lite_streams": self.md.lite,
-                                                             "movers_n": self.cfg.scanner.movers_n}})
+                                                             "movers_n": self.cfg.scanner.movers_n,
+                                                             "swing_4h": self.cfg.swing.enabled}})
         if self._shadow():
             log.warning("SHADOW MODE: signals are tracked and stored but NOT sent to Telegram "
                         "(no validated calibration model; run `python main.py backtest` or set telegram.publish_mode)")
@@ -12739,6 +13319,9 @@ class LiveApp:
             asyncio.create_task(self._eval_worker(), name="evaluator"),
             asyncio.create_task(self._housekeeping(), name="housekeeping"),
         ]
+        if self.swing is not None:
+            await self.swing.start()
+            self._tasks.append(asyncio.create_task(self.swing.run(self._stop), name="swing"))
         self.tg.admin("QSE live engine started")
         await self._stop.wait()
         await self.shutdown()
@@ -12986,6 +13569,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("live", help="run the live signal engine")
     sub.add_parser("scan", help="one-off dynamic TOP-N scan (needs exchange access)")
+    sub.add_parser("swing-scan", help="one-off 4h swing scan: signals on the last closed 4h bar + watchlist")
     sub.add_parser("setup", help="Telegram setup wizard (writes .env)")
     sub.add_parser("test-telegram", help="send a Telegram test message")
     sub.add_parser("menu", help="interactive menu")
@@ -13047,6 +13631,10 @@ def run_command(args: argparse.Namespace) -> int:
         pass  # (bundled) from qse.core.app import run_scan_once
 
         return asyncio.run(run_scan_once(cfg))
+    if args.cmd == "swing-scan":
+        pass  # (bundled) from qse.swing.engine import run_swing_scan
+
+        return asyncio.run(run_swing_scan(cfg))
     if args.cmd == "setup":
         setup_telegram(cfg)
         return 0

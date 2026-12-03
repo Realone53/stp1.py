@@ -387,3 +387,33 @@ learning:
   drift_delta: 0.12
   drift_lambda: 10.0
   min_brier_improvement: 0.0
+# 4h swing signals (reports/swing_study/swing_study.md): short the end of a relief rally inside a 4h downtrend.
+# Per signal 2024 -0.01R, 2025 +0.17R, 2026 +0.19R; with max 10 open +0.01/+0.07/+0.07R, drawdowns up to ~48R.
+swing:
+  enabled: true
+  direction: short          # short | long | both  (long was negative in 2024, 2025 and 2026)
+  universe_top_n: 60
+  min_quote_volume_24h: 20000000.0
+  min_history_bars: 210
+  history_bars: 1000
+  ema_fast: 50
+  ema_slow: 200
+  rsi_period: 14
+  rsi_short_level: 60.0
+  rsi_long_level: 40.0
+  atr_period: 14
+  stop_lookback_bars: 3
+  stop_buffer_atr: 0.5
+  min_stop_atr: 0.8
+  max_stop_atr: 3.0
+  tp1_r: 1.0
+  tp1_frac: 0.5
+  tp2_r: 2.5
+  max_hold_hours: 240.0
+  max_open: 10
+  risk_pct: 0.25            # suggested account risk per signal shown in the message
+  check_interval_s: 60.0
+  scan_delay_s: 20.0
+  taker_fee: 0.0008
+  maker_fee: 0.0002
+  tp_through_frac: 0.0002

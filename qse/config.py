@@ -602,6 +602,44 @@ class LearningConfig(_Base):
 
 
 @dataclass
+class SwingConfig(_Base):
+    """4h swing signals: fade rallies inside a 4h downtrend (see reports/swing_study/swing_study.md).
+
+    Measured on Binance archive data (monthly top-60 USDT perpetuals, fees + slippage + funding approx.), per
+    signal: 2024 -0.01R, 2025 +0.17R, 2026 (Jan-Nov) +0.19R. Taking at most 10 at once (``max_open``) the
+    average was +0.01 / +0.07 / +0.07R with drawdowns up to ~48R -- hence the small default risk per signal.
+    Long dip-buying in 4h uptrends was negative in all three years, so ``direction`` defaults to "short".
+    """
+    enabled: bool = True
+    direction: str = "short"  # short | long | both
+    universe_top_n: int = 60  # by 24h quote volume
+    min_quote_volume_24h: float = 20_000_000.0
+    min_history_bars: int = 210  # EMA200 needs ~200 closed 4h bars (~35 days of listing)
+    history_bars: int = 1000  # 4h bars fetched per scan; a long warm-up keeps EMA200 equal to the study's values
+    ema_fast: int = 50
+    ema_slow: int = 200
+    rsi_period: int = 14
+    rsi_short_level: float = 60.0  # short: RSI was above and closes back at/below this level
+    rsi_long_level: float = 40.0
+    atr_period: int = 14
+    stop_lookback_bars: int = 3
+    stop_buffer_atr: float = 0.5
+    min_stop_atr: float = 0.8
+    max_stop_atr: float = 3.0
+    tp1_r: float = 1.0
+    tp1_frac: float = 0.5
+    tp2_r: float = 2.5
+    max_hold_hours: float = 240.0
+    max_open: int = 10
+    risk_pct: float = 0.25  # suggested account risk per signal shown in the message (10 open -> 2.5% total)
+    check_interval_s: float = 60.0
+    scan_delay_s: float = 20.0  # wait after the 4h close before fetching the closed bar
+    taker_fee: float = 0.0008  # market fills: 0.05% fee + slippage allowance, as in the study
+    maker_fee: float = 0.0002  # TP limit fills
+    tp_through_frac: float = 0.0002  # a TP counts as filled only once price trades 0.02% through it (study rule)
+
+
+@dataclass
 class AppConfig(_Base):
     binance: BinanceConfig = Field(default_factory=BinanceConfig)
     scanner: ScannerConfig = Field(default_factory=ScannerConfig)
@@ -617,6 +655,7 @@ class AppConfig(_Base):
     logging: LoggingConfig = Field(default_factory=LoggingConfig)
     backtest: BacktestConfig = Field(default_factory=BacktestConfig)
     learning: LearningConfig = Field(default_factory=LearningConfig)
+    swing: SwingConfig = Field(default_factory=SwingConfig)
 
     def __post_init__(self) -> None:
         from qse.models import FACTOR_GROUPS

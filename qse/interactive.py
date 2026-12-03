@@ -143,6 +143,7 @@ def run_menu(config_path: str | None, run_command) -> int:
         print(" 4) Telegram test mesajı gönder")
         print(" 5) Backtest (geçmiş veriyle test)")
         print(" 6) Model durumu")
+        print(f" 7) 4 saatlik swing taraması (swing modu: {'AÇIK' if cfg.swing.enabled else 'KAPALI'})")
         print(" 0) Çıkış")
         choice = ask("Seçiminiz", "1")
         if choice == "0":
@@ -171,6 +172,8 @@ def run_menu(config_path: str | None, run_command) -> int:
                 run_command(["backtest", "--start", start, "--end", end, "--symbols", syms, "--out", "reports/menu"])
             elif choice == "6":
                 run_command(["model", "list"])
+            elif choice == "7":
+                run_command(["swing-scan"])
             else:
                 print("Geçersiz seçim.")
         except KeyboardInterrupt:

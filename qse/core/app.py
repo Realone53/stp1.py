@@ -33,6 +33,7 @@ from qse.signals.manager import SignalManager
 from qse.signals.portfolio import PortfolioManager, log_returns
 from qse.signals.state import Signal
 from qse.storage.database import Database
+from qse.swing.engine import SwingEngine
 
 log = logging.getLogger(__name__)
 
@@ -53,6 +54,7 @@ class LiveApp:
         self.health = HealthMonitor(cfg.health)
         self.signals = SignalManager(cfg, self.pipeline, self.portfolio, self.db, self.tg, self._micro_ok, on_drift=self._on_drift,
                                      shadow_fn=self._shadow)
+        self.swing = SwingEngine(cfg, self.rest, self.tg, self.db) if cfg.swing.enabled else None
         self.top: list[str] = []
         self.eval_q: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
         self._stop = asyncio.Event()
@@ -73,7 +75,8 @@ class LiveApp:
         log.info("starting QSE live engine", extra={"data": {"model": self.registry.active_version() or "prior (uncalibrated)",
                                                              "publish_mode": self.cfg.telegram.publish_mode, "shadow": self._shadow(),
                                                              "lite_streams": self.md.lite,
-                                                             "movers_n": self.cfg.scanner.movers_n}})
+                                                             "movers_n": self.cfg.scanner.movers_n,
+                                                             "swing_4h": self.cfg.swing.enabled}})
         if self._shadow():
             log.warning("SHADOW MODE: signals are tracked and stored but NOT sent to Telegram "
                         "(no validated calibration model; run `python main.py backtest` or set telegram.publish_mode)")
@@ -92,6 +95,9 @@ class LiveApp:
             asyncio.create_task(self._eval_worker(), name="evaluator"),
             asyncio.create_task(self._housekeeping(), name="housekeeping"),
         ]
+        if self.swing is not None:
+            await self.swing.start()
+            self._tasks.append(asyncio.create_task(self.swing.run(self._stop), name="swing"))
         self.tg.admin("QSE live engine started")
         await self._stop.wait()
         await self.shutdown()
