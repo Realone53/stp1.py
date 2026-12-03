@@ -397,6 +397,25 @@ tam stop %57.6→%54.9):
 4. "Girişten sonra 5m kapanış invalidation'ın ötesindeyse piyasadan çık" kuralı test edildi ve **daha kötü**
    bulundu (eşli fark −0.048R [−0.074, −0.022]) → `planning.risk.exit_on_invalidation_close: false`.
 
+### Trend takibi çalışması: "yükselişin başında gir, dönüşte çık" (5m)
+
+Soru: grafikte geriye bakınca belirgin görünen yükseliş/düşüşleri algoritma başında yakalayıp sonuna kadar
+sürebilir mi? Rapor: [`reports/trend_study/trend_study.md`](reports/trend_study/trend_study.md), araç:
+`tools/trend_study/`. Aynı 4 ay; 30 sembollük havuz ve **önceki gün ±%10 hareket eden tüm coinler**
+(452 sembol, TRUMP tipi, ileriye bakmadan seçildi). Kural: N barlık kırılım (1–4 saat), isteğe bağlı hacim
+patlaması ve 24 saatlik hareket yönü şartı, k×ATR takip eden stop, en fazla 24 saat; maliyet işlem başına
+%0.08/taraf. Karşılaştırma: aynı çıkışlı **rastgele** girişler.
+
+| Evren | Varyant sayısı | Net R/işlem (aralık) | Maliyet öncesi R | Rastgele giriş (net) |
+|---|---|---|---|---|
+| Havuz (BTC, ETH, SOL …) | 16 | −0.37 … −0.09 | −0.02 … +0.03 | −0.38 … −0.04 |
+| Hareketli coinler | 16 | −0.15 … −0.09 | −0.04 … −0.01 | −0.13 … −0.06 |
+
+32 varyantın **tamamı** maliyet sonrası negatif, her iki yarıda da; hiçbiri rastgele girişten iyi değil.
+Maliyet öncesi sonuç ≈ 0: 5m'de kırılım anı, hareketin devam edip etmeyeceği hakkında ölçülebilir bilgi
+taşımıyor. "Hareketin tamamını yakalayan" ≥3R işlemler işlemlerin yalnızca %1.4–2.2'si ve kalanların
+kaybını karşılamıyor.
+
 ### Önceki 8 haftalık test (2026-10-01 → 2026-11-25)
 
 Tam rapor: [`reports/wf_v1/report.md`](reports/wf_v1/report.md) (+ `summary.json`, `trades_full.csv`).
