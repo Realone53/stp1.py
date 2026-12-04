@@ -647,3 +647,10 @@ def test_live_engine_gap_backfill_and_shadow(tmp_path, monkeypatch):
     rows = asyncio.run(go())
     assert rows and all(sh == 1 and ap == 0 for sh, ap in rows)
     assert tg_http.messages == [], "an unapproved setup was sent to Telegram"
+
+
+def test_startup_message_matches_send_unapproved():
+    assert "Telegram'a işlem sinyali gitmez" in m.startup_message(20, 0, False)
+    on = m.startup_message(20, 0, True)
+    assert "ONAYSIZ" in on and "gitmez" not in on
+    assert "gölge" not in m.startup_message(20, 2, False)

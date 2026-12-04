@@ -4932,6 +4932,16 @@ class SymState:
         return ExtSeries(oi, dep, fu)
 
 
+def startup_message(n_members: int, n_approved: int, send_unapproved: bool) -> str:
+    msg = f"STP5M {VERSION} başladı · evren {n_members} sembol · onaylı strateji/yön: {n_approved}"
+    if send_unapproved:
+        return msg + (" · send_unapproved açık: testi geçmemiş stratejilerin sinyalleri de '⚠️ ONAYSIZ STRATEJİ' "
+                      "uyarısıyla Telegram'a gönderilir")
+    if not n_approved:
+        return msg + " (onaylı yok: sinyaller yalnızca gölge kayıt, Telegram'a işlem sinyali gitmez)"
+    return msg
+
+
 class LiveEngine:
     """WebSocket-first live engine. Detection at 5m closes, state machine on closed 1m bars (and optionally on
     trades), Telegram only for approved, published limit signals; everything is persisted in SQLite."""
@@ -5445,9 +5455,7 @@ class LiveEngine:
                 raise
             await self.restore()
             self.update_streams()
-            n_ok = len(APPROVED)
-            msg = (f"STP5M {VERSION} başladı · evren {len(self.members)} sembol · onaylı strateji/yön: {n_ok}"
-                   + ("" if n_ok else " (onaylı yok: sinyaller yalnızca gölge kayıt, Telegram'a işlem sinyali gitmez)"))
+            msg = startup_message(len(self.members), len(APPROVED), self.S.telegram.send_unapproved)
             log.info(msg)
             self.tg.admin(msg)
             jobs = [

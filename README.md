@@ -228,7 +228,7 @@ Gereksinim: Python ≥ 3.10 ve `numpy`. `certifi` isteğe bağlıdır; Android'd
 
 ### Testler (bu ortamda çalıştırıldı)
 
-`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 29/29 GEÇTİ. Depodaki diğer testler: 82/82 GEÇTİ.
+`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 30/30 GEÇTİ. Depodaki diğer testler: 82/82 GEÇTİ.
 
 | Kontrol | Ne doğrular |
 |---|---|
