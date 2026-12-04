@@ -180,6 +180,17 @@ de bir gate'tir.
 TP2_HIT → TP3_HIT/CLOSED`, alternatifler `INVALIDATED, EXPIRED, CANCELLED, MISSED, STOPPED, PARTIAL_EXIT`.
 Geçişler doğrulanır (izinsiz geçiş = hata), her geçiş olay olarak SQLite'a atomik yazılır.
 
+Spesifikasyondaki durum adlarının karşılığı (mevcut adlar, veritabanı ve restore uyumu için değiştirilmedi):
+
+| Spesifikasyon | Bu sistemde |
+|---|---|
+| SETUP_DETECTED | `ANALYZING` → `SETUP_VALIDATED` (yayınlanmaz) |
+| ARMED_ENTRY_ZONE | `ENTRY_ARMED` (fiyat bölgeye yaklaştı, Telegram'a gider) |
+| LIMIT_ENTRY_SIGNAL | `ENTRY_TRIGGERED` (gerekli 1m teyit geldi) |
+| ENTRY FILLED | `ENTRY_FILLED` (limitte trade-through şartıyla) |
+| MANAGED_TRADE / TP1–TP3 | `TP1_HIT`, `TP2_HIT`, `TP3_HIT`, `PARTIAL_EXIT`, `CLOSED` |
+| SL / INVALIDATED | `STOPPED`, `INVALIDATED`, `EXPIRED`, `CANCELLED`, `MISSED` |
+
 - Kurulum doğrulanır ama **yayınlanmaz**; fiyat girişe yaklaşınca (arm mesafesi), limit seviyesinde değilken
   (anlık ters seçilim dolumu yok), retest gerekliliği yoksa ve gerekiyorsa 1m teyit (azami bekleme süreli)
   geldiğinde yayınlanır.
@@ -196,7 +207,8 @@ Geçişler doğrulanır (izinsiz geçiş = hata), her geçiş olay olarak SQLite
 🚀 QUANT SIGNAL — LONG
 Symbol: #BTCUSDT          Timeframe: 5m
 Market Regime: BULLISH TREND
-Strategy: LIQUIDITY SWEEP + RECLAIM
+Strategy: LIQUIDITY SWEEP + RECLAIM + MSS
+Backtest record (dönem, tek başına test, maliyet dahil): n işlem · kazanç % · ort. R [GA] → PROVEN / NOT PROVEN
 Quality Score: 74/100 (A)
 Confidence: CALIBRATED (n=812, P(TP1)=55%)   |  veya: PRIOR — uncalibrated
 📍 ENTRY PLAN  Preferred / Zone / Alternative / Execution / Trigger / Valid Until
@@ -206,6 +218,15 @@ Confidence: CALIBRATED (n=812, P(TP1)=55%)   |  veya: PRIOR — uncalibrated
 ```
 Gerçek arşiv verisinden pipeline'ın ürettiği bir örnek: [`docs/sample_signal.txt`](docs/sample_signal.txt); biçim testleri `tests/test_notify_storage.py`. Model kalibre değilken EV
 gösterilmez ("n/a until the model is calibrated") ve güven "PRIOR — uncalibrated" yazılır.
+
+Ek satırlar (2026-12):
+- **Strateji karnesi**: her mesajda o stratejinin tek başına 4 aylık backtest sonucu (`qse/notify/strategy_record.py`,
+  `tools/strategy_study.py --write-record` ile üretilir, elle yazılmaz). Ön-kayıtlı kriteri geçmeyen ya da hiç
+  ölçülmemiş strateji başlıkta `⚠️ UNPROVEN STRATEGY … observation only` uyarısı alır.
+- `telegram.unproven_policy`: `mark` (varsayılan — mevcut davranış korunur, uyarıyla gönderilir) veya `suppress`
+  (kanıtsız stratejinin sinyali takip edilir ve SQLite'a yazılır ama Telegram'a gönderilmez).
+- **Book at publication**: yayın anındaki gerçek en iyi bid/ask ve spread (yalnız ≤15 sn tazeyse; yoksa satır hiç
+  yazılmaz, uydurulmaz).
 
 ## Kurulum ve çalıştırma
 

@@ -304,6 +304,11 @@ ALL_STRATEGIES = (
     "vwap_reclaim",
     "demand_supply_reaction",
     "pattern_breakout",
+    "harmonic_bat",
+    "harmonic_abcd",
+    "harmonic_gartley",
+    "harmonic_butterfly_crab",
+    "hikkake",
 )
 
 
@@ -532,6 +537,9 @@ class TelegramConfig(_Base):
     # always:          publish every tradable signal (EV gate only if a model is active)
     # shadow:          never publish, only track/store (paper mode)
     publish_mode: Literal["calibrated_only", "always", "shadow"] = "calibrated_only"
+    # 5m signals of strategies that did not pass the pre-registered backtest criteria
+    # (qse/notify/strategy_record.py): "mark" sends them with an UNPROVEN banner, "suppress" only tracks them
+    unproven_policy: Literal["mark", "suppress"] = "mark"
 
 
 @dataclass
@@ -585,6 +593,9 @@ class BacktestConfig(_Base):
     limit_trade_through_bps: float = 0.5
     market_slippage_bps: float = 2.0
     use_book_depth: bool = False
+    # research mode: every strategy keeps its own pending slot per direction instead of competing with the
+    # others for one slot (the best-scoring plan wins in live trading); used to test strategies separately
+    independent_strategies: bool = False
     output_dir: str = "reports"
     walk_forward: WalkForwardConfig = Field(default_factory=WalkForwardConfig)
 

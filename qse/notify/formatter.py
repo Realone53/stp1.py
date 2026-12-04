@@ -6,6 +6,7 @@ import html
 import math
 
 from qse.models import ConfirmationPolicy, ExecutionType, SignalState
+from qse.notify.strategy_record import is_proven, record_line, strategy_record
 from qse.signals.state import Signal
 from qse.utils.timeutil import fmt_hm, fmt_ts
 
@@ -58,6 +59,10 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
     if status_line:
         lines += [f"<b>STATUS: {esc(status_line)}</b>", ""]
     lines += [f"<b>{head}</b>"]
+    rec = strategy_record(s.strategy)
+    if not is_proven(s.strategy):
+        why = f"backtest avg {rec['avg_r']:+.2f}R per trade" if rec else "no backtest record yet"
+        lines.append(f"⚠️ <b>UNPROVEN STRATEGY</b> ({why}) — observation only, not a trade candidate")
     if r.calibration_n > 0:
         if r.expected_value_r < 0:
             lines.append(f"⚠️ <b>NEGATIVE EXPECTED VALUE ({r.expected_value_r:+.2f}R)</b> — observation only, not a trade candidate")
@@ -69,6 +74,7 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
     lines.append(f"Market Regime: {esc(p.regime_label)}")
     label = s.label + (" + " + s.meta["also"][0] if s.meta.get("also") else "")
     lines.append(f"Strategy: {esc(label)}")
+    lines.append(esc(record_line(s.strategy)))
     if s.meta.get("mover"):
         lines.append(f"⚡ TOP MOVER: 24h {float(s.meta.get('mover_chg', 0.0)):+.1f}% — high volatility, reduce position size")
     lines.append("")
@@ -83,6 +89,9 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
     lines.append(f"Entry Zone: {px(sig, e.zone_low)} – {px(sig, e.zone_high)}")
     if e.alternative is not None:
         lines.append(f"Alternative Entry: {px(sig, e.alternative)}")
+    bk = sig.meta.get("book")
+    if bk:
+        lines.append(f"Book at publication: bid {px(sig, bk['bid'])} / ask {px(sig, bk['ask'])} · spread {bk['spread_bps']:.1f} bps")
     lines.append(f"Execution: {e.execution.value}")
     trig = e.trigger
     if s.confirmation is ConfirmationPolicy.REQUIRED:

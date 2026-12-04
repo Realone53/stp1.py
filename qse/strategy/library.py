@@ -93,6 +93,8 @@ class LiquiditySweepReclaim(Strategy):
         counter_strong = ctx.regime.regime.is_strong_trend and ctx.regime.regime.trend_sign == -d
         failed_x = rng is not None and abs(pool.price - (rng.low if d > 0 else rng.high)) <= 0.4 * a
         label = ("FAILED BREAKDOWN + RECLAIM" if d > 0 else "FAILED BREAKOUT + REJECTION") if failed_x else self.label
+        if shift is not None:
+            label += " + MSS" if shift.mss else " + CHOCH"
         return self.make_setup(
             ctx, poi, sw.extreme, f"{'below' if d > 0 else 'above'} sweep {'low' if d > 0 else 'high'}",
             f"1m {'bullish' if d > 0 else 'bearish'} reclaim/hold of {level:.8g}", ev, label=label, entry_style="level",
@@ -248,9 +250,11 @@ class BreakoutRetest(Strategy):
                 ev.append(self.ev("liquidity", "liq:run", 0.25, f"Broke through {p.label} (stops run, acceptance beyond)", features=("sweep",)))
                 break
         retest_ext = recent_ext
+        flow_ok = ev_.delta_ratio * d >= 0.1 or ctx.flow.aggressive == d
         return self.make_setup(
             ctx, poi, level - d * 0.35 * a, f"5m close back {'below' if d > 0 else 'above'} broken level {level:.8g}",
             f"hold of {level:.8g} + 1m {'rejection' if d > 0 else 'rejection'}", ev, entry_style="level",
+            label=self.label + (" + ORDER FLOW" if flow_ok else ""),
             stop_anchors=[(min(retest_ext, level) if d > 0 else max(retest_ext, level), "retest extreme"), (ev_.origin_price, "breakout origin")],
             meta={"level": level},
         )
@@ -714,11 +718,124 @@ class PatternBreakout(Strategy):
                                stop_anchors=[(inv, "pattern invalidation")], meta={"level": lvl})
 
 
+# ---------------------------------------------------------------------------
+# 13. Harmonic PRZ reversal (Bat / ABCD / Gartley / Butterfly / Crab), one strategy per family
+# ---------------------------------------------------------------------------
+class HarmonicPRZ(Strategy):
+    """Completed harmonic pattern whose D point traded into the PRZ and a closed bar already confirmed the
+    reversal. The pattern alone is never enough: the entry needs a pullback towards D, a 1m confirmation
+    (REQUIRED) and the usual score / cost / R:R gates. Stop behind D (the reversal fails if D breaks)."""
+    name = "harmonic"
+    patterns: tuple[str, ...] = ()
+    long_label = "HARMONIC PRZ REVERSAL"
+    short_label = "HARMONIC PRZ REVERSAL"
+    default_confirmation = ConfirmationPolicy.REQUIRED
+    reversal = True
+    default_expiry_bars = 6
+
+    def detect(self, ctx: AnalysisContext) -> Setup | None:
+        d, a = self.d, ctx.atr5
+        best = None
+        for p in ctx.harmonics:
+            if p.direction != d or p.name not in self.patterns:
+                continue
+            key = (p.quality + (0.05 if p.tf == "15m" else 0.0))
+            if best is None or key > best[0]:
+                best = (key, p)
+        if best is None or best[1].quality < 0.35:
+            return None
+        p = best[1]
+        D = p.d
+        if self.beyond(D, ctx.price) > 0:  # price back beyond D: the reversal already failed
+            return None
+        poi = self.zone(D + d * 0.12 * a, D + d * 0.55 * a, "harmonic_prz")
+        if self.too_far(ctx, poi, 1.6):
+            return None
+        tag = p.name.replace("_", " ").upper()
+        ev = [self.ev("structure", f"harm:{p.name}", 0.45 + 0.5 * p.quality,
+                      f"{'Bullish' if d > 0 else 'Bearish'} {tag} ({p.tf}) completed in PRZ {p.prz_low:.8g}–{p.prz_high:.8g}: "
+                      f"{p.notes[0] if p.notes else ''}", features=("harmonic",)),
+              self.ev("structure", "harm:reversal_close", 0.25, f"Closed-bar reversal confirmed off D {D:.8g}", features=("harmonic",))]
+        # liquidity taken at D (stops beyond a pool) makes the PRZ reversal more credible
+        for sw in ctx.liq.sweeps:
+            if sw.direction == d and sw.reclaimed and abs(sw.extreme - D) <= 0.3 * a:
+                ev.append(self.ev("liquidity", "harm:sweep_at_d", 0.45, f"D swept {sw.pool.label} and reclaimed", features=("sweep",)))
+                break
+        if ctx.flow.cvd_divergence == d:
+            ev.append(self.ev("order_flow", "harm:cvd_div", 0.2 + 0.3 * ctx.flow.cvd_divergence_strength, "CVD divergence into D",
+                              features=("cvd",)))
+        hints = [TargetHint(t, f"harmonic {lbl}", 0.55 if k == 0 else 0.45, "measured_move") for k, (t, lbl) in enumerate(p.targets)]
+        anchors = [(D, "D point")]
+        far = p.prz_low if d > 0 else p.prz_high
+        anchors.append((far, "PRZ far edge"))
+        return self.make_setup(
+            ctx, poi, D, f"{'below' if d > 0 else 'above'} D {D:.8g} (pattern void beyond {p.invalidation:.8g})",
+            f"pullback towards D + 1m {'bullish' if d > 0 else 'bearish'} confirmation", ev,
+            label=f"HARMONIC {tag} {p.tf} PRZ", entry_style="ce", stop_anchors=anchors, target_hints=hints,
+            meta={"pattern": p.name, "pattern_tf": p.tf, "prz": (p.prz_low, p.prz_high), "points": dict(p.points)},
+        )
+
+
+class HarmonicBat(HarmonicPRZ):
+    name = "harmonic_bat"
+    patterns = ("bat", "alt_bat")
+
+
+class HarmonicABCD(HarmonicPRZ):
+    name = "harmonic_abcd"
+    patterns = ("abcd",)
+
+
+class HarmonicGartley(HarmonicPRZ):
+    name = "harmonic_gartley"
+    patterns = ("gartley",)
+
+
+class HarmonicButterflyCrab(HarmonicPRZ):
+    name = "harmonic_butterfly_crab"
+    patterns = ("butterfly", "crab", "deep_crab")
+
+
+# ---------------------------------------------------------------------------
+# 14. Hikkake: inside bar, false breakout, close back through the opposite side
+# ---------------------------------------------------------------------------
+class HikkakeReversal(Strategy):
+    name = "hikkake"
+    long_label = "HIKKAKE (FAILED INSIDE-BAR BREAKDOWN)"
+    short_label = "HIKKAKE (FAILED INSIDE-BAR BREAKOUT)"
+    reversal = True
+    default_expiry_bars = 4
+
+    def detect(self, ctx: AnalysisContext) -> Setup | None:
+        d, a = self.d, ctx.atr5
+        p = ctx.pattern("bull_hikkake" if d > 0 else "bear_hikkake", d, within=2)
+        if p is None or p.quality < 0.35:
+            return None
+        lvl = p.breakout_level
+        if self.beyond(p.invalidation, ctx.price) > 0:
+            return None
+        poi = self.zone(lvl - d * 0.15 * a, lvl + d * 0.25 * a, "hikkake_level")
+        if self.too_far(ctx, poi, 1.5):
+            return None
+        ev = [self.ev("structure", "pat:hikkake", 0.45 + 0.5 * p.quality,
+                      f"Hikkake: false {'breakdown' if d > 0 else 'breakout'} of an inside bar reversed ({p.notes[0] if p.notes else ''})",
+                      features=("breakout",))]
+        for sw in ctx.liq.sweeps:
+            if sw.direction == d and sw.reclaimed and abs(sw.extreme - p.invalidation) <= 0.3 * a:
+                ev.append(self.ev("liquidity", "hik:sweep", 0.35, f"False break swept {sw.pool.label}", features=("sweep",)))
+                break
+        return self.make_setup(ctx, poi, p.invalidation, f"{'below' if d > 0 else 'above'} the false-break extreme",
+                               f"retest of the inside-bar {'high' if d > 0 else 'low'} {lvl:.8g} + 1m hold", ev, entry_style="level",
+                               target_hints=[TargetHint(p.target, "hikkake mother-bar projection", 0.45, "measured_move")] if p.target else [],
+                               stop_anchors=[(p.invalidation, "false-break extreme")], meta={"level": lvl})
+
+
 STRATEGY_CLASSES: dict[str, type[Strategy]] = {
     cls.name: cls
     for cls in (
         LiquiditySweepReclaim, StructureShiftRetrace, BreakoutRetest, TrendPullback, FVGContinuation,
         OrderFlowAbsorption, RangeReversal, CompressionBreakout, FlagContinuation, VWAPReclaim,
-        DemandSupplyReaction, PatternBreakout,
+        DemandSupplyReaction, PatternBreakout, HarmonicBat, HarmonicABCD, HarmonicGartley, HarmonicButterflyCrab,
+        HikkakeReversal,
     )
 }

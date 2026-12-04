@@ -13,7 +13,7 @@ import asyncio
 import logging
 import time
 from collections import defaultdict
-from typing import Callable
+from typing import Any, Callable
 
 from qse.analysis.regime import regime_fit
 from qse.config import AppConfig
@@ -21,6 +21,7 @@ from qse.core.context import AnalysisContext
 from qse.core.pipeline import PipelineResult, SignalPipeline
 from qse.learning.drift import DriftMonitor
 from qse.models import SignalState, TradePlan
+from qse.notify.strategy_record import is_proven
 from qse.notify.formatter import event_reply, signal_message, status_line
 from qse.notify.telegram import TelegramManager
 from qse.signals.lifecycle import SignalTracker
@@ -34,7 +35,8 @@ log = logging.getLogger(__name__)
 class SignalManager:
     def __init__(self, cfg: AppConfig, pipeline: SignalPipeline, portfolio: PortfolioManager, db: Database,
                  telegram: TelegramManager, micro_fn: Callable[[Signal], bool], drift: DriftMonitor | None = None,
-                 on_drift: Callable[[str], None] | None = None, shadow_fn: Callable[[], bool] | None = None) -> None:
+                 on_drift: Callable[[str], None] | None = None, shadow_fn: Callable[[], bool] | None = None,
+                 book_fn: Callable[[str], Any] | None = None) -> None:
         self.cfg = cfg
         self.pipeline = pipeline
         self.tracker = SignalTracker(cfg)
@@ -45,6 +47,7 @@ class SignalManager:
         self.drift = drift or DriftMonitor(cfg.learning.drift_delta, cfg.learning.drift_lambda, cfg.learning.min_samples)
         self.on_drift = on_drift
         self.shadow_fn = shadow_fn or (lambda: False)
+        self.book_fn = book_fn  # symbol -> live BookTicker (best bid / ask) or None
         self.pending: dict[tuple[str, str], Signal] = {}
         self.active: dict[str, Signal] = {}
         self.by_symbol: dict[str, set[str]] = defaultdict(set)
@@ -180,11 +183,20 @@ class SignalManager:
             await self._handle(sig, evs)
             return
         ev = self.tracker.publish(sig, now_ms, why)
+        if self.book_fn is not None:
+            try:
+                bt = self.book_fn(sig.symbol)
+            except Exception:
+                bt = None
+            # only a fresh top of book is shown (never a stale or invented quote)
+            if bt is not None and bt.bid > 0 and bt.ask >= bt.bid and abs(now_ms - bt.ts) <= 15_000:
+                sig.meta["book"] = {"bid": bt.bid, "ask": bt.ask, "spread_bps": (bt.ask - bt.bid) / bt.mid * 1e4, "ts": bt.ts}
         self.pending.pop((sig.symbol, sig.direction.value), None)
         self.active[sig.id] = sig
         self.portfolio.open(sig.id, sig.symbol, sig.d, p.risk.risk_multiplier, now_ms)
         self.pipeline.threshold.record_signal(now_ms)
-        if self.shadow_fn():
+        held = self.cfg.telegram.unproven_policy == "suppress" and not is_proven(p.setup.strategy)
+        if self.shadow_fn() or held:
             sig.meta["shadow"] = True  # tracked and stored for calibration, not sent
         else:
             msg_id = await self.tg.send(signal_message(sig))

@@ -118,9 +118,22 @@ class CalibratedModel:
     @classmethod
     def from_json(cls, s: str) -> "CalibratedModel":
         d = json.loads(s)
-        if d.get("features") and list(d["features"]) != list(FEATURE_NAMES):
-            raise ValueError("model feature set does not match this engine version")
-        return cls(d["version"], LogisticModel.from_dict(d["logistic"]), d["next_lift"], int(d["n_train"]), d.get("meta", {}))
+        lg = LogisticModel.from_dict(d["logistic"])
+        feats = list(d.get("features") or [])
+        if feats and feats != list(FEATURE_NAMES):
+            # a newer engine may only *add* features (e.g. a new strategy's one-hot column): those get weight 0 and
+            # the model keeps its trained behaviour for everything it was trained on. Anything else is refused.
+            missing = [f for f in feats if f not in FEATURE_NAMES]
+            if missing:
+                raise ValueError("model feature set does not match this engine version")
+            pos = {f: k for k, f in enumerate(feats)}
+            k_new = len(FEATURE_NAMES)
+            mu, sd, w = np.zeros(k_new), np.ones(k_new), np.zeros(k_new)
+            for j, f in enumerate(FEATURE_NAMES):
+                if f in pos:
+                    mu[j], sd[j], w[j] = lg.mu[pos[f]], lg.sd[pos[f]], lg.w[pos[f]]
+            lg.mu, lg.sd, lg.w = mu, sd, w
+        return cls(d["version"], lg, d["next_lift"], int(d["n_train"]), d.get("meta", {}))
 
 
 def train_model(records: list, version: str, l2: float = 3.0, prior_strength: float = 20.0) -> CalibratedModel:

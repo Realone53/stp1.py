@@ -160,6 +160,12 @@ DEFAULT_REGIME_FIT: dict[str, dict[str, float]] = {
     "vwap_reclaim": {"with_strong": 1.0, "with_weak": 1.05, "counter_strong": 0.25, "counter_weak": 0.8, "sideways": 1.05, "transitional": 1.0},
     "demand_supply_reaction": {"with_strong": 1.1, "with_weak": 1.05, "counter_strong": 0.25, "counter_weak": 0.75, "sideways": 1.0, "transitional": 0.85},
     "pattern_breakout": {"with_strong": 1.1, "with_weak": 1.05, "counter_strong": 0.3, "counter_weak": 0.8, "sideways": 0.95, "transitional": 1.0},
+    # reversal patterns: neutral fit, only strong opposing trends are discounted
+    "harmonic_bat": {"with_strong": 1.0, "with_weak": 1.0, "counter_strong": 0.5, "counter_weak": 0.9, "sideways": 1.1, "transitional": 1.0},
+    "harmonic_abcd": {"with_strong": 1.0, "with_weak": 1.0, "counter_strong": 0.5, "counter_weak": 0.9, "sideways": 1.1, "transitional": 1.0},
+    "harmonic_gartley": {"with_strong": 1.0, "with_weak": 1.0, "counter_strong": 0.5, "counter_weak": 0.9, "sideways": 1.1, "transitional": 1.0},
+    "harmonic_butterfly_crab": {"with_strong": 1.0, "with_weak": 1.0, "counter_strong": 0.5, "counter_weak": 0.9, "sideways": 1.1, "transitional": 1.0},
+    "hikkake": {"with_strong": 1.05, "with_weak": 1.0, "counter_strong": 0.5, "counter_weak": 0.9, "sideways": 1.05, "transitional": 1.0},
 }
 
 

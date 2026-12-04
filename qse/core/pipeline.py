@@ -64,7 +64,8 @@ class SignalPipeline:
         self.risk.model = model
 
     # ------------------------------------------------------------------
-    def evaluate(self, ctx: AnalysisContext, now_ms: int | None = None, score_floor: float | None = None) -> PipelineResult:
+    def evaluate(self, ctx: AnalysisContext, now_ms: int | None = None, score_floor: float | None = None,
+                 independent: bool = False) -> PipelineResult:
         res = PipelineResult(ctx)
         data_issues = self.gates.data(ctx, now_ms)
         if data_issues:
@@ -88,7 +89,8 @@ class SignalPipeline:
                 res.rejected.append((s.strategy, s.direction.value, f"score {out.score.total if out.score else 0:.1f} < floor {floor}"))
                 continue
             plans.append(out)
-        res.plans = self._resolve(plans, res)
+        # independent=True (research): keep every strategy's plan, no cross-strategy resolution
+        res.plans = sorted(plans, key=lambda x: -x.score.total) if independent else self._resolve(plans, res)
         return res
 
     def build_plan(self, ctx: AnalysisContext, setup: Setup, now_ms: int, extra_failures: list[str] | None = None,

@@ -53,7 +53,7 @@ class LiveApp:
         self.tg = TelegramManager(cfg.telegram)
         self.health = HealthMonitor(cfg.health)
         self.signals = SignalManager(cfg, self.pipeline, self.portfolio, self.db, self.tg, self._micro_ok, on_drift=self._on_drift,
-                                     shadow_fn=self._shadow)
+                                     shadow_fn=self._shadow, book_fn=self._book)
         self.swing = SwingEngine(cfg, self.rest, self.tg, self.db) if cfg.swing.enabled else None
         self.top: list[str] = []
         self.eval_q: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
@@ -138,6 +138,10 @@ class LiveApp:
         if sd is None or len(sd.series[Timeframe.M5]) < 40:
             return None
         return log_returns(sd.series[Timeframe.M5].view(self.cfg.portfolio.corr_window_bars + 1).c)
+
+    def _book(self, sym: str):
+        sd = self.md.symbols.get(sym)
+        return sd.book_ticker if sd is not None else None
 
     def _shadow(self) -> bool:
         mode = self.cfg.telegram.publish_mode

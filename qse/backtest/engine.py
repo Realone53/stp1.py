@@ -423,11 +423,12 @@ def simulate_symbol(job: dict[str, Any]) -> dict[str, Any]:
                         vt.on_structure(vs, ts, close5, _opposite_shift(ctx, vs.d), fit)
                 if day_active:
                     n_eval += 1
-                    res = pipe.evaluate(ctx, score_floor=floor)
+                    indep = cfg.backtest.independent_strategies
+                    res = pipe.evaluate(ctx, score_floor=floor, independent=indep)
                     for plan in res.plans:
                         plan.setup.meta["regime"] = ctx.regime.regime.value
                         plan.setup.meta["vol_regime"] = ctx.regime.vol_regime.value
-                        key = plan.direction.value
+                        key = f"{plan.setup.strategy}:{plan.direction.value}" if indep else plan.direction.value
                         cur = pending.get(key)
                         if cur is not None and cur.is_active:
                             if plan.score.total <= cur.plan.score.total:

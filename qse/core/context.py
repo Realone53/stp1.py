@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from qse.analysis.harmonics import HarmonicEngine, HarmonicPattern
 from qse.analysis.levels import LevelEngine, LevelMap
 from qse.analysis.liquidity import LiquidityEngine, LiquidityMap
 from qse.analysis.market_risk import EventCalendar, MarketRiskEngine, MarketRiskState
@@ -62,6 +63,7 @@ class AnalysisContext:
     live: bool = False
     data_issues: list[str] = field(default_factory=list)
     tags: set[str] = field(default_factory=set)  # e.g. {"mover"} for the 24h gainers / losers group
+    harmonics: list[HarmonicPattern] = field(default_factory=list)  # completed + confirmed XABCD / ABCD (5m and 15m)
 
     def pattern(self, name_prefix: str, direction: int, status: str = "confirmed", within: int = 3) -> Pattern | None:
         best = None
@@ -83,11 +85,13 @@ class ContextBuilder:
         self.volume = VolumeEngine(a)
         self.levels = LevelEngine(a)
         self.patterns = PatternEngine()
+        self.harmonics = HarmonicEngine()
         self.regime = RegimeEngine(a)
         self.mtf = MTFEngine()
         self.micro = MicroEngine(a)
         self.market_risk = MarketRiskEngine(cfg.market_risk, calendar)
         self._htf_cache: dict[tuple[str, str], tuple[int, StructureState]] = {}
+        self._harm_cache: dict[str, tuple[int, list[HarmonicPattern]]] = {}
 
     def _htf_structure(self, symbol: str, tf: Timeframe, view: BarView) -> StructureState:
         key = (symbol, tf.value)
@@ -98,6 +102,15 @@ class ContextBuilder:
         st = self.structure.analyze(view, internal=False, ext_len=3 if tf is H4 else 4)
         self._htf_cache[key] = (stamp, st)
         return st
+
+    def _harmonics(self, symbol: str, v5: BarView, v15: BarView) -> list[HarmonicPattern]:
+        out = self.harmonics.analyze(v5, "5m")
+        stamp = v15.base + len(v15)  # 15m patterns only change when a new 15m bar closes
+        hit = self._harm_cache.get(symbol)
+        if hit is None or hit[0] != stamp:
+            hit = (stamp, self.harmonics.analyze(v15, "15m"))
+            self._harm_cache[symbol] = hit
+        return out + hit[1]
 
     def build(self, sd: SymbolData, btc: SymbolData | None = None, eth: SymbolData | None = None,
               live_price: float | None = None, spread_bps: float | None = None, live: bool = False,
@@ -148,7 +161,7 @@ class ContextBuilder:
             s5=s5, s15=s15, s1h=s1h, s4h=s4h, liq=liq, flow=flow, vol=vol, levels=levels, patterns=patterns,
             regime=regime, mtf=mtf, risk=risk, book=book, flow_bars=flow_bars, price=price,
             spread_bps=float(spread_bps), atr5=v5.atr_last(), atr1=a1 if math.isfinite(a1) else v5.atr_last() / 2.2,
-            live=live,
+            live=live, harmonics=self._harmonics(sym, v5, v15),
         )
 
 

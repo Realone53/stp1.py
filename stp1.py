@@ -4,7 +4,7 @@
 
 GENERATED FILE — do not edit by hand. Source of truth: the ``qse/`` package.
 Rebuild with:  python tools/build_single_file.py
-Source digest: c8a727ac53030305
+Source digest: 07c11bae880c9504
 
 Usage:
   python stp1.py                       (interactive menu: Telegram setup, live engine, scan, backtest)
@@ -366,6 +366,11 @@ ALL_STRATEGIES = (
     "vwap_reclaim",
     "demand_supply_reaction",
     "pattern_breakout",
+    "harmonic_bat",
+    "harmonic_abcd",
+    "harmonic_gartley",
+    "harmonic_butterfly_crab",
+    "hikkake",
 )
 
 
@@ -594,6 +599,9 @@ class TelegramConfig(_Base):
     # always:          publish every tradable signal (EV gate only if a model is active)
     # shadow:          never publish, only track/store (paper mode)
     publish_mode: Literal["calibrated_only", "always", "shadow"] = "calibrated_only"
+    # 5m signals of strategies that did not pass the pre-registered backtest criteria
+    # (qse/notify/strategy_record.py): "mark" sends them with an UNPROVEN banner, "suppress" only tracks them
+    unproven_policy: Literal["mark", "suppress"] = "mark"
 
 
 @dataclass
@@ -647,6 +655,9 @@ class BacktestConfig(_Base):
     limit_trade_through_bps: float = 0.5
     market_slippage_bps: float = 2.0
     use_book_depth: bool = False
+    # research mode: every strategy keeps its own pending slot per direction instead of competing with the
+    # others for one slot (the best-scoring plan wins in live trading); used to test strategies separately
+    independent_strategies: bool = False
     output_dir: str = "reports"
     walk_forward: WalkForwardConfig = Field(default_factory=WalkForwardConfig)
 
@@ -2542,6 +2553,204 @@ def last_of(swings: list[Swing], kind: str, before_abs: int | None = None) -> Sw
         if s.kind == kind and (before_abs is None or s.confirmed_at <= before_abs):
             return s
     return None
+
+
+# ==================================================================================================
+# qse.analysis.harmonics
+# Harmonic pattern engine: XABCD (Gartley, Bat, Alternate Bat, Butterfly, Crab, Deep Crab) and AB=CD.
+# ==================================================================================================
+
+# name: (B as XA retracement range, C as AB retracement range, D as XA ratio (PRZ core), D tolerance (XA units),
+#        BC projection range (|CD| / |BC|))
+TEMPLATES: dict[str, tuple[tuple[float, float], tuple[float, float], float, float, tuple[float, float]]] = {
+    "gartley": ((0.58, 0.66), (0.382, 0.886), 0.786, 0.035, (1.13, 1.618)),
+    "bat": ((0.382, 0.50), (0.382, 0.886), 0.886, 0.035, (1.618, 2.618)),
+    "alt_bat": ((0.30, 0.382), (0.382, 0.886), 1.13, 0.045, (2.0, 3.618)),
+    "butterfly": ((0.75, 0.82), (0.382, 0.886), 1.27, 0.05, (1.618, 2.618)),
+    "crab": ((0.382, 0.618), (0.382, 0.886), 1.618, 0.06, (2.24, 3.618)),
+    "deep_crab": ((0.85, 0.92), (0.382, 0.886), 1.618, 0.06, (2.0, 3.618)),
+}
+ABCD_C = (0.382, 0.886)  # C as AB retracement
+ABCD_TOL = 0.10  # |CD| / |AB| within 1 +- 0.10
+ABCD_BC = (1.13, 2.618)
+
+HARMONIC_NAMES = tuple(TEMPLATES) + ("abcd",)
+
+
+@dataclass(slots=True)
+class HarmonicPattern:
+    name: str  # gartley | bat | alt_bat | butterfly | crab | deep_crab | abcd
+    direction: int  # +1 bullish (buy at D), -1 bearish (sell at D)
+    tf: str
+    points: dict[str, float]  # X (absent for abcd), A, B, C, D prices
+    idx: dict[str, int]  # absolute bar indices of the points (D = the extreme bar)
+    prz_low: float
+    prz_high: float
+    invalidation: float  # a close beyond this voids the pattern
+    targets: list[tuple[float, str]]  # (price, label): 0.382 AD, 0.618 AD, C
+    ratios: dict[str, float]
+    quality: float  # 0..1, closeness of the ratios to the template
+    confirm_idx: int  # absolute index of the bar that confirmed the reversal
+    notes: list[str] = field(default_factory=list)
+
+    @property
+    def d(self) -> float:
+        return self.points["D"]
+
+    def bars_since_confirm(self, now_idx: int) -> int:
+        return now_idx - self.confirm_idx
+
+
+def _closeness(v: float, lo: float, hi: float) -> float:
+    """1 in the middle of [lo, hi], 0.5 at the edges, falls to 0 one range-width outside."""
+    mid, half = (lo + hi) / 2, max((hi - lo) / 2, 1e-9)
+    return max(0.0, 1.0 - 0.5 * abs(v - mid) / half)
+
+
+class HarmonicEngine:
+    def __init__(self, swing_length: int = 3, min_prominence_atr: float = 1.5, min_xa_atr: float = 4.0,
+                 min_leg_atr: float = 1.0, max_span_bars: int = 180, confirm_atr: float = 0.35,
+                 max_confirm_wait: int = 6, fresh_bars: int = 3, overshoot: float = 0.05) -> None:
+        self.swing_length = swing_length
+        self.min_prominence_atr = min_prominence_atr
+        self.min_xa_atr = min_xa_atr
+        self.min_leg_atr = min_leg_atr
+        self.max_span_bars = max_span_bars
+        self.confirm_atr = confirm_atr
+        self.max_confirm_wait = max_confirm_wait
+        self.fresh_bars = fresh_bars
+        self.overshoot = overshoot  # how far (XA units) D may pierce the PRZ before the pattern is void
+
+    def analyze(self, view: BarView, tf: str = "5m", swings: list[Swing] | None = None) -> list[HarmonicPattern]:
+        n = len(view)
+        if n < 60:
+            return []
+        a = view.atr_last()
+        if not (math.isfinite(a) and a > 0):
+            return []
+        sw = swings if swings is not None else find_swings(view, self.swing_length, self.min_prominence_atr)
+        if len(sw) < 3:
+            return []
+        out: list[HarmonicPattern] = []
+        for d in (1, -1):
+            out.extend(self._scan(view, sw, d, a, tf))
+        return out
+
+    # ------------------------------------------------------------------ core
+    def _scan(self, view: BarView, sw: list[Swing], d: int, a: float, tf: str) -> list[HarmonicPattern]:
+        """Bullish (d=+1): C is a swing high, D the lowest low after C. Bearish mirrored."""
+        n, base = len(view), view.base
+        now = base + n - 1
+        h, l, c = view.h, view.l, view.c
+        c_kind = "H" if d > 0 else "L"
+        out: list[HarmonicPattern] = []
+        cands = [k for k in range(len(sw) - 1, max(-1, len(sw) - 4), -1) if sw[k].kind == c_kind][:2]
+        for k in cands:
+            C = sw[k]
+            if C.confirmed_at > now:
+                continue
+            j0 = C.idx - base + 1
+            if j0 >= n - 1 or j0 < 1:
+                continue
+            # C must still be the leg's extreme: no trade beyond C since (else the leg is not C -> D)
+            if (d > 0 and h[j0:].max() > C.price) or (d < 0 and l[j0:].min() < C.price):
+                continue
+            seg = l[j0:] if d > 0 else h[j0:]
+            dj = int(np.argmin(seg)) if d > 0 else int(np.argmax(seg))
+            dj += j0
+            D = float(l[dj] if d > 0 else h[dj])
+            # reversal confirmation after D: first close beyond the D bar's opposite extreme, >= confirm_atr from D
+            conf = -1
+            trig = h[dj] if d > 0 else l[dj]
+            for j in range(dj + 1, min(n, dj + 1 + self.max_confirm_wait)):
+                if (c[j] - trig) * d > 0 and (c[j] - D) * d >= self.confirm_atr * a:
+                    conf = j
+                    break
+            if conf < 0 or (n - 1 - conf) > self.fresh_bars:
+                continue
+            if k >= 2:
+                A, B = sw[k - 2], sw[k - 1]
+                out.extend(self._abcd(A, B, C, D, dj, conf, d, a, tf, base))
+            if k >= 3:
+                X, A, B = sw[k - 3], sw[k - 2], sw[k - 1]
+                if (C.idx - X.idx) + (dj + base - C.idx) <= self.max_span_bars:
+                    out.extend(self._xabcd(X, A, B, C, D, dj, conf, d, a, tf, base))
+        return out
+
+    def _xabcd(self, X: Swing, A: Swing, B: Swing, C: Swing, D: float, dj: int, conf: int, d: int, a: float, tf: str,
+               base: int) -> list[HarmonicPattern]:
+        xa = (A.price - X.price) * d
+        ab = (A.price - B.price) * d
+        bc = (C.price - B.price) * d
+        cd = (C.price - D) * d
+        if xa < self.min_xa_atr * a or min(ab, bc, cd) < self.min_leg_atr * a:
+            return []
+        rb, rc = ab / xa, bc / ab
+        rd = (A.price - D) * d / xa  # D as XA retracement / extension
+        proj = cd / bc
+        out = []
+        for name, (b_rng, c_rng, d_core, d_tol, p_rng) in TEMPLATES.items():
+            if not (b_rng[0] - 0.02 <= rb <= b_rng[1] + 0.02 and c_rng[0] - 0.02 <= rc <= c_rng[1] + 0.02):
+                continue
+            # D must have reached the PRZ (at least d_core - d_tol) and not pierced it by more than the overshoot
+            if not (d_core - d_tol <= rd <= d_core + d_tol + self.overshoot):
+                continue
+            if not (p_rng[0] - 0.1 <= proj <= p_rng[1] + 0.25):
+                continue
+            # X must hold for the retracement patterns (D beyond X = a different pattern)
+            if d_core < 1.0 and (D - X.price) * d <= 0:
+                continue
+            core = A.price - d * d_core * xa
+            p1, p2 = core - d * d_tol * xa, core + d * d_tol * xa
+            prz_low, prz_high = min(p1, p2), max(p1, p2)
+            # PRZ confluence: the AB=CD completion if it lies within 1 ATR of the XA level
+            abcd_lvl = C.price - d * ab
+            if abs(abcd_lvl - core) <= a:
+                prz_low, prz_high = min(prz_low, abcd_lvl), max(prz_high, abcd_lvl)
+            inval = A.price - d * (d_core + d_tol + self.overshoot) * xa
+            if d_core < 1.0:
+                inval = X.price if (X.price - inval) * d > 0 else inval
+            q = 0.3 * _closeness(rb, *b_rng) + 0.2 * _closeness(rc, *c_rng) + 0.3 * _closeness(rd, d_core - d_tol, d_core + d_tol) \
+                + 0.2 * _closeness(proj, *p_rng)
+            ad = (A.price - D) * d
+            out.append(HarmonicPattern(
+                name, d, tf, {"X": X.price, "A": A.price, "B": B.price, "C": C.price, "D": D},
+                {"X": X.idx, "A": A.idx, "B": B.idx, "C": C.idx, "D": base + dj}, prz_low, prz_high, float(inval),
+                [(D + d * 0.382 * ad, "0.382 AD"), (D + d * 0.618 * ad, "0.618 AD"), (C.price, "point C")],
+                {"B_XA": rb, "C_AB": rc, "D_XA": rd, "BC_proj": proj}, float(min(1.0, q)), base + conf,
+                [f"B {rb:.3f} XA, C {rc:.3f} AB, D {rd:.3f} XA, BC proj {proj:.2f}"]))
+        return out
+
+    def _abcd(self, A: Swing, B: Swing, C: Swing, D: float, dj: int, conf: int, d: int, a: float, tf: str,
+              base: int) -> list[HarmonicPattern]:
+        ab = (A.price - B.price) * d
+        bc = (C.price - B.price) * d
+        cd = (C.price - D) * d
+        if ab < 2.0 * self.min_leg_atr * a or min(bc, cd) < self.min_leg_atr * a:
+            return []
+        rc, rcd, proj = bc / ab, cd / ab, cd / bc
+        if not (ABCD_C[0] - 0.02 <= rc <= ABCD_C[1] + 0.02):
+            return []
+        if not (1.0 - ABCD_TOL <= rcd <= 1.0 + ABCD_TOL + self.overshoot):
+            return []
+        if not (ABCD_BC[0] - 0.1 <= proj <= ABCD_BC[1] + 0.25):
+            return []
+        # time symmetry: CD leg lasts 0.5 .. 2x the AB leg
+        t_ab = max(1, B.idx - A.idx)
+        t_cd = max(1, base + dj - C.idx)
+        if not (0.5 <= t_cd / t_ab <= 2.0):
+            return []
+        core = C.price - d * ab
+        p1, p2 = core - d * ABCD_TOL * ab, core + d * ABCD_TOL * ab
+        inval = C.price - d * (1.0 + ABCD_TOL + self.overshoot) * ab
+        q = 0.4 * _closeness(rcd, 1.0 - ABCD_TOL, 1.0 + ABCD_TOL) + 0.3 * _closeness(rc, *ABCD_C) + 0.3 * _closeness(t_cd / t_ab, 0.5, 1.5)
+        ad = (A.price - D) * d
+        return [HarmonicPattern(
+            "abcd", d, tf, {"A": A.price, "B": B.price, "C": C.price, "D": D},
+            {"A": A.idx, "B": B.idx, "C": C.idx, "D": base + dj}, min(p1, p2), max(p1, p2), float(inval),
+            [(D + d * 0.382 * ad, "0.382 AD"), (D + d * 0.618 * ad, "0.618 AD"), (C.price, "point C")],
+            {"C_AB": rc, "CD_AB": rcd, "BC_proj": proj, "time_CD_AB": t_cd / t_ab}, float(min(1.0, q)), base + conf,
+            [f"C {rc:.3f} AB, CD {rcd:.2f} AB, BC proj {proj:.2f}, time {t_cd / t_ab:.2f}"])]
 
 
 # ==================================================================================================
@@ -5240,6 +5449,45 @@ class PatternEngine:
         out.extend(self._squeeze(view, a))
         out.extend(self._structure_derived(st))
         out.extend(self._trendline(view, st, a))
+        out.extend(self._hikkake(view, a))
+        return out
+
+    # ------------------------------------------------------------------ hikkake (inside bar false breakout)
+    def _hikkake(self, view: BarView, a: float, max_wait: int = 3, fresh: int = 2) -> list[Pattern]:
+        """Inside bar (k) of a mother bar (k-1), a false breakout bar (k+1) that breaks the inside bar on one
+        side only, then a close back beyond the inside bar's *opposite* extreme within ``max_wait`` bars.
+
+        Bullish: the false break goes down (lower high and lower low than the inside bar) and a later close
+        rises above the inside bar's high. Only fully closed bars are used; the pattern is reported while the
+        confirming close is at most ``fresh`` bars old.
+        """
+        n = len(view)
+        base = view.base
+        h, l, c = view.h, view.l, view.c
+        out: list[Pattern] = []
+        for k in range(max(1, n - 2 - max_wait - fresh), n - 2):
+            if not (h[k] < h[k - 1] and l[k] > l[k - 1]):
+                continue  # k is not an inside bar
+            mother = h[k - 1] - l[k - 1]
+            if mother < 0.6 * a or (h[k] - l[k]) < 0.15 * a:
+                continue
+            f = k + 1
+            for d in (1, -1):
+                false_break = (h[f] < h[k] and l[f] < l[k]) if d > 0 else (l[f] > l[k] and h[f] > h[k])
+                if not false_break:
+                    continue
+                trig = h[k] if d > 0 else l[k]
+                for j in range(f + 1, min(n, f + 1 + max_wait)):
+                    if (c[j] - trig) * d > 0:
+                        if n - 1 - j > fresh:
+                            break
+                        ext = float(l[f:j + 1].min()) if d > 0 else float(h[f:j + 1].max())
+                        depth = (l[k] - ext) / a if d > 0 else (ext - h[k]) / a
+                        q = 0.45 * _break_quality(view, j, d) + 0.3 * clamp(depth / 0.8, 0, 1) + 0.25 * clamp(mother / (2 * a), 0, 1)
+                        name = ("bull_" if d > 0 else "bear_") + "hikkake"
+                        out.append(Pattern(name, d, "confirmed", base + k - 1, base + j, float(trig), ext, float(trig + d * mother), q,
+                                           base + j, [f"inside bar {base + k}, false break {depth:.2f} ATR, confirmed after {j - f} bar(s)"]))
+                        break
         return out
 
     # ------------------------------------------------------------------ flags / pennants
@@ -5780,6 +6028,12 @@ DEFAULT_REGIME_FIT: dict[str, dict[str, float]] = {
     "vwap_reclaim": {"with_strong": 1.0, "with_weak": 1.05, "counter_strong": 0.25, "counter_weak": 0.8, "sideways": 1.05, "transitional": 1.0},
     "demand_supply_reaction": {"with_strong": 1.1, "with_weak": 1.05, "counter_strong": 0.25, "counter_weak": 0.75, "sideways": 1.0, "transitional": 0.85},
     "pattern_breakout": {"with_strong": 1.1, "with_weak": 1.05, "counter_strong": 0.3, "counter_weak": 0.8, "sideways": 0.95, "transitional": 1.0},
+    # reversal patterns: neutral fit, only strong opposing trends are discounted
+    "harmonic_bat": {"with_strong": 1.0, "with_weak": 1.0, "counter_strong": 0.5, "counter_weak": 0.9, "sideways": 1.1, "transitional": 1.0},
+    "harmonic_abcd": {"with_strong": 1.0, "with_weak": 1.0, "counter_strong": 0.5, "counter_weak": 0.9, "sideways": 1.1, "transitional": 1.0},
+    "harmonic_gartley": {"with_strong": 1.0, "with_weak": 1.0, "counter_strong": 0.5, "counter_weak": 0.9, "sideways": 1.1, "transitional": 1.0},
+    "harmonic_butterfly_crab": {"with_strong": 1.0, "with_weak": 1.0, "counter_strong": 0.5, "counter_weak": 0.9, "sideways": 1.1, "transitional": 1.0},
+    "hikkake": {"with_strong": 1.05, "with_weak": 1.0, "counter_strong": 0.5, "counter_weak": 0.9, "sideways": 1.05, "transitional": 1.0},
 }
 
 
@@ -6467,6 +6721,7 @@ class AnalysisContext:
     live: bool = False
     data_issues: list[str] = field(default_factory=list)
     tags: set[str] = field(default_factory=set)  # e.g. {"mover"} for the 24h gainers / losers group
+    harmonics: list[HarmonicPattern] = field(default_factory=list)  # completed + confirmed XABCD / ABCD (5m and 15m)
 
     def pattern(self, name_prefix: str, direction: int, status: str = "confirmed", within: int = 3) -> Pattern | None:
         best = None
@@ -6488,11 +6743,13 @@ class ContextBuilder:
         self.volume = VolumeEngine(a)
         self.levels = LevelEngine(a)
         self.patterns = PatternEngine()
+        self.harmonics = HarmonicEngine()
         self.regime = RegimeEngine(a)
         self.mtf = MTFEngine()
         self.micro = MicroEngine(a)
         self.market_risk = MarketRiskEngine(cfg.market_risk, calendar)
         self._htf_cache: dict[tuple[str, str], tuple[int, StructureState]] = {}
+        self._harm_cache: dict[str, tuple[int, list[HarmonicPattern]]] = {}
 
     def _htf_structure(self, symbol: str, tf: Timeframe, view: BarView) -> StructureState:
         key = (symbol, tf.value)
@@ -6503,6 +6760,15 @@ class ContextBuilder:
         st = self.structure.analyze(view, internal=False, ext_len=3 if tf is H4 else 4)
         self._htf_cache[key] = (stamp, st)
         return st
+
+    def _harmonics(self, symbol: str, v5: BarView, v15: BarView) -> list[HarmonicPattern]:
+        out = self.harmonics.analyze(v5, "5m")
+        stamp = v15.base + len(v15)  # 15m patterns only change when a new 15m bar closes
+        hit = self._harm_cache.get(symbol)
+        if hit is None or hit[0] != stamp:
+            hit = (stamp, self.harmonics.analyze(v15, "15m"))
+            self._harm_cache[symbol] = hit
+        return out + hit[1]
 
     def build(self, sd: SymbolData, btc: SymbolData | None = None, eth: SymbolData | None = None,
               live_price: float | None = None, spread_bps: float | None = None, live: bool = False,
@@ -6553,7 +6819,7 @@ class ContextBuilder:
             s5=s5, s15=s15, s1h=s1h, s4h=s4h, liq=liq, flow=flow, vol=vol, levels=levels, patterns=patterns,
             regime=regime, mtf=mtf, risk=risk, book=book, flow_bars=flow_bars, price=price,
             spread_bps=float(spread_bps), atr5=v5.atr_last(), atr1=a1 if math.isfinite(a1) else v5.atr_last() / 2.2,
-            live=live,
+            live=live, harmonics=self._harmonics(sym, v5, v15),
         )
 
 
@@ -7791,6 +8057,8 @@ class LiquiditySweepReclaim(Strategy):
         counter_strong = ctx.regime.regime.is_strong_trend and ctx.regime.regime.trend_sign == -d
         failed_x = rng is not None and abs(pool.price - (rng.low if d > 0 else rng.high)) <= 0.4 * a
         label = ("FAILED BREAKDOWN + RECLAIM" if d > 0 else "FAILED BREAKOUT + REJECTION") if failed_x else self.label
+        if shift is not None:
+            label += " + MSS" if shift.mss else " + CHOCH"
         return self.make_setup(
             ctx, poi, sw.extreme, f"{'below' if d > 0 else 'above'} sweep {'low' if d > 0 else 'high'}",
             f"1m {'bullish' if d > 0 else 'bearish'} reclaim/hold of {level:.8g}", ev, label=label, entry_style="level",
@@ -7946,9 +8214,11 @@ class BreakoutRetest(Strategy):
                 ev.append(self.ev("liquidity", "liq:run", 0.25, f"Broke through {p.label} (stops run, acceptance beyond)", features=("sweep",)))
                 break
         retest_ext = recent_ext
+        flow_ok = ev_.delta_ratio * d >= 0.1 or ctx.flow.aggressive == d
         return self.make_setup(
             ctx, poi, level - d * 0.35 * a, f"5m close back {'below' if d > 0 else 'above'} broken level {level:.8g}",
             f"hold of {level:.8g} + 1m {'rejection' if d > 0 else 'rejection'}", ev, entry_style="level",
+            label=self.label + (" + ORDER FLOW" if flow_ok else ""),
             stop_anchors=[(min(retest_ext, level) if d > 0 else max(retest_ext, level), "retest extreme"), (ev_.origin_price, "breakout origin")],
             meta={"level": level},
         )
@@ -8412,12 +8682,125 @@ class PatternBreakout(Strategy):
                                stop_anchors=[(inv, "pattern invalidation")], meta={"level": lvl})
 
 
+# ---------------------------------------------------------------------------
+# 13. Harmonic PRZ reversal (Bat / ABCD / Gartley / Butterfly / Crab), one strategy per family
+# ---------------------------------------------------------------------------
+class HarmonicPRZ(Strategy):
+    """Completed harmonic pattern whose D point traded into the PRZ and a closed bar already confirmed the
+    reversal. The pattern alone is never enough: the entry needs a pullback towards D, a 1m confirmation
+    (REQUIRED) and the usual score / cost / R:R gates. Stop behind D (the reversal fails if D breaks)."""
+    name = "harmonic"
+    patterns: tuple[str, ...] = ()
+    long_label = "HARMONIC PRZ REVERSAL"
+    short_label = "HARMONIC PRZ REVERSAL"
+    default_confirmation = ConfirmationPolicy.REQUIRED
+    reversal = True
+    default_expiry_bars = 6
+
+    def detect(self, ctx: AnalysisContext) -> Setup | None:
+        d, a = self.d, ctx.atr5
+        best = None
+        for p in ctx.harmonics:
+            if p.direction != d or p.name not in self.patterns:
+                continue
+            key = (p.quality + (0.05 if p.tf == "15m" else 0.0))
+            if best is None or key > best[0]:
+                best = (key, p)
+        if best is None or best[1].quality < 0.35:
+            return None
+        p = best[1]
+        D = p.d
+        if self.beyond(D, ctx.price) > 0:  # price back beyond D: the reversal already failed
+            return None
+        poi = self.zone(D + d * 0.12 * a, D + d * 0.55 * a, "harmonic_prz")
+        if self.too_far(ctx, poi, 1.6):
+            return None
+        tag = p.name.replace("_", " ").upper()
+        ev = [self.ev("structure", f"harm:{p.name}", 0.45 + 0.5 * p.quality,
+                      f"{'Bullish' if d > 0 else 'Bearish'} {tag} ({p.tf}) completed in PRZ {p.prz_low:.8g}–{p.prz_high:.8g}: "
+                      f"{p.notes[0] if p.notes else ''}", features=("harmonic",)),
+              self.ev("structure", "harm:reversal_close", 0.25, f"Closed-bar reversal confirmed off D {D:.8g}", features=("harmonic",))]
+        # liquidity taken at D (stops beyond a pool) makes the PRZ reversal more credible
+        for sw in ctx.liq.sweeps:
+            if sw.direction == d and sw.reclaimed and abs(sw.extreme - D) <= 0.3 * a:
+                ev.append(self.ev("liquidity", "harm:sweep_at_d", 0.45, f"D swept {sw.pool.label} and reclaimed", features=("sweep",)))
+                break
+        if ctx.flow.cvd_divergence == d:
+            ev.append(self.ev("order_flow", "harm:cvd_div", 0.2 + 0.3 * ctx.flow.cvd_divergence_strength, "CVD divergence into D",
+                              features=("cvd",)))
+        hints = [TargetHint(t, f"harmonic {lbl}", 0.55 if k == 0 else 0.45, "measured_move") for k, (t, lbl) in enumerate(p.targets)]
+        anchors = [(D, "D point")]
+        far = p.prz_low if d > 0 else p.prz_high
+        anchors.append((far, "PRZ far edge"))
+        return self.make_setup(
+            ctx, poi, D, f"{'below' if d > 0 else 'above'} D {D:.8g} (pattern void beyond {p.invalidation:.8g})",
+            f"pullback towards D + 1m {'bullish' if d > 0 else 'bearish'} confirmation", ev,
+            label=f"HARMONIC {tag} {p.tf} PRZ", entry_style="ce", stop_anchors=anchors, target_hints=hints,
+            meta={"pattern": p.name, "pattern_tf": p.tf, "prz": (p.prz_low, p.prz_high), "points": dict(p.points)},
+        )
+
+
+class HarmonicBat(HarmonicPRZ):
+    name = "harmonic_bat"
+    patterns = ("bat", "alt_bat")
+
+
+class HarmonicABCD(HarmonicPRZ):
+    name = "harmonic_abcd"
+    patterns = ("abcd",)
+
+
+class HarmonicGartley(HarmonicPRZ):
+    name = "harmonic_gartley"
+    patterns = ("gartley",)
+
+
+class HarmonicButterflyCrab(HarmonicPRZ):
+    name = "harmonic_butterfly_crab"
+    patterns = ("butterfly", "crab", "deep_crab")
+
+
+# ---------------------------------------------------------------------------
+# 14. Hikkake: inside bar, false breakout, close back through the opposite side
+# ---------------------------------------------------------------------------
+class HikkakeReversal(Strategy):
+    name = "hikkake"
+    long_label = "HIKKAKE (FAILED INSIDE-BAR BREAKDOWN)"
+    short_label = "HIKKAKE (FAILED INSIDE-BAR BREAKOUT)"
+    reversal = True
+    default_expiry_bars = 4
+
+    def detect(self, ctx: AnalysisContext) -> Setup | None:
+        d, a = self.d, ctx.atr5
+        p = ctx.pattern("bull_hikkake" if d > 0 else "bear_hikkake", d, within=2)
+        if p is None or p.quality < 0.35:
+            return None
+        lvl = p.breakout_level
+        if self.beyond(p.invalidation, ctx.price) > 0:
+            return None
+        poi = self.zone(lvl - d * 0.15 * a, lvl + d * 0.25 * a, "hikkake_level")
+        if self.too_far(ctx, poi, 1.5):
+            return None
+        ev = [self.ev("structure", "pat:hikkake", 0.45 + 0.5 * p.quality,
+                      f"Hikkake: false {'breakdown' if d > 0 else 'breakout'} of an inside bar reversed ({p.notes[0] if p.notes else ''})",
+                      features=("breakout",))]
+        for sw in ctx.liq.sweeps:
+            if sw.direction == d and sw.reclaimed and abs(sw.extreme - p.invalidation) <= 0.3 * a:
+                ev.append(self.ev("liquidity", "hik:sweep", 0.35, f"False break swept {sw.pool.label}", features=("sweep",)))
+                break
+        return self.make_setup(ctx, poi, p.invalidation, f"{'below' if d > 0 else 'above'} the false-break extreme",
+                               f"retest of the inside-bar {'high' if d > 0 else 'low'} {lvl:.8g} + 1m hold", ev, entry_style="level",
+                               target_hints=[TargetHint(p.target, "hikkake mother-bar projection", 0.45, "measured_move")] if p.target else [],
+                               stop_anchors=[(p.invalidation, "false-break extreme")], meta={"level": lvl})
+
+
 STRATEGY_CLASSES: dict[str, type[Strategy]] = {
     cls.name: cls
     for cls in (
         LiquiditySweepReclaim, StructureShiftRetrace, BreakoutRetest, TrendPullback, FVGContinuation,
         OrderFlowAbsorption, RangeReversal, CompressionBreakout, FlagContinuation, VWAPReclaim,
-        DemandSupplyReaction, PatternBreakout,
+        DemandSupplyReaction, PatternBreakout, HarmonicBat, HarmonicABCD, HarmonicGartley, HarmonicButterflyCrab,
+        HikkakeReversal,
     )
 }
 
@@ -8520,7 +8903,8 @@ class SignalPipeline:
         self.risk.model = model
 
     # ------------------------------------------------------------------
-    def evaluate(self, ctx: AnalysisContext, now_ms: int | None = None, score_floor: float | None = None) -> PipelineResult:
+    def evaluate(self, ctx: AnalysisContext, now_ms: int | None = None, score_floor: float | None = None,
+                 independent: bool = False) -> PipelineResult:
         res = PipelineResult(ctx)
         data_issues = self.gates.data(ctx, now_ms)
         if data_issues:
@@ -8544,7 +8928,8 @@ class SignalPipeline:
                 res.rejected.append((s.strategy, s.direction.value, f"score {out.score.total if out.score else 0:.1f} < floor {floor}"))
                 continue
             plans.append(out)
-        res.plans = self._resolve(plans, res)
+        # independent=True (research): keep every strategy's plan, no cross-strategy resolution
+        res.plans = sorted(plans, key=lambda x: -x.score.total) if independent else self._resolve(plans, res)
         return res
 
     def build_plan(self, ctx: AnalysisContext, setup: Setup, now_ms: int, extra_failures: list[str] | None = None,
@@ -9646,11 +10031,12 @@ def simulate_symbol(job: dict[str, Any]) -> dict[str, Any]:
                         vt.on_structure(vs, ts, close5, _opposite_shift(ctx, vs.d), fit)
                 if day_active:
                     n_eval += 1
-                    res = pipe.evaluate(ctx, score_floor=floor)
+                    indep = cfg.backtest.independent_strategies
+                    res = pipe.evaluate(ctx, score_floor=floor, independent=indep)
                     for plan in res.plans:
                         plan.setup.meta["regime"] = ctx.regime.regime.value
                         plan.setup.meta["vol_regime"] = ctx.regime.vol_regime.value
-                        key = plan.direction.value
+                        key = f"{plan.setup.strategy}:{plan.direction.value}" if indep else plan.direction.value
                         cur = pending.get(key)
                         if cur is not None and cur.is_active:
                             if plan.score.total <= cur.plan.score.total:
@@ -9957,9 +10343,22 @@ class CalibratedModel:
     @classmethod
     def from_json(cls, s: str) -> "CalibratedModel":
         d = json.loads(s)
-        if d.get("features") and list(d["features"]) != list(FEATURE_NAMES):
-            raise ValueError("model feature set does not match this engine version")
-        return cls(d["version"], LogisticModel.from_dict(d["logistic"]), d["next_lift"], int(d["n_train"]), d.get("meta", {}))
+        lg = LogisticModel.from_dict(d["logistic"])
+        feats = list(d.get("features") or [])
+        if feats and feats != list(FEATURE_NAMES):
+            # a newer engine may only *add* features (e.g. a new strategy's one-hot column): those get weight 0 and
+            # the model keeps its trained behaviour for everything it was trained on. Anything else is refused.
+            missing = [f for f in feats if f not in FEATURE_NAMES]
+            if missing:
+                raise ValueError("model feature set does not match this engine version")
+            pos = {f: k for k, f in enumerate(feats)}
+            k_new = len(FEATURE_NAMES)
+            mu, sd, w = np.zeros(k_new), np.ones(k_new), np.zeros(k_new)
+            for j, f in enumerate(FEATURE_NAMES):
+                if f in pos:
+                    mu[j], sd[j], w[j] = lg.mu[pos[f]], lg.sd[pos[f]], lg.w[pos[f]]
+            lg.mu, lg.sd, lg.w = mu, sd, w
+        return cls(d["version"], lg, d["next_lift"], int(d["n_train"]), d.get("meta", {}))
 
 
 def train_model(records: list, version: str, l2: float = 3.0, prior_strength: float = 20.0) -> CalibratedModel:
@@ -12121,6 +12520,35 @@ class DriftMonitor:
 
 
 # ==================================================================================================
+# qse.notify.strategy_record
+# Measured record of every 5m strategy, each tested alone on Binance archive data.
+# ==================================================================================================
+
+STUDY_PERIOD = ""
+STRATEGY_RECORD: dict[str, dict[str, Any]] = {}
+
+
+def strategy_record(strategy: str) -> dict[str, Any] | None:
+    return STRATEGY_RECORD.get(strategy)
+
+
+def is_proven(strategy: str) -> bool:
+    rec = STRATEGY_RECORD.get(strategy)
+    return bool(rec and rec.get("proven"))
+
+
+def record_line(strategy: str) -> str:
+    rec = STRATEGY_RECORD.get(strategy)
+    if not rec:
+        return "Backtest record: none yet for this strategy — unproven"
+    ci = rec.get("ci") or [None, None]
+    ci_txt = f" [{ci[0]:+.2f}, {ci[1]:+.2f}]" if ci[0] is not None else ""
+    verdict = "PROVEN" if rec.get("proven") else "NOT PROVEN"
+    return (f"Backtest record ({STUDY_PERIOD}, tested alone, fees incl.): {rec['n']} trades · win {rec['win'] * 100:.0f}% · "
+            f"avg {rec['avg_r']:+.2f}R{ci_txt} → {verdict}")
+
+
+# ==================================================================================================
 # qse.notify.formatter
 # Telegram message formatting (HTML parse mode).
 # ==================================================================================================
@@ -12174,6 +12602,10 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
     if status_line:
         lines += [f"<b>STATUS: {esc(status_line)}</b>", ""]
     lines += [f"<b>{head}</b>"]
+    rec = strategy_record(s.strategy)
+    if not is_proven(s.strategy):
+        why = f"backtest avg {rec['avg_r']:+.2f}R per trade" if rec else "no backtest record yet"
+        lines.append(f"⚠️ <b>UNPROVEN STRATEGY</b> ({why}) — observation only, not a trade candidate")
     if r.calibration_n > 0:
         if r.expected_value_r < 0:
             lines.append(f"⚠️ <b>NEGATIVE EXPECTED VALUE ({r.expected_value_r:+.2f}R)</b> — observation only, not a trade candidate")
@@ -12185,6 +12617,7 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
     lines.append(f"Market Regime: {esc(p.regime_label)}")
     label = s.label + (" + " + s.meta["also"][0] if s.meta.get("also") else "")
     lines.append(f"Strategy: {esc(label)}")
+    lines.append(esc(record_line(s.strategy)))
     if s.meta.get("mover"):
         lines.append(f"⚡ TOP MOVER: 24h {float(s.meta.get('mover_chg', 0.0)):+.1f}% — high volatility, reduce position size")
     lines.append("")
@@ -12199,6 +12632,9 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
     lines.append(f"Entry Zone: {px(sig, e.zone_low)} – {px(sig, e.zone_high)}")
     if e.alternative is not None:
         lines.append(f"Alternative Entry: {px(sig, e.alternative)}")
+    bk = sig.meta.get("book")
+    if bk:
+        lines.append(f"Book at publication: bid {px(sig, bk['bid'])} / ask {px(sig, bk['ask'])} · spread {bk['spread_bps']:.1f} bps")
     lines.append(f"Execution: {e.execution.value}")
     trig = e.trigger
     if s.confirmation is ConfirmationPolicy.REQUIRED:
@@ -12513,7 +12949,8 @@ class Database:
 class SignalManager:
     def __init__(self, cfg: AppConfig, pipeline: SignalPipeline, portfolio: PortfolioManager, db: Database,
                  telegram: TelegramManager, micro_fn: Callable[[Signal], bool], drift: DriftMonitor | None = None,
-                 on_drift: Callable[[str], None] | None = None, shadow_fn: Callable[[], bool] | None = None) -> None:
+                 on_drift: Callable[[str], None] | None = None, shadow_fn: Callable[[], bool] | None = None,
+                 book_fn: Callable[[str], Any] | None = None) -> None:
         self.cfg = cfg
         self.pipeline = pipeline
         self.tracker = SignalTracker(cfg)
@@ -12524,6 +12961,7 @@ class SignalManager:
         self.drift = drift or DriftMonitor(cfg.learning.drift_delta, cfg.learning.drift_lambda, cfg.learning.min_samples)
         self.on_drift = on_drift
         self.shadow_fn = shadow_fn or (lambda: False)
+        self.book_fn = book_fn  # symbol -> live BookTicker (best bid / ask) or None
         self.pending: dict[tuple[str, str], Signal] = {}
         self.active: dict[str, Signal] = {}
         self.by_symbol: dict[str, set[str]] = defaultdict(set)
@@ -12659,11 +13097,20 @@ class SignalManager:
             await self._handle(sig, evs)
             return
         ev = self.tracker.publish(sig, now_ms, why)
+        if self.book_fn is not None:
+            try:
+                bt = self.book_fn(sig.symbol)
+            except Exception:
+                bt = None
+            # only a fresh top of book is shown (never a stale or invented quote)
+            if bt is not None and bt.bid > 0 and bt.ask >= bt.bid and abs(now_ms - bt.ts) <= 15_000:
+                sig.meta["book"] = {"bid": bt.bid, "ask": bt.ask, "spread_bps": (bt.ask - bt.bid) / bt.mid * 1e4, "ts": bt.ts}
         self.pending.pop((sig.symbol, sig.direction.value), None)
         self.active[sig.id] = sig
         self.portfolio.open(sig.id, sig.symbol, sig.d, p.risk.risk_multiplier, now_ms)
         self.pipeline.threshold.record_signal(now_ms)
-        if self.shadow_fn():
+        held = self.cfg.telegram.unproven_policy == "suppress" and not is_proven(p.setup.strategy)
+        if self.shadow_fn() or held:
             sig.meta["shadow"] = True  # tracked and stored for calibration, not sent
         else:
             msg_id = await self.tg.send(signal_message(sig))
@@ -13277,7 +13724,7 @@ class LiveApp:
         self.tg = TelegramManager(cfg.telegram)
         self.health = HealthMonitor(cfg.health)
         self.signals = SignalManager(cfg, self.pipeline, self.portfolio, self.db, self.tg, self._micro_ok, on_drift=self._on_drift,
-                                     shadow_fn=self._shadow)
+                                     shadow_fn=self._shadow, book_fn=self._book)
         self.swing = SwingEngine(cfg, self.rest, self.tg, self.db) if cfg.swing.enabled else None
         self.top: list[str] = []
         self.eval_q: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
@@ -13362,6 +13809,10 @@ class LiveApp:
         if sd is None or len(sd.series[Timeframe.M5]) < 40:
             return None
         return log_returns(sd.series[Timeframe.M5].view(self.cfg.portfolio.corr_window_bars + 1).c)
+
+    def _book(self, sym: str):
+        sd = self.md.symbols.get(sym)
+        return sd.book_ticker if sd is not None else None
 
     def _shadow(self) -> bool:
         mode = self.cfg.telegram.publish_mode

@@ -153,6 +153,11 @@ strategies:
     - vwap_reclaim
     - demand_supply_reaction
     - pattern_breakout
+    - harmonic_bat
+    - harmonic_abcd
+    - harmonic_gartley
+    - harmonic_butterfly_crab
+    - hikkake
     score_offset: 0.0
   short:
     enabled:
@@ -168,6 +173,11 @@ strategies:
     - vwap_reclaim
     - demand_supply_reaction
     - pattern_breakout
+    - harmonic_bat
+    - harmonic_abcd
+    - harmonic_gartley
+    - harmonic_butterfly_crab
+    - hikkake
     score_offset: 0.0
   expiry_bars: {}
   confirmation_override: {}
@@ -331,6 +341,10 @@ telegram:
   max_attempts: 6
   dry_run: false
   publish_mode: calibrated_only
+  # unproven_policy: what to do with a strategy that has not passed the pre-registered backtest test
+  # (qse/notify/strategy_record.py). mark = send with an "UNPROVEN STRATEGY" banner (default),
+  # suppress = track and store it, but do not send it to Telegram.
+  unproven_policy: mark
 database:
   path: data/qse.sqlite3
 health:
@@ -363,6 +377,9 @@ backtest:
   limit_trade_through_bps: 0.5
   market_slippage_bps: 2.0
   use_book_depth: false
+  # independent_strategies: test every strategy on its own (one pending slot per strategy+direction,
+  # no cross-strategy conflict resolution). Used by tools/strategy_study.py.
+  independent_strategies: false
   output_dir: reports
   walk_forward:
     train_days: 10

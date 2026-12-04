@@ -68,6 +68,45 @@ class PatternEngine:
         out.extend(self._squeeze(view, a))
         out.extend(self._structure_derived(st))
         out.extend(self._trendline(view, st, a))
+        out.extend(self._hikkake(view, a))
+        return out
+
+    # ------------------------------------------------------------------ hikkake (inside bar false breakout)
+    def _hikkake(self, view: BarView, a: float, max_wait: int = 3, fresh: int = 2) -> list[Pattern]:
+        """Inside bar (k) of a mother bar (k-1), a false breakout bar (k+1) that breaks the inside bar on one
+        side only, then a close back beyond the inside bar's *opposite* extreme within ``max_wait`` bars.
+
+        Bullish: the false break goes down (lower high and lower low than the inside bar) and a later close
+        rises above the inside bar's high. Only fully closed bars are used; the pattern is reported while the
+        confirming close is at most ``fresh`` bars old.
+        """
+        n = len(view)
+        base = view.base
+        h, l, c = view.h, view.l, view.c
+        out: list[Pattern] = []
+        for k in range(max(1, n - 2 - max_wait - fresh), n - 2):
+            if not (h[k] < h[k - 1] and l[k] > l[k - 1]):
+                continue  # k is not an inside bar
+            mother = h[k - 1] - l[k - 1]
+            if mother < 0.6 * a or (h[k] - l[k]) < 0.15 * a:
+                continue
+            f = k + 1
+            for d in (1, -1):
+                false_break = (h[f] < h[k] and l[f] < l[k]) if d > 0 else (l[f] > l[k] and h[f] > h[k])
+                if not false_break:
+                    continue
+                trig = h[k] if d > 0 else l[k]
+                for j in range(f + 1, min(n, f + 1 + max_wait)):
+                    if (c[j] - trig) * d > 0:
+                        if n - 1 - j > fresh:
+                            break
+                        ext = float(l[f:j + 1].min()) if d > 0 else float(h[f:j + 1].max())
+                        depth = (l[k] - ext) / a if d > 0 else (ext - h[k]) / a
+                        q = 0.45 * _break_quality(view, j, d) + 0.3 * clamp(depth / 0.8, 0, 1) + 0.25 * clamp(mother / (2 * a), 0, 1)
+                        name = ("bull_" if d > 0 else "bear_") + "hikkake"
+                        out.append(Pattern(name, d, "confirmed", base + k - 1, base + j, float(trig), ext, float(trig + d * mother), q,
+                                           base + j, [f"inside bar {base + k}, false break {depth:.2f} ATR, confirmed after {j - f} bar(s)"]))
+                        break
         return out
 
     # ------------------------------------------------------------------ flags / pennants
