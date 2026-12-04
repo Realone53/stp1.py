@@ -704,6 +704,20 @@ def _expand_env(value: Any) -> Any:
     return value
 
 
+_SECRET_ENV = {
+    ("telegram", "bot_token"): ("QSE_TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_TOKEN"),
+    ("telegram", "chat_id"): ("QSE_TELEGRAM_CHAT_ID", "TELEGRAM_CHAT_ID"),
+    ("telegram", "admin_chat_id"): ("QSE_TELEGRAM_ADMIN_CHAT_ID", "TELEGRAM_ADMIN_CHAT_ID"),
+    ("binance", "api_key"): ("QSE_BINANCE_API_KEY", "BINANCE_API_KEY"),
+}
+SECRET_NAMES = frozenset(n for names in _SECRET_ENV.values() for n in names)
+SECRETS_FILE = "secrets.json"
+# env name -> (kind, file name, value) for values loaded from a file. A name that is not here, or whose value
+# was changed since, came from the real environment. Never printed or logged.
+_CRED_SOURCE: dict[str, tuple[str, str, str]] = {}
+_SOURCE_RANK = {"environment": 0, "secrets": 1, "dotenv": 2}
+
+
 def load_dotenv(path: str | Path = ".env") -> None:
     """Minimal .env loader (KEY=VALUE lines). Existing environment variables win."""
     p = Path(path)
@@ -718,17 +732,92 @@ def load_dotenv(path: str | Path = ".env") -> None:
         val = val.strip().strip('"').strip("'")
         if key and key not in os.environ:
             os.environ[key] = val
+            _CRED_SOURCE[key] = ("dotenv", p.name, val)
 
 
-_SECRET_ENV = {
-    ("telegram", "bot_token"): ("QSE_TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_TOKEN"),
-    ("telegram", "chat_id"): ("QSE_TELEGRAM_CHAT_ID", "TELEGRAM_CHAT_ID"),
-    ("telegram", "admin_chat_id"): ("QSE_TELEGRAM_ADMIN_CHAT_ID", "TELEGRAM_ADMIN_CHAT_ID"),
-    ("binance", "api_key"): ("QSE_BINANCE_API_KEY", "BINANCE_API_KEY"),
-}
+def read_secrets_json(path: str | Path = SECRETS_FILE) -> dict[str, Any]:
+    """The JSON object in a secrets file ({} when the file does not exist)."""
+    p = Path(path)
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
+    except ValueError as e:
+        raise ValueError(f"{p.name} is not valid JSON ({e.msg}, line {e.lineno})") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"{p.name} must contain a JSON object like {{\"TELEGRAM_BOT_TOKEN\": \"...\"}}")
+    return data
 
 
-def load_config(path: str | Path | None = None, dotenv: str | Path | None = ".env") -> AppConfig:
+def load_secrets_json(path: str | Path = SECRETS_FILE) -> list[str]:
+    """Load the known credential names (SECRET_NAMES) from a JSON secrets file into the environment.
+    Existing environment variables win. Every other key (e.g. BINANCE_API_SECRET) is NOT loaded; their names
+    are returned."""
+    p = Path(path)
+    ignored: list[str] = []
+    for k, v in read_secrets_json(p).items():
+        k = str(k).strip()
+        if k not in SECRET_NAMES:
+            ignored.append(k)
+            continue
+        if v is None or isinstance(v, (dict, list, bool)):
+            continue
+        val = str(v).strip()
+        if val and k not in os.environ:
+            os.environ[k] = val
+            _CRED_SOURCE[k] = ("secrets", p.name, val)
+    return ignored
+
+
+def update_secrets_json(values: dict[str, str], path: str | Path = SECRETS_FILE) -> None:
+    """Set keys in a JSON secrets file, keeping every other key (and every other secret) untouched."""
+    p = Path(path)
+    data = read_secrets_json(p)
+    data.update(values)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, p)
+    for k, v in values.items():
+        os.environ[k] = v
+        _CRED_SOURCE[k] = ("secrets", p.name, v)
+
+
+def _origin(name: str) -> tuple[str, str]:
+    src = _CRED_SOURCE.get(name)
+    if src and os.environ.get(name) == src[2]:
+        return src[0], src[1]
+    return "environment", "environment"
+
+
+def resolve_secret(section: str, key: str) -> tuple[str, str]:
+    """(value, source label) of a credential from the environment. Source order: environment > secrets.json >
+    .env; within one source the QSE_ name is preferred. ('', '') when not set."""
+    best: tuple[int, int, str, str] | None = None
+    for i, n in enumerate(_SECRET_ENV[(section, key)]):
+        v = os.environ.get(n, "")
+        if not v:
+            continue
+        kind, label = _origin(n)
+        cand = (_SOURCE_RANK[kind], i, v, f"{label} ({n})")
+        if best is None or cand[:2] < best[:2]:
+            best = cand
+    return (best[2], best[3]) if best else ("", "")
+
+
+def credential_source(section: str, key: str) -> str:
+    """Where a credential came from, e.g. 'secrets.json (TELEGRAM_BOT_TOKEN)'. Never the value."""
+    return resolve_secret(section, key)[1]
+
+
+def load_config(path: str | Path | None = None, dotenv: str | Path | None = ".env",
+                secrets: str | Path | None = SECRETS_FILE) -> AppConfig:
+    """Config file values win; empty credentials are filled from environment > secrets.json > .env."""
+    if secrets:
+        load_secrets_json(secrets)
     if dotenv:
         load_dotenv(dotenv)
     data: dict[str, Any] = {}
@@ -748,13 +837,12 @@ def load_config(path: str | Path | None = None, dotenv: str | Path | None = ".en
         if not isinstance(loaded, dict):
             raise ValueError("config root must be a mapping")
         data = _expand_env(loaded)
-    # secrets from environment only fill values the YAML left empty
-    for (section, key), env_names in _SECRET_ENV.items():
+    # secrets from environment / secrets.json / .env only fill values the YAML left empty
+    for (section, key) in _SECRET_ENV:
         current = (data.get(section) or {}).get(key)
         if current:
             continue
-        for env_name in env_names:
-            if os.environ.get(env_name):
-                data.setdefault(section, {})[key] = os.environ[env_name]
-                break
+        val, _ = resolve_secret(section, key)
+        if val:
+            data.setdefault(section, {})[key] = val
     return AppConfig.model_validate(data)

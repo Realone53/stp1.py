@@ -9,3 +9,6 @@ reports/*/records*.jsonl.gz
 .pytest_cache/
 *.sqlite3*
 /stp5m_data/
+/secrets.json
+secrets.json
+*.secrets.json

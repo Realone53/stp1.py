@@ -8,7 +8,8 @@ import os
 import time
 from pathlib import Path
 
-from qse.config import AppConfig, load_config
+from qse.config import (_CRED_SOURCE, _SECRET_ENV, SECRETS_FILE, AppConfig, credential_source, load_config,
+                        read_secrets_json, update_secrets_json)
 from qse.exchange.http import HttpError, blocking_request
 from qse.utils.platform import is_android
 
@@ -45,8 +46,46 @@ def update_env_file(values: dict[str, str], path: str = ENV_FILE) -> None:
             out.append(ln)
     out += [f"{k}={v}" for k, v in values.items() if k not in seen]
     p.write_text("\n".join(out) + "\n", encoding="utf-8")
+    try:
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
     for k, v in values.items():
         os.environ[k] = v
+        _CRED_SOURCE[k] = ("dotenv", p.name, v)
+
+
+def _existing_name(keys: tuple[str, ...], present: set[str]) -> str:
+    """Keep the user's existing variable name (QSE_... or plain) when the file already has one."""
+    for k in keys:
+        if k in present:
+            return k
+    return keys[-1]
+
+
+def save_telegram_credentials(token: str, chat: str, secrets_path: str = SECRETS_FILE, env_path: str = ENV_FILE) -> Path:
+    """Write the token / chat id into the file that holds the credentials: secrets.json when it exists, otherwise
+    .env. Existing key names and every other key / line are kept. Returns the file written."""
+    sp = Path(secrets_path)
+    if sp.is_file():
+        present = set(read_secrets_json(sp))
+        update_secrets_json({_existing_name(_SECRET_ENV[("telegram", "bot_token")], present): token,
+                             _existing_name(_SECRET_ENV[("telegram", "chat_id")], present): chat}, sp)
+        return sp
+    ep = Path(env_path)
+    lines = ep.read_text(encoding="utf-8").splitlines() if ep.is_file() else []
+    present = {ln.split("=", 1)[0].strip() for ln in lines if "=" in ln and not ln.lstrip().startswith("#")}
+    update_env_file({_existing_name(_SECRET_ENV[("telegram", "bot_token")], present): token,
+                     _existing_name(_SECRET_ENV[("telegram", "chat_id")], present): chat}, str(ep))
+    return ep
+
+
+def telegram_status(cfg: AppConfig) -> str:
+    """'ayarlı (secrets.json)' style status; never shows a value."""
+    if not telegram_configured(cfg):
+        return "AYARLI DEĞİL"
+    src = credential_source("telegram", "bot_token").split(" (")[0] or "config"
+    return f"ayarlı ({src})"
 
 
 def telegram_configured(cfg: AppConfig) -> bool:
@@ -109,8 +148,8 @@ def setup_telegram(cfg: AppConfig) -> AppConfig:
     if not chat:
         print("Chat ID girilmedi, değişiklik yapılmadı.")
         return cfg
-    update_env_file({"TELEGRAM_BOT_TOKEN": token, "TELEGRAM_CHAT_ID": chat})
-    print(f"Kaydedildi: {Path(ENV_FILE).resolve()}")
+    written = save_telegram_credentials(token, chat)
+    print(f"Kaydedildi: {written.resolve()}")
     cfg.telegram.bot_token = token
     cfg.telegram.chat_id = chat
     if yes("Test mesajı gönderilsin mi?"):
@@ -134,7 +173,7 @@ def run_menu(config_path: str | None, run_command) -> int:
         print(" QSE — Binance Futures 5m Quant Signal Engine")
         print("=" * 56)
         print(f" Klasör   : {Path.cwd()}")
-        print(f" Telegram : {'ayarlı' if telegram_configured(cfg) else 'AYARLI DEĞİL'}  (yayın modu: {cfg.telegram.publish_mode})")
+        print(f" Telegram : {telegram_status(cfg)}  (yayın modu: {cfg.telegram.publish_mode})")
         print(f" Model    : {model_status(cfg)}")
         print("-" * 56)
         print(" 1) Canlı sinyal motorunu başlat")

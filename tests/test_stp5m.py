@@ -1,7 +1,7 @@
 """Tests for stp5m.py (single-file 5m engine). No network: Binance and Telegram are replaced by local fakes.
 
 Covers: every built-in selftest check, a larger state machine / simulator equivalence run, universe
-selection, the approvals writer, .env handling, the absence of order code, and a live-engine end-to-end run
+selection, the approvals writer, .env / secrets.json handling, the Telegram check command, the absence of order code, and a live-engine end-to-end run
 (WebSocket klines + depth -> 5m analysis -> planner -> state machine -> Telegram -> SQLite) including a
 WebSocket drop, a REST gap backfill and a restart in the middle of a trade without any resend.
 """
@@ -67,12 +67,153 @@ def test_settings_overrides_and_secret_env(tmp_path, monkeypatch):
     cfg.write_text(json.dumps({"universe": {"top_n": 12}, "engine": {"max_active": 3}, "telegram": {"send_unapproved": True}}))
     env = tmp_path / ".env"
     env.write_text("TELEGRAM_BOT_TOKEN=abc\nTELEGRAM_CHAT_ID=-1\n")
-    for k in ("QSE_TELEGRAM_BOT_TOKEN", "TELEGRAM_BOT_TOKEN", "QSE_TELEGRAM_CHAT_ID", "TELEGRAM_CHAT_ID"):
-        monkeypatch.delenv(k, raising=False)
-    S = m.load_settings(cfg, env)
+    _clean_env(monkeypatch)
+    S = m.load_settings(cfg, env, tmp_path / "no-secrets.json")
     assert S.universe.top_n == 12 and S.engine.max_active == 3 and S.telegram.send_unapproved is True
     assert S.telegram.bot_token == "abc" and S.telegram.chat_id == "-1"
     assert "bot_token" not in json.dumps(m.job_settings(S))   # credentials never reach worker processes / reports
+
+
+def _clean_env(monkeypatch):
+    """Remove every credential variable for this test and restore the original state afterwards."""
+    for k in sorted(m.SECRET_NAMES) + ["BINANCE_API_SECRET"]:
+        monkeypatch.setenv(k, "x")        # registers the original value (or absence) for restore
+        monkeypatch.delenv(k)
+
+
+def _write_secrets(path, **kv):
+    path.write_text(json.dumps(kv), encoding="utf-8")
+    return path
+
+
+def test_secrets_json_precedence_and_ignored_keys(tmp_path, monkeypatch):
+    import os
+    _clean_env(monkeypatch)
+    sec = _write_secrets(tmp_path / "secrets.json", BINANCE_API_KEY="pubkey", BINANCE_API_SECRET="never-load-me",
+                         TELEGRAM_BOT_TOKEN="111:from-json", TELEGRAM_CHAT_ID=-100123)
+    env = tmp_path / ".env"
+    env.write_text("QSE_TELEGRAM_BOT_TOKEN=222:from-dotenv\nTELEGRAM_ADMIN_CHAT_ID=55\n")
+    S = m.load_settings(None, env, sec)
+    assert S.telegram.bot_token == "111:from-json"           # secrets.json beats .env, even the QSE_ name there
+    assert S.telegram.chat_id == "-100123"                   # a number in JSON becomes the chat id string
+    assert S.telegram.admin_chat_id == "55"                  # .env still fills what secrets.json does not have
+    assert S.binance.api_key == "pubkey"
+    assert "BINANCE_API_SECRET" not in os.environ            # unknown keys are never loaded
+    assert m.ignored_secret_keys(sec) == ["BINANCE_API_SECRET"]
+    assert m.credential_source("telegram", "bot_token") == "secrets.json (TELEGRAM_BOT_TOKEN)"
+    assert m.credential_source("telegram", "admin_chat_id") == ".env (TELEGRAM_ADMIN_CHAT_ID)"
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "333:from-environment")
+    S = m.load_settings(None, env, sec)
+    assert S.telegram.bot_token == "333:from-environment"    # a real environment variable wins over both files
+    assert m.credential_source("telegram", "bot_token") == "environment (TELEGRAM_BOT_TOKEN)"
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json")
+    with pytest.raises(ValueError, match="not valid JSON"):
+        m.load_settings(None, None, bad)
+
+
+def test_update_secrets_json_keeps_other_keys_and_names(tmp_path):
+    import os
+    import stat
+    sec = _write_secrets(tmp_path / "secrets.json", QSE_TELEGRAM_BOT_TOKEN="old", BINANCE_API_SECRET="keep",
+                         BINANCE_API_KEY="keep2", extra={"a": 1})
+    name = m._json_name(m._SECRET_ENV[("telegram", "bot_token")], sec)
+    assert name == "QSE_TELEGRAM_BOT_TOKEN"
+    assert m._json_name(m._SECRET_ENV[("telegram", "chat_id")], sec) == "TELEGRAM_CHAT_ID"
+    m.update_secrets_json({name: "new", "TELEGRAM_CHAT_ID": "-5"}, sec)
+    data = json.loads(sec.read_text())
+    assert data == {"QSE_TELEGRAM_BOT_TOKEN": "new", "BINANCE_API_SECRET": "keep", "BINANCE_API_KEY": "keep2",
+                    "extra": {"a": 1}, "TELEGRAM_CHAT_ID": "-5"}
+    if os.name == "posix":
+        assert stat.S_IMODE(sec.stat().st_mode) == 0o600
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+class FakeTelegramAPI:
+    """Bot API stand-in for getMe / getChat / getChatMember / sendMessage and the Binance ping."""
+
+    def __init__(self, chat_type="supergroup", status="administrator", can_post=None, ping_status=200,
+                 token_ok=True):
+        self.chat_type, self.status, self.can_post = chat_type, status, can_post
+        self.ping_status, self.token_ok = ping_status, token_ok
+        self.calls: list[str] = []
+        self.sent: list[dict] = []
+
+    def __call__(self, url, method="GET", body=None, headers=None, timeout=10.0):
+        name = url.split("?")[0].rsplit("/", 1)[-1]
+        self.calls.append(name)
+        if name == "ping":
+            return self.ping_status, {}, b"{}"
+        if not self.token_ok:
+            return 401, {}, json.dumps({"ok": False, "description": "Unauthorized"}).encode()
+        res: dict = {"getMe": {"id": 42, "is_bot": True, "username": "testbot"},
+                     "getChat": {"id": -100, "type": self.chat_type, "title": "Test group"},
+                     "getChatMember": {"status": self.status, **({"can_post_messages": self.can_post}
+                                                                 if self.can_post is not None else {})}}.get(name)
+        if name == "sendMessage":
+            self.sent.append(json.loads(body))
+            res = {"message_id": 777}
+        if res is None:
+            return 404, {}, b'{"ok": false, "description": "Not Found"}'
+        return 200, {}, json.dumps({"ok": True, "result": res}).encode()
+
+
+def test_telegram_check_read_only(monkeypatch):
+    ts = m.TelegramSettings(bot_token="123456:SECRETTOKEN", chat_id="-100")
+    api = FakeTelegramAPI()
+    r = m.telegram_check(ts, api)
+    assert r["ok"] and r["bot"] == "@testbot" and r["chat_type"] == "supergroup" and r["can_post"] is True
+    assert api.calls == ["getMe", "getChat", "getChatMember"] and not api.sent      # nothing is sent
+    r = m.telegram_check(ts, FakeTelegramAPI(chat_type="channel", status="administrator", can_post=False))
+    assert not r["ok"] and "yazamaz" in r["error"]
+    assert m.telegram_check(ts, FakeTelegramAPI(chat_type="channel", status="administrator", can_post=True))["ok"]
+    assert not m.telegram_check(ts, FakeTelegramAPI(chat_type="channel", status="member"))["ok"]
+    assert m.telegram_check(ts, FakeTelegramAPI(chat_type="group", status="member"))["ok"]
+    assert not m.telegram_check(ts, FakeTelegramAPI(status="left"))["ok"]
+    r = m.telegram_check(ts, FakeTelegramAPI(token_ok=False))
+    assert not r["ok"] and "401" in r["error"] and "SECRETTOKEN" not in r["error"]
+
+    def net_down(url, method="GET", body=None, headers=None, timeout=10.0):
+        raise m.HttpError(f"{method} {m.redact_url(url)}: timed out")
+    r = m.telegram_check(ts, net_down)
+    assert not r["ok"] and "SECRETTOKEN" not in r["error"] and "bot***" in r["error"]
+    assert not m.telegram_check(m.TelegramSettings(), api)["ok"]
+
+
+@pytest.mark.parametrize("ping,rc", [(200, 0), (451, 1)])
+def test_cmd_check_with_secrets_file_and_test_message(tmp_path, monkeypatch, capsys, ping, rc):
+    _clean_env(monkeypatch)
+    monkeypatch.setattr(m, "ENV_FILE", tmp_path / ".env")
+    sec = _write_secrets(tmp_path / "secrets.json", BINANCE_API_KEY="pubkey-123456", BINANCE_API_SECRET="sec-ret-value",
+                         TELEGRAM_BOT_TOKEN="987654:VERYSECRETTOKEN", TELEGRAM_CHAT_ID="-100777")
+    api = FakeTelegramAPI(ping_status=ping)
+    monkeypatch.setattr(m, "http_request", api)
+    assert m.main(["--secrets", str(sec), "check"]) == rc
+    out = capsys.readouterr().out
+    assert "secrets.json (TELEGRAM_BOT_TOKEN)" in out and "BINANCE_API_SECRET" in out and "@testbot" in out
+    for secret in ("VERYSECRETTOKEN", "sec-ret-value", "pubkey-123456", "-100777"):
+        assert secret not in out                              # values are only ever shown masked
+    assert not api.sent                                       # check alone sends nothing
+    assert m.main(["--secrets", str(sec), "check", "--send-test"]) == rc
+    out = capsys.readouterr().out
+    assert len(api.sent) == 1 and api.sent[0]["chat_id"] == "-100777" and "test" in api.sent[0]["text"]
+    assert "message_id 777" in out and "VERYSECRETTOKEN" not in out
+    assert m.main(["--secrets", str(tmp_path / "missing.json"), "check"]) == 2
+
+
+def test_setup_writes_into_secrets_json_when_present(tmp_path, monkeypatch):
+    _clean_env(monkeypatch)
+    monkeypatch.setattr(m, "ENV_FILE", tmp_path / ".env")
+    sec = _write_secrets(tmp_path / "secrets.json", TELEGRAM_BOT_TOKEN="1:old", TELEGRAM_CHAT_ID="-1",
+                         BINANCE_API_SECRET="untouched")
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": "2:new")
+    answers = iter(["-2", "h"])
+    monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
+    monkeypatch.setattr(m, "http_request", FakeTelegramAPI())
+    assert m.main(["--secrets", str(sec), "setup"]) == 0
+    data = json.loads(sec.read_text())
+    assert data == {"TELEGRAM_BOT_TOKEN": "2:new", "TELEGRAM_CHAT_ID": "-2", "BINANCE_API_SECRET": "untouched"}
+    assert not (tmp_path / ".env").exists()                   # .env is not created next to secrets.json
 
 
 # ----------------------------------------------------------------------------- universe

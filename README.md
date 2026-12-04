@@ -171,7 +171,18 @@ Harmonikler ve pivotlar **yeniden çizmez**. Bir pivot ancak sağındaki 3 bar k
 
 ### Kullanıcının dolduracağı ayarlar
 
-Kimlik bilgileri dosyaya yazılmaz. Ortam değişkeninden veya betiğin yanındaki `.env` dosyasından okunur. İsimler `stp1.py` ile aynıdır; mevcut `.env` aynen çalışır.
+Kimlik bilgileri program dosyasına yazılmaz. Şu sırayla okunur; ilk bulunan geçerlidir:
+1. Ortam değişkeni.
+2. Betiğin yanındaki **`secrets.json`** (başka bir yol için `--secrets DOSYA`).
+3. Betiğin yanındaki `.env`.
+
+İsimler `stp1.py` ile aynıdır; mevcut `.env` aynen çalışır. Örnek `secrets.json` ([`secrets.example.json`](secrets.example.json)):
+
+```json
+{"TELEGRAM_BOT_TOKEN": "123456:ABC...", "TELEGRAM_CHAT_ID": "-100123456789"}
+```
+
+`secrets.json` içindeki tanımadığı anahtarlar (ör. `BINANCE_API_SECRET`) ortama yüklenmez ve kullanılmaz. `secrets.json` ve `.env` git'e eklenmez (`.gitignore`).
 
 | Değişken | Gerekli mi | Açıklama |
 |---|---|---|
@@ -180,7 +191,15 @@ Kimlik bilgileri dosyaya yazılmaz. Ortam değişkeninden veya betiğin yanında
 | `TELEGRAM_ADMIN_CHAT_ID` (veya `QSE_…`) | hayır | Başlangıç/hata bildirimleri |
 | `BINANCE_API_KEY` (veya `QSE_…`) | **hayır** | Kullanılmaz, gönderilmez |
 
-`python stp5m.py setup` token'ı ve chat id'yi `.env`'e yazar. Bunu yaparken mevcut değişken adınızı (QSE_ veya düz) korur, diğer satırlara dokunmaz ve dosya iznini 600 yapar. Loglarda token maskelenir. Ağ hatalarında URL'deki bot token'ı `bot***` olarak gizlenir.
+`python stp5m.py setup` token'ı ve chat id'yi bilgilerin zaten durduğu dosyaya yazar: `secrets.json` varsa oraya, yoksa `.env`'e. Mevcut değişken adınızı (QSE_ veya düz) korur, diğer anahtarlara/satırlara dokunmaz ve dosya iznini 600 yapar. Loglarda token maskelenir. Ağ hatalarında URL'deki bot token'ı `bot***` olarak gizlenir.
+
+`python stp5m.py check` (menüde 6) şunları gösterir; mesaj göndermez:
+- Her bilginin hangi dosyadan geldiği (değerler maskeli).
+- Bot token'ının geçerli olup olmadığı (`getMe`).
+- Sohbetin bulunup bulunmadığı ve botun oraya yazıp yazamayacağı (`getChat`, `getChatMember`).
+- Binance halka açık API'sine erişim.
+
+`check --send-test` (menüde 7) ayrıca tek bir test mesajı gönderir.
 
 Diğer ayarlar `stp5m_config.json` ile değiştirilir. Örnek:
 
@@ -197,7 +216,8 @@ Diğer ayarlar `stp5m_config.json` ile değiştirilir. Örnek:
 ```bash
 python stp5m.py                 # menü (Android / Pydroid 3)
 python stp5m.py live            # canlı motor
-python stp5m.py setup           # Telegram ayarı
+python stp5m.py setup           # Telegram ayarı (secrets.json varsa oraya, yoksa .env'e)
+python stp5m.py check           # ayar kontrolü: kaynaklar (maskeli), bot, sohbet, Binance erişimi; --send-test
 python stp5m.py report          # canlı (gölge + gönderilen) sinyallerin sonuçları, gün-kümeli GA ile
 python stp5m.py selftest        # 12 yerleşik kontrol, ağ gerekmez
 python stp5m.py research --start 2026-03-01 --split 2026-08-01 --end 2026-11-30 [--write-approvals]
@@ -208,7 +228,7 @@ Gereksinim: Python ≥ 3.10 ve `numpy`. `certifi` isteğe bağlıdır; Android'd
 
 ### Testler (bu ortamda çalıştırıldı)
 
-`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 23/23 GEÇTİ. Depodaki diğer testler: 80/80 GEÇTİ.
+`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 29/29 GEÇTİ. Depodaki diğer testler: 82/82 GEÇTİ.
 
 | Kontrol | Ne doğrular |
 |---|---|
@@ -227,6 +247,7 @@ Gereksinim: Python ≥ 3.10 ve `numpy`. `certifi` isteğe bağlıdır; Android'd
 | Canlı motor uçtan uca (pytest) | Sahte Binance/Telegram ile şu zincir doğrulanır: WS kline + depth → 5m analiz → yayın → dolum → WS kopması ve yeniden bağlanma → motor işlemin ortasında durur → yeniden başlatmada kapalıyken oluşan barlar REST'ten işlenir (TP1, başabaş stop). Sonuçta tam 5 mesaj gider ve hiçbiri tekrar edilmez. |
 | Boşluk doldurma + gölge (pytest) | WS'de kaybolan 1m bar REST'ten alınır. Onaysız kurulum yalnızca gölge kayıt olur, Telegram'a gitmez. |
 | Güvenlik (pytest) | Emir/hesap kodu yoktur; `.env` diğer satırları ve değişken adlarını korur; kimlik bilgileri işçi süreçlere ve raporlara girmez. |
+| secrets.json (pytest) | Okuma sırası ortam > secrets.json > .env; `BINANCE_API_SECRET` gibi bilinmeyen anahtarlar yüklenmez; `setup` diğer anahtarları ve isimleri korur; `check` değerleri yalnızca maskeli gösterir, sahte Telegram API'sine karşı yalnızca okuma çağrıları yapar, `--send-test` tek mesaj gönderir. |
 
 ---
 
@@ -454,6 +475,10 @@ python main.py model list | rollback | activate <version> | prior
 pytest -q                                   # testler
 ```
 
+Kimlik bilgileri `.env` yerine çalışma klasöründeki `secrets.json` dosyasında da tutulabilir
+(örnek: [`secrets.example.json`](secrets.example.json)). Okuma sırası: ortam değişkeni > `secrets.json` > `.env`.
+Config dosyasına yazılmış bir değer hepsinden önce gelir. `secrets.json` içindeki tanımadığı anahtarlar
+(ör. `BINANCE_API_SECRET`) yüklenmez. Menüdeki **Telegram ayarları**, `secrets.json` varsa yeni değerleri oraya yazar.
 Mevcut bir projeden geçiş yapıyorsanız API anahtarlarınızı, token ve chat ID'lerinizi `.env` içinde tutun;
 motor bunları **değiştirmez**, diske geri yazmaz ve loglarda maskeler (`safe_dump`, log maskesi).
 Önerilen işletim: systemd/pm2 altında `Restart=always`; WAL modlu SQLite `data/qse.sqlite3`; dönen loglar
@@ -471,8 +496,10 @@ Doğrulanmış kalibrasyon modeli dosyanın **içine gömülüdür**. Argümans�
 1. Play Store'dan **Pydroid 3**'ü kurun. Menü → **Pip** → `numpy` yazıp kurun (önerilen ekler: `websockets`,
    `certifi`).
 2. `stp1.py`'yi telefonda bir klasöre koyun (ör. `Documents/qse/`) ve Pydroid'de açıp **▶ Çalıştır**'a basın.
-3. Menüden **3) Telegram ayarları**: bot token'ını girin, Chat ID otomatik bulunur, `.env` dosyası kaydedilir,
-   test mesajı gönderilir.
+3. Token ve chat id'yi iki yoldan biriyle verin:
+   - `secrets.json` dosyasını `stp1.py` ile aynı klasöre koyun. Menü üst satırında "Telegram: ayarlı (secrets.json)" görünür.
+   - Ya da menüden **3) Telegram ayarları**'nı seçip bot token'ını girin. Chat ID otomatik bulunur ve değerler kaydedilir:
+     `secrets.json` varsa oraya, yoksa `.env`'e. Ardından test mesajı gönderilir.
 4. **2) Bağlantı testi** ile Binance erişimini ve TOP-20 listesini doğrulayın, sonra **1) Canlı motor**.
 5. Android'de Pydroid için pil optimizasyonunu kapatın ve ekranı açık tutun; aksi halde sistem uygulamayı
    arka planda durdurabilir. Telefonda backtest tek çekirdekte sıralı çalışır (Android'de multiprocessing yok).

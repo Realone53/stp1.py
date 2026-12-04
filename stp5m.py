@@ -12,7 +12,8 @@ Commands (no argument opens a menu, handy on Android / Pydroid 3):
                                               dev/holdout + walk-forward, writes the report and the approvals
     python stp5m.py backtest --start ... --end ... [--strategy NAME]
     python stp5m.py report                    shadow / published signal outcomes stored in SQLite
-    python stp5m.py setup                     store Telegram token / chat id in .env
+    python stp5m.py setup                     change Telegram token / chat id (secrets.json or .env)
+    python stp5m.py check [--send-test]       where credentials come from (masked); bot / chat / API check
     python stp5m.py selftest                  built-in checks (no network)
 
 Layers: data (REST/WS, order book, OI) -> causal features (structure, regime, liquidity, order flow)
@@ -24,13 +25,20 @@ Requires: Python >= 3.10 and numpy. Optional: websockets, certifi, orjson.
 """
 
 # ====================================== USER SETTINGS ============================================
-# Credentials are NOT written in this file. They are read from the environment or from the `.env`
-# file next to this script, with the same names stp1.py uses:
+# Credentials are NOT written in this file. They are read, in this order (the first one found wins), from
+#   1) environment variables,
+#   2) `secrets.json` next to this script (or the file given with --secrets), e.g.
+#        {"TELEGRAM_BOT_TOKEN": "123456:ABC...", "TELEGRAM_CHAT_ID": "-100123456789"}
+#   3) the `.env` file next to this script (KEY=VALUE lines),
+# with the same names stp1.py uses:
 #     TELEGRAM_BOT_TOKEN=123456:ABC...        (or QSE_TELEGRAM_BOT_TOKEN)
 #     TELEGRAM_CHAT_ID=-100123456789          (or QSE_TELEGRAM_CHAT_ID)
 #     TELEGRAM_ADMIN_CHAT_ID=...              optional: start-up / error notices
 #     BINANCE_API_KEY=...                     optional: not needed, only public data is used
-# `python stp5m.py setup` writes TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID into .env for you.
+# Other keys in secrets.json (for example BINANCE_API_SECRET) are ignored and never loaded: this program
+# has no order / account code. `python stp5m.py check` shows where each value came from (masked) and
+# verifies the bot and the chat; `python stp5m.py setup` changes the token / chat id in the file that
+# already holds them (secrets.json if it exists, otherwise .env).
 # Any setting in the Settings classes below can be overridden in `stp5m_config.json`, e.g.
 #     {"universe": {"top_n": 20}, "telegram": {"send_unapproved": false}, "engine": {"max_active": 6}}
 # =================================================================================================
@@ -85,6 +93,7 @@ except ImportError:  # pragma: no cover - optional dependency
 VERSION = "1.0.0"
 HERE = Path(__file__).resolve().parent
 ENV_FILE = HERE / ".env"
+SECRETS_FILE = HERE / "secrets.json"
 CONFIG_FILE = HERE / "stp5m_config.json"
 DEFAULT_DB = HERE / "stp5m_data" / "stp5m.sqlite3"
 DEFAULT_CACHE = HERE / "stp5m_data" / "archive"
@@ -241,6 +250,13 @@ _SECRET_ENV = {
 }
 
 
+SECRET_NAMES = frozenset(n for names in _SECRET_ENV.values() for n in names)
+# env name -> (kind, file name, value) for values this program loaded from a file. A name that is not here,
+# or whose value was changed since, came from the real environment. Never printed or logged.
+_CRED_SOURCE: dict[str, tuple[str, str, str]] = {}
+_SOURCE_RANK = {"environment": 0, "secrets": 1, "dotenv": 2}
+
+
 def load_dotenv(path: Path | str = ENV_FILE) -> None:
     """Minimal .env reader (KEY=VALUE). Variables already in the environment win."""
     p = Path(path)
@@ -254,6 +270,81 @@ def load_dotenv(path: Path | str = ENV_FILE) -> None:
         k, v = k.strip(), v.strip().strip('"').strip("'")
         if k and k not in os.environ:
             os.environ[k] = v
+            _CRED_SOURCE[k] = ("dotenv", p.name, v)
+
+
+def read_secrets_json(path: Path | str) -> dict[str, Any]:
+    """The JSON object in a secrets file ({} when the file does not exist)."""
+    p = Path(path)
+    if not p.is_file():
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
+    except ValueError as e:
+        raise ValueError(f"{p.name} is not valid JSON ({e.msg}, line {e.lineno})") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"{p.name} must contain a JSON object like {{\"TELEGRAM_BOT_TOKEN\": \"...\"}}")
+    return data
+
+
+def load_secrets_json(path: Path | str = SECRETS_FILE) -> list[str]:
+    """Load the known credential names (see SECRET_NAMES) from a JSON secrets file into the environment.
+    Variables already in the environment win. Every other key (e.g. BINANCE_API_SECRET) is NOT loaded;
+    their names are returned so the caller can say that they are ignored."""
+    p = Path(path)
+    ignored: list[str] = []
+    for k, v in read_secrets_json(p).items():
+        k = str(k).strip()
+        if k not in SECRET_NAMES:
+            ignored.append(k)
+            continue
+        if v is None or isinstance(v, (dict, list, bool)):
+            continue
+        val = str(v).strip()
+        if val and k not in os.environ:
+            os.environ[k] = val
+            _CRED_SOURCE[k] = ("secrets", p.name, val)
+    return ignored
+
+
+def update_secrets_json(values: dict[str, str], path: Path | str = SECRETS_FILE) -> None:
+    """Set keys in a JSON secrets file, keeping every other key (and every other secret) untouched."""
+    p = Path(path)
+    data = read_secrets_json(p)
+    data.update(values)
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    with contextlib.suppress(OSError):
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, p)
+
+
+def _origin(name: str) -> tuple[str, str]:
+    """(kind, label) of an environment variable: loaded from secrets.json / .env, or set in the environment."""
+    src = _CRED_SOURCE.get(name)
+    if src and os.environ.get(name) == src[2]:
+        return src[0], src[1]
+    return "environment", "environment"
+
+
+def resolve_secret(section: str, key: str) -> tuple[str, str]:
+    """(value, source label) of a credential. Source order: environment > secrets.json > .env; within one
+    source the QSE_ name is preferred over the plain name. ('', '') when it is not set anywhere."""
+    best: tuple[int, int, str, str] | None = None
+    for i, n in enumerate(_SECRET_ENV[(section, key)]):
+        v = os.environ.get(n, "")
+        if not v:
+            continue
+        kind, label = _origin(n)
+        cand = (_SOURCE_RANK[kind], i, v, f"{label} ({n})")
+        if best is None or cand[:2] < best[:2]:
+            best = cand
+    return (best[2], best[3]) if best else ("", "")
+
+
+def credential_source(section: str, key: str) -> str:
+    """Where a credential came from, e.g. 'secrets.json (TELEGRAM_BOT_TOKEN)'. Never the value."""
+    return resolve_secret(section, key)[1]
 
 
 def update_env_file(values: dict[str, str], path: Path | str = ENV_FILE) -> None:
@@ -290,7 +381,11 @@ def _apply(obj: Any, data: dict[str, Any], path: str = "") -> None:
             setattr(obj, k, v)
 
 
-def load_settings(config: Path | str | None = None, dotenv: Path | str | None = ENV_FILE) -> Settings:
+def load_settings(config: Path | str | None = None, dotenv: Path | str | None = ENV_FILE,
+                  secrets: Path | str | None = SECRETS_FILE) -> Settings:
+    """Settings = defaults <- stp5m_config.json; credentials from environment > secrets.json > .env."""
+    if secrets:
+        load_secrets_json(secrets)
     if dotenv:
         load_dotenv(dotenv)
     s = Settings()
@@ -299,11 +394,10 @@ def load_settings(config: Path | str | None = None, dotenv: Path | str | None = 
         _apply(s, json.loads(p.read_text(encoding="utf-8")))
     elif config:
         raise FileNotFoundError(f"config file not found: {p}")
-    for (sec, key), names in _SECRET_ENV.items():
-        for n in names:
-            if os.environ.get(n):
-                setattr(getattr(s, sec), key, os.environ[n])
-                break
+    for (sec, key) in _SECRET_ENV:
+        val, _ = resolve_secret(sec, key)
+        if val:
+            setattr(getattr(s, sec), key, val)
     return s
 
 
@@ -3802,7 +3896,7 @@ def research_universe(store: ArchiveStore, S: Settings, start: int, end: int, ou
 
 
 def cmd_research(args: argparse.Namespace) -> int:
-    S = load_settings(args.config)
+    S = settings_from_args(args)
     setup_logging(S.engine.log_level, None)
     rs = S.research
     start, split = parse_day(args.start), parse_day(args.split)
@@ -5406,10 +5500,18 @@ def _say(msg: str) -> None:
     print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
 
 
+def secrets_path(args: argparse.Namespace) -> Path:
+    return Path(getattr(args, "secrets", None) or SECRETS_FILE)
+
+
+def settings_from_args(args: argparse.Namespace, dotenv: Path | str | None = ENV_FILE) -> Settings:
+    return load_settings(getattr(args, "config", None), dotenv, secrets_path(args))
+
+
 def cmd_backtest(args: argparse.Namespace) -> int:
     """Every strategy/direction alone (no selection) + the approved set and the unfiltered set under the live
     portfolio rules, for any period. Uses the same archive data, simulator and records as `research`."""
-    S = load_settings(args.config)
+    S = settings_from_args(args)
     rs = S.research
     start, end = parse_day(args.start), parse_day(args.end) + DAY
     if end <= start:
@@ -5479,10 +5581,16 @@ def cmd_backtest(args: argparse.Namespace) -> int:
 
 
 def cmd_live(args: argparse.Namespace) -> int:
-    S = load_settings(args.config)
+    S = settings_from_args(args)
     setup_logging(S.engine.log_level, S.engine.log_file)
-    log.info("STP5M %s live · Telegram token %s · chat %s · approved strategy/direction pairs: %d · send_unapproved=%s",
-             VERSION, mask(S.telegram.bot_token), mask(S.telegram.chat_id), len(APPROVED), S.telegram.send_unapproved)
+    log.info("STP5M %s live · Telegram token %s (%s) · chat %s (%s) · approved strategy/direction pairs: %d · "
+             "send_unapproved=%s", VERSION, mask(S.telegram.bot_token), credential_source("telegram", "bot_token") or "-",
+             mask(S.telegram.chat_id), credential_source("telegram", "chat_id") or "-", len(APPROVED),
+             S.telegram.send_unapproved)
+    ignored = ignored_secret_keys(secrets_path(args))
+    if ignored:
+        log.info("%s: %s not loaded (this program has no order / account code)", secrets_path(args).name,
+                 ", ".join(ignored))
     if not (S.telegram.bot_token and S.telegram.chat_id):
         log.warning("Telegram is not configured (run `python stp5m.py setup`): signals are only written to the log")
     if not APPROVED and not S.telegram.send_unapproved:
@@ -5499,7 +5607,7 @@ def cmd_live(args: argparse.Namespace) -> int:
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    S = load_settings(args.config)
+    S = settings_from_args(args)
     db = Path(args.db or S.engine.db_path)
     if not db.is_file():
         print(f"no database yet: {db}")
@@ -5535,12 +5643,169 @@ def _env_name(keys: tuple[str, ...], path: Path) -> str:
     return keys[-1]
 
 
+def _json_name(keys: tuple[str, ...], path: Path) -> str:
+    """Keep the user's existing key name (QSE_... or plain) when it is already in the secrets file."""
+    data = read_secrets_json(path)
+    for k in keys:
+        if k in data:
+            return k
+    return keys[-1]
+
+
+def ignored_secret_keys(path: Path) -> list[str]:
+    """Names (never values) of keys in the secrets file that this program does not load."""
+    try:
+        return sorted(str(k) for k in read_secrets_json(path) if str(k).strip() not in SECRET_NAMES)
+    except ValueError:
+        return []
+
+
+def telegram_check(ts: TelegramSettings, http: Callable[..., tuple[int, dict[str, str], bytes]] | None = None
+                   ) -> dict[str, Any]:
+    """Read-only check of the bot token and the chat (getMe, getChat, getChatMember). Sends no message.
+    Returns {"ok", "bot", "chat_type", "chat_title", "status", "can_post", "error"}; errors never contain the token."""
+    http = http or http_request
+    out: dict[str, Any] = {"ok": False, "bot": "", "chat_type": "", "chat_title": "", "status": "", "can_post": None,
+                           "error": ""}
+    if not ts.bot_token:
+        out["error"] = "bot token ayarlanmamış"
+        return out
+    base = f"{ts.api_base.rstrip('/')}/bot{ts.bot_token}/"
+
+    def call(method: str, **q: Any) -> tuple[dict[str, Any] | None, str]:
+        url = base + method + ("?" + urllib.parse.urlencode(q) if q else "")
+        try:
+            st, _, body = http(url, "GET", None, None, 15.0)
+        except HttpError as e:
+            return None, str(e)
+        try:
+            res = json.loads(body or b"{}")
+        except ValueError:
+            res = {}
+        if st == 200 and res.get("ok") and isinstance(res.get("result"), dict):
+            return res["result"], ""
+        return None, f"HTTP {st}: {res.get('description', '')}".rstrip(": ")
+
+    me, err = call("getMe")
+    if me is None:
+        out["error"] = f"token geçersiz ya da Telegram'a ulaşılamıyor ({err})"
+        return out
+    out["bot"] = "@" + str(me.get("username", ""))
+    if not ts.chat_id:
+        out["error"] = "chat id ayarlanmamış"
+        return out
+    chat, err = call("getChat", chat_id=ts.chat_id)
+    if chat is None:
+        out["error"] = f"sohbet bulunamadı; chat id doğru mu, bot sohbete ekli mi? ({err})"
+        return out
+    ctype = str(chat.get("type", ""))
+    out["chat_type"] = ctype
+    out["chat_title"] = str(chat.get("title") or chat.get("username") or chat.get("first_name") or "")
+    if ctype == "private":
+        # a bot can write to a person only after that person has started the bot; this cannot be read in advance
+        out["status"] = "private"
+        out["ok"] = True
+        return out
+    mem, err = call("getChatMember", chat_id=ts.chat_id, user_id=me.get("id"))
+    if mem is None:
+        out["error"] = f"botun sohbetteki durumu okunamadı ({err})"
+        return out
+    status = str(mem.get("status", ""))
+    out["status"] = status
+    perms = chat.get("permissions") or {}
+    if status == "creator":
+        can = True
+    elif status == "administrator":
+        can = bool(mem.get("can_post_messages")) if ctype == "channel" else True
+    elif status == "member":
+        can = ctype != "channel" and perms.get("can_send_messages", True) is not False
+    elif status == "restricted":
+        can = bool(mem.get("is_member", True)) and bool(mem.get("can_send_messages"))
+    else:                                                   # left / kicked
+        can = False
+    out["can_post"] = can
+    if not can:
+        out["error"] = ("bot bu sohbete mesaj yazamaz: kanalda 'mesaj gönderme' izinli yönetici, grupta yazma izni "
+                        "olan üye olmalı")
+        return out
+    out["ok"] = True
+    return out
+
+
+async def send_test_message(ts: TelegramSettings, http: Callable[..., tuple[int, dict[str, str], bytes]] | None = None
+                            ) -> int | None:
+    """One test message through the same queue / rate limit / retry path the live engine uses."""
+    tg = Telegram(ts, http or http_request)
+    task = asyncio.create_task(tg.run())
+    try:
+        return await tg.send(f"STP5M {VERSION}: bağlantı testi ✅\nBu bir test mesajıdır, işlem sinyali değildir.")
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    """Where every credential comes from (masked), Telegram bot + chat check, Binance public API reachability."""
+    S = settings_from_args(args)
+    sp = secrets_path(args)
+    print(f"STP5M {VERSION}: ayar kontrolü (yalnızca okur; --send-test verilmedikçe mesaj göndermez)")
+    print(f"  {sp.name:22s}: {'var' if sp.is_file() else 'yok'} ({sp})")
+    print(f"  {ENV_FILE.name:22s}: {'var' if ENV_FILE.is_file() else 'yok'} ({ENV_FILE})")
+    for label, sec, key in (("Telegram bot token", "telegram", "bot_token"), ("Telegram chat id", "telegram", "chat_id"),
+                            ("Telegram admin chat id", "telegram", "admin_chat_id"), ("Binance API key", "binance", "api_key")):
+        val = getattr(getattr(S, sec), key)
+        src = credential_source(sec, key) or (CONFIG_FILE.name if val else "")
+        print(f"  {label:22s}: {mask(val)}" + (f"  ← {src}" if val else ""))
+    ignored = ignored_secret_keys(sp)
+    if ignored:
+        print(f"  yüklenmeyen anahtarlar : {', '.join(ignored)} (bu programda emir/hesap kodu yok; ortama yüklenmez, kullanılmaz)")
+    if S.binance.api_key:
+        print("  Binance API key okunur ama hiçbir isteğe eklenmez: yalnızca halka açık piyasa verisi kullanılır.")
+    rc = 0
+    main_ok = False
+    targets = [("sinyal sohbeti", S.telegram)]
+    if S.telegram.admin_chat_id and S.telegram.admin_chat_id != S.telegram.chat_id:
+        targets.append(("admin sohbeti", dataclasses.replace(S.telegram, chat_id=S.telegram.admin_chat_id)))
+    for name, ts in targets:
+        r = telegram_check(ts, http_request)
+        if ts is S.telegram:
+            main_ok = bool(r["ok"])
+        if r["ok"]:
+            extra = " (bot'a özelden /start yazılmış olmalı)" if r["chat_type"] == "private" else ""
+            print(f"Telegram {name}: OK · bot {r['bot']} · '{r['chat_title']}' ({r['chat_type']}) · bot durumu: "
+                  f"{r['status']}{extra}")
+        else:
+            print(f"Telegram {name}: HATA · {r['error']}")
+            rc = 1
+    try:
+        st, _, _ = http_request(f"{S.binance.rest_url.rstrip('/')}/fapi/v1/ping", timeout=S.binance.timeout_s)
+        print("Binance USDT-M halka açık API: OK" if st == 200 else
+              f"Binance USDT-M halka açık API: HTTP {st}" + (" (bu konumdan erişim engelli)" if st in (403, 451) else ""))
+        if st != 200:
+            rc = rc or 1
+    except HttpError as e:
+        print(f"Binance USDT-M halka açık API: ulaşılamadı ({e})")
+        rc = rc or 1
+    if getattr(args, "send_test", False):
+        if not main_ok:
+            print("test mesajı gönderilmedi: önce yukarıdaki Telegram hatasını düzeltin")
+            return 1
+        mid = asyncio.run(send_test_message(S.telegram, http_request))
+        print(f"test mesajı gönderildi (message_id {mid})" if mid else "test mesajı gönderilemedi")
+        rc = rc if mid else 1
+    return rc
+
+
 def cmd_setup(args: argparse.Namespace) -> int:
-    S = load_settings(args.config)
+    S = settings_from_args(args)
     env = Path(args.env or ENV_FILE)
-    print("Telegram ayarı (.env dosyasına yazılır; diğer satırlar korunur)")
-    print(f"  mevcut token  : {mask(S.telegram.bot_token)}")
-    print(f"  mevcut chat id: {mask(S.telegram.chat_id)}")
+    sp = secrets_path(args)
+    use_json = sp.is_file()
+    target = sp if use_json else env
+    print(f"Telegram ayarı ({target.name} dosyasına yazılır; diğer {'anahtarlar' if use_json else 'satırlar'} korunur)")
+    print(f"  mevcut token  : {mask(S.telegram.bot_token)}  {credential_source('telegram', 'bot_token')}")
+    print(f"  mevcut chat id: {mask(S.telegram.chat_id)}  {credential_source('telegram', 'chat_id')}")
     try:
         import getpass
         tok = getpass.getpass("Yeni bot token (boş = değiştirme): ").strip()
@@ -5550,31 +5815,35 @@ def cmd_setup(args: argparse.Namespace) -> int:
         chat = input("Yeni chat id (boş = değiştirme): ").strip()
     except (EOFError, KeyboardInterrupt):
         chat = ""
+    name_of = (lambda keys: _json_name(keys, sp)) if use_json else (lambda keys: _env_name(keys, env))
     vals: dict[str, str] = {}
     if tok:
-        vals[_env_name(_SECRET_ENV[("telegram", "bot_token")], env)] = tok
+        vals[name_of(_SECRET_ENV[("telegram", "bot_token")])] = tok
     if chat:
-        vals[_env_name(_SECRET_ENV[("telegram", "chat_id")], env)] = chat
+        vals[name_of(_SECRET_ENV[("telegram", "chat_id")])] = chat
     if vals:
-        update_env_file(vals, env)
-        os.environ.update(vals)
-        print(f"kaydedildi: {', '.join(vals)} → {env} (izinler 600)")
+        if use_json:
+            update_secrets_json(vals, sp)
+        else:
+            update_env_file(vals, env)
+        kind = "secrets" if use_json else "dotenv"
+        for k, v in vals.items():
+            os.environ[k] = v
+            _CRED_SOURCE[k] = (kind, target.name, v)
+        print(f"kaydedildi: {', '.join(vals)} → {target} (izinler 600)")
     else:
         print("değişiklik yok")
-    S = load_settings(args.config, env)
+    S = settings_from_args(args, env)
     if S.telegram.bot_token and S.telegram.chat_id:
+        r = telegram_check(S.telegram, http_request)
+        print(f"kontrol: OK · bot {r['bot']} · '{r['chat_title']}' ({r['chat_type']})" if r["ok"] else
+              f"kontrol: HATA · {r['error']}")
         try:
             ans = input("Test mesajı gönderilsin mi? [e/H]: ").strip().lower()
         except (EOFError, KeyboardInterrupt):
             ans = ""
         if ans in ("e", "evet", "y", "yes"):
-            async def go() -> int | None:
-                tg = Telegram(S.telegram)
-                task = asyncio.create_task(tg.run())
-                mid = await tg.send(f"STP5M {VERSION}: test mesajı ✅")
-                task.cancel()
-                return mid
-            mid = asyncio.run(go())
+            mid = asyncio.run(send_test_message(S.telegram, http_request))
             print("gönderildi" if mid else "gönderilemedi: token / chat id ve bot'un sohbete ekli olduğunu kontrol edin")
     return 0
 
@@ -5586,6 +5855,8 @@ def cmd_setup(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="stp5m.py", description="Binance USDT-M 5m signal engine (analysis only, no orders)")
     ap.add_argument("--config", default=None, help="JSON settings file (default: stp5m_config.json next to the script)")
+    ap.add_argument("--secrets", default=None,
+                    help="JSON credentials file (default: secrets.json next to the script, used when it exists)")
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("live", help="real-time engine")
     p.add_argument("--seconds", type=float, default=None, help="stop after N seconds (testing)")
@@ -5608,8 +5879,10 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--out", default=str(HERE / "reports" / "stp5m_backtest"))
     p = sub.add_parser("report", help="live forward results stored in SQLite")
     p.add_argument("--db", default=None)
-    p = sub.add_parser("setup", help="store the Telegram token / chat id in .env")
+    p = sub.add_parser("setup", help="change the Telegram token / chat id (in secrets.json if it exists, else .env)")
     p.add_argument("--env", default=None)
+    p = sub.add_parser("check", help="show where the credentials come from (masked) and check the bot, chat and API")
+    p.add_argument("--send-test", action="store_true", help="also send one test message to the signal chat")
     sub.add_parser("selftest", help="built-in checks (no network)")
     return ap
 
@@ -5617,7 +5890,9 @@ def build_parser() -> argparse.ArgumentParser:
 def menu() -> list[str]:
     print(f"STP5M {VERSION} — Binance USDT-M 5m sinyal motoru (yalnızca analiz, emir göndermez)")
     print("  1) Canlı motor (live)\n  2) Telegram ayarı (setup)\n  3) Canlı sonuç raporu (report)\n"
-          "  4) Kendi kendini test (selftest)\n  5) Backtest (son 30 gün)\n  0) Çıkış")
+          "  4) Kendi kendini test (selftest)\n  5) Backtest (son 30 gün)\n"
+          "  6) Ayar kontrolü: secrets.json / Telegram / Binance (check)\n  7) Ayar kontrolü + Telegram test mesajı\n"
+          "  0) Çıkış")
     try:
         c = input("Seçim: ").strip()
     except (EOFError, KeyboardInterrupt):
@@ -5626,7 +5901,8 @@ def menu() -> list[str]:
         end = utc(now_ms() - 2 * DAY, "%Y-%m-%d")
         start = utc(now_ms() - 32 * DAY, "%Y-%m-%d")
         return ["backtest", "--start", start, "--end", end]
-    return {"1": ["live"], "2": ["setup"], "3": ["report"], "4": ["selftest"]}.get(c, [])
+    return {"1": ["live"], "2": ["setup"], "3": ["report"], "4": ["selftest"], "6": ["check"],
+            "7": ["check", "--send-test"]}.get(c, [])
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -5636,6 +5912,9 @@ def main(argv: list[str] | None = None) -> int:
         if not argv:
             return 0
     args = build_parser().parse_args(argv)
+    if args.secrets and not Path(args.secrets).is_file():
+        print(f"secrets file not found: {args.secrets}")
+        return 2
     if args.cmd == "live":
         return cmd_live(args)
     if args.cmd == "research":
@@ -5646,6 +5925,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_report(args)
     if args.cmd == "setup":
         return cmd_setup(args)
+    if args.cmd == "check":
+        return cmd_check(args)
     if args.cmd == "selftest":
         return run_selftest()
     build_parser().print_help()
