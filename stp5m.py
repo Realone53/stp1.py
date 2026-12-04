@@ -138,8 +138,8 @@ class UniverseSettings:
     refresh_min: float = 15.0
     min_quote_volume: float = 20e6       # 24 h USDT volume
     max_spread_bps: float = 8.0
-    min_range_pct: float = 1.5           # 24 h high-low range; dead symbols give no setups
-    max_range_pct: float = 60.0
+    min_range_pct: float = 0.0           # optional 24 h high-low range filter (0 = off, as in the research)
+    max_range_pct: float = 0.0           # 0 = off
     min_listing_days: int = 14
     keep_rank: int = 30                  # hysteresis: a member stays until it falls below this rank
     underlying_types: list[str] = field(default_factory=lambda: ["COIN"])  # crypto only (no TradFi perps)
@@ -181,11 +181,14 @@ class EngineSettings:
     cooldown_after_stop_min: int = 30
     micro_confirm_max_1m: int = 6
     data_stale_s: float = 90.0
-    history_5m: int = 1500
+    history_5m: int = 2400               # >= the research warm-up (8 days of 5m bars)
     history_1m: int = 600
     history_15m: int = 700
     history_1h: int = 600
     oi_poll_s: float = 300.0
+    use_trades: bool = False             # aggTrade stream for signals in play: fills / stops / targets in true order
+    depth_stream: str = "depth@500ms"
+    depth_sample_s: float = 30.0         # same cadence as the archive's bookDepth snapshots
     health_log_s: float = 60.0
     db_path: str = str(DEFAULT_DB)
     log_file: str = str(HERE / "stp5m_data" / "stp5m.log")
@@ -419,7 +422,17 @@ def http_request(url: str, method: str = "GET", body: bytes | None = None, heade
             data = b""
         return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}, data
     except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError, ssl.SSLError, OSError) as e:
-        raise HttpError(f"{method} {url.split('?')[0]}: {e}") from e
+        raise HttpError(f"{method} {redact_url(url)}: {e}") from e
+
+
+def redact_url(url: str) -> str:
+    """URL without query string and without the Telegram bot token (never logged)."""
+    base = url.split("?")[0]
+    i = base.find("/bot")
+    if i >= 0:
+        j = base.find("/", i + 4)
+        base = base[:i] + "/bot***" + (base[j:] if j >= 0 else "")
+    return base
 
 
 # =================================================================================================
@@ -2105,7 +2118,7 @@ class SignalMachine:
       * published limit: expiry -> FILL if price trades THROUGH the entry -> runaway -> 5m invalidation.
         A fill and a stop in the same bar = stop (conservative); targets are not credited in the fill bar.
       * open trade: stop first when stop and target share a bar; TP1 moves the stop to break-even (+fees),
-        effective from the next bar; time exit after max hold; funding at 00/08/16 UTC while open.
+        effective from the next bar; time exit after max hold; funding at the real settlement times (1h, 4h or 8h) while open.
     """
 
     def __init__(self, micro_max: int = 6, funding_fn: Callable[[str, int], float] | None = None):
@@ -2128,6 +2141,9 @@ class SignalMachine:
         s.created_t = t
         s.stop = p.stop
         evs = [self._go(s, SState.SETUP_DETECTED, t, p.setup.label, score=p.score)]
+        if p.d * (price - p.runaway) >= 0:
+            evs.append(self._go(s, SState.CANCELLED, t, "price already moved toward TP1 at detection"))
+            return evs
         dist = p.d * (price - p.entry)
         if p.setup.confirm == "none":
             if p.tt < dist <= p.arm_dist:
@@ -2177,8 +2193,14 @@ class SignalMachine:
         return [self._go(s, SState.ENTRY_FILLED, t_close, "limit filled (traded through)", price=p.entry)]
 
     # ------------------------------------------------------------------ bar processing
-    def on_bar(self, s: Signal, t_open: int, o: float, h: float, l: float, c: float, dr: float) -> list[Event]:
-        """One CLOSED 1m bar. 5m invalidation is checked here when the bar closes a 5m bar."""
+    def on_bar(self, s: Signal, t_open: int, o: float, h: float, l: float, c: float, dr: float,
+               trades_covered: bool = False) -> list[Event]:
+        """One CLOSED 1m bar. 5m invalidation is checked here when the bar closes a 5m bar.
+
+        trades_covered=True (live only): every trade of this minute was already fed through `on_trade`, which
+        handled fills, stops and targets in their true order. The bar then only drives the close/time based
+        rules; its high/low are not used again for fills, stops or targets (the high of a bar can lie before
+        a fill or the low before TP1, and re-using them would invent events)."""
         if s.is_terminal:
             return []
         p, d = s.plan, s.d
@@ -2227,7 +2249,7 @@ class SignalMachine:
         if s.state is SState.LIMIT_ENTRY_SIGNAL:
             if t_open >= p.deadline:
                 return [self._go(s, SState.EXPIRED, p.deadline, "limit not filled in time")]
-            if (l <= p.entry - p.tt) if d > 0 else (h >= p.entry + p.tt):
+            if not trades_covered and ((l <= p.entry - p.tt) if d > 0 else (h >= p.entry + p.tt)):
                 evs = self._fill(s, t_open, t_close)
                 s.mae = max(s.mae, d * (p.entry - (l if d > 0 else h)))
                 if (l <= s.stop) if d > 0 else (h >= s.stop):
@@ -2242,6 +2264,13 @@ class SignalMachine:
             return []
         # open trade
         evs = []
+        if trades_covered:
+            if s.fill_close_t is not None and t_close > s.fill_close_t:
+                s.mfe = max(s.mfe, hi_d - d * p.entry)
+                s.mae = max(s.mae, d * p.entry - lo_d)
+            if s.fill_close_t is not None and t_close >= s.fill_close_t + p.max_hold_ms:
+                return self._exit(s, t_close, c * (1 - d * p.slip_mkt), p.taker, "max holding time")
+            return self._funding(s, t_close)
         s.mfe = max(s.mfe, hi_d - d * p.entry)
         s.mae = max(s.mae, d * p.entry - lo_d)
         if (l <= s.stop) if d > 0 else (h >= s.stop):
@@ -2271,7 +2300,8 @@ class SignalMachine:
         return evs
 
     def _funding(self, s: Signal, t_close: int) -> list[Event]:
-        if t_close % (8 * HOUR) != 0 or s.remaining <= 0:
+        """funding_fn returns the settled rate when a settlement happened exactly at t_close, else 0."""
+        if t_close % HOUR != 0 or s.remaining <= 0:
             return []
         rate = self.funding_fn(s.symbol, t_close)
         if not rate:
@@ -2398,6 +2428,8 @@ def fast_simulate(p: Plan, m: M1, funding: dict[int, float] | None = None, force
         ("CANCELLED", "price traded through the stop level before entry") if kill == stp_i else \
         ("CANCELLED", "structure broken (5m close beyond invalidation)")
     c0 = p.detect_close
+    if d * (c0 - p.runaway) >= 0:
+        return out("CANCELLED", "price already moved toward TP1 at detection", exit_t=int(t_det))
     dist_det = d * (c0 - p.entry)
     dist = cs - entry_s
     pub_i = -2   # -1 means published at detection
@@ -2497,8 +2529,8 @@ def fast_simulate(p: Plan, m: M1, funding: dict[int, float] | None = None, force
         pnl += d * (xp - p.entry) - xp * p.taker
         fees += xp * p.taker
         fund = 0.0
-        if funding and tcl[f] % (8 * HOUR) == 0:
-            fund = d * funding.get(int(tcl[f]), 0.0) * p.entry
+        if funding and int(tcl[f]) in funding:
+            fund = d * funding[int(tcl[f])] * p.entry
             pnl -= fund
         return out("CLOSED", "reverse signal", pub=pub_t, fill=fill_t, exit_t=int(tcl[f]), r=pnl / p.risk_net,
                    fees=fees, fund=fund, mae=mae)
@@ -2573,11 +2605,13 @@ def fast_simulate(p: Plan, m: M1, funding: dict[int, float] | None = None, force
     if last_bar > f:
         mfe = max(0.0, float(hs[f + 1:last_bar + 1].max()) - entry_s)
         mae = max(mae, float(entry_s - ls[f:last_bar + 1].min()))
-    # funding at 8h bar closes while still open after that bar's exits
+    # funding at the real settlement times (8h, 4h or 1h depending on the symbol) while still open after
+    # that bar's exits
     fund = 0.0
     if funding:
         last_bar = exit_bar if exit_bar >= 0 else n - 1
-        fb = np.flatnonzero((tcl[f:last_bar + 1] % (8 * HOUR)) == 0) + f
+        fb = [b for b in range(f, last_bar + 1) if int(tcl[b]) in funding] if last_bar - f < 2000 else \
+            (np.flatnonzero(np.isin(tcl[f:last_bar + 1], np.fromiter(funding.keys(), np.int64))) + f).tolist()
         for b in fb:
             left = 1.0 - sum(fr for kb, fr in exits if kb < b or (kb == b and kb not in forced))
             if left > 1e-9:
@@ -3516,6 +3550,10 @@ def _jsonable(o: Any) -> Any:
         return None if not math.isfinite(float(o)) else float(o)
     if isinstance(o, np.integer):
         return int(o)
+    if isinstance(o, np.bool_):
+        return bool(o)
+    if isinstance(o, np.ndarray):
+        return _jsonable(o.tolist())
     return o
 
 
@@ -3536,7 +3574,7 @@ def research_universe(store: ArchiveStore, S: Settings, start: int, end: int, ou
 
 
 def cmd_research(args: argparse.Namespace) -> int:
-    S = load_settings()
+    S = load_settings(args.config)
     setup_logging(S.engine.log_level, None)
     rs = S.research
     start, split = parse_day(args.start), parse_day(args.split)
@@ -3575,3 +3613,2355 @@ def cmd_research(args: argparse.Namespace) -> int:
         tail = "" if h is None else f"n={h['filled']} avgR={fnum(h['avg_r'], 3)}"
         say(f"{k:34s} {'APPROVED' if v['approved'] else 'rejected':9s} {tail}")
     return 0
+
+
+# =================================================================================================
+# Live layer 1: Binance REST client with a request-weight limiter (public endpoints only)
+# =================================================================================================
+
+class BinanceError(RuntimeError):
+    def __init__(self, status: int, msg: str, fatal: bool = False):
+        super().__init__(f"HTTP {status}: {msg}")
+        self.status, self.fatal = status, fatal
+
+
+def kline_weight(limit: int) -> int:
+    return 1 if limit < 100 else 2 if limit < 500 else 5 if limit <= 1000 else 10
+
+
+class RestClient:
+    """Public USDT-M endpoints. Tracks X-MBX-USED-WEIGHT-1M, backs off on 429 / 418 (Retry-After).
+    No API key is sent: market data endpoints do not need one, so the key never leaves the device."""
+
+    def __init__(self, bs: BinanceSettings, http: Callable[..., tuple[int, dict[str, str], bytes]] = http_request,
+                 clock: Callable[[], float] = time.time):
+        self.base = bs.rest_url.rstrip("/")
+        self.max_w = bs.max_weight_per_min
+        self.timeout = bs.timeout_s
+        self.http = http
+        self.clock = clock
+        self.minute = -1
+        self.used = 0
+        self.banned_until = 0.0
+        self.requests = 0
+        self.errors = 0
+        self._lock = asyncio.Lock()
+
+    async def _reserve(self, w: int) -> None:
+        while True:
+            async with self._lock:
+                now = self.clock()
+                if now < self.banned_until:
+                    wait = self.banned_until - now
+                else:
+                    m = int(now // 60)
+                    if m != self.minute:
+                        self.minute, self.used = m, 0
+                    if self.used + w <= self.max_w:
+                        self.used += w
+                        return
+                    wait = 60.0 - now % 60 + 0.05
+            log.info("REST weight limiter: waiting %.1fs (used %d / %d)", wait, self.used, self.max_w)
+            await asyncio.sleep(wait)
+
+    async def get(self, path: str, params: dict[str, Any] | None = None, weight: int = 1) -> Any:
+        url = self.base + path + ("?" + urllib.parse.urlencode(params) if params else "")
+        delay = 1.0
+        for attempt in range(5):
+            await self._reserve(weight)
+            self.requests += 1
+            try:
+                st, hdr, body = await asyncio.to_thread(self.http, url, "GET", None, {}, self.timeout)
+            except HttpError as e:
+                self.errors += 1
+                log.warning("REST %s network error (%s), retry in %.0fs", path, e, delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30)
+                continue
+            used = hdr.get("x-mbx-used-weight-1m")
+            if used and used.isdigit():
+                async with self._lock:
+                    if int(self.clock() // 60) == self.minute:
+                        self.used = max(self.used, int(used))
+            if st == 200:
+                return jloads(body)
+            self.errors += 1
+            if st in (429, 418):
+                ra = hdr.get("retry-after", "")
+                wait = float(ra) if ra.replace(".", "", 1).isdigit() else (60.0 if st == 429 else 300.0)
+                self.banned_until = self.clock() + wait
+                log.warning("REST %s HTTP %d (rate limit): pausing all requests for %.0fs", path, st, wait)
+                continue
+            if st in (451, 403):
+                raise BinanceError(st, "Binance refuses access from this network/location", fatal=True)
+            if st >= 500:
+                log.warning("REST %s HTTP %d, retry in %.0fs", path, st, delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30)
+                continue
+            raise BinanceError(st, body[:200].decode(errors="replace"))
+        raise BinanceError(0, f"{path}: giving up after retries")
+
+    # ---------------------------------------------------------------- endpoints
+    async def exchange_info(self) -> dict[str, Any]:
+        return await self.get("/fapi/v1/exchangeInfo", weight=1)
+
+    async def tickers_24h(self) -> list[dict[str, Any]]:
+        return await self.get("/fapi/v1/ticker/24hr", weight=40)
+
+    async def book_tickers(self) -> list[dict[str, Any]]:
+        return await self.get("/fapi/v1/ticker/bookTicker", weight=5)
+
+    async def premium_index(self) -> list[dict[str, Any]]:
+        return await self.get("/fapi/v1/premiumIndex", weight=10)
+
+    async def klines(self, symbol: str, interval: str, limit: int = 500, start: int | None = None,
+                     end: int | None = None) -> list[list[Any]]:
+        p: dict[str, Any] = {"symbol": symbol, "interval": interval, "limit": min(limit, 1500)}
+        if start is not None:
+            p["startTime"] = int(start)
+        if end is not None:
+            p["endTime"] = int(end)
+        return await self.get("/fapi/v1/klines", p, weight=kline_weight(p["limit"]))
+
+    async def klines_range(self, symbol: str, interval: str, start: int, end: int) -> list[list[Any]]:
+        """All klines with open time in [start, end] (paged by 1500)."""
+        tf = {"1m": MIN1, "5m": MIN5, "15m": MIN15, "1h": HOUR}[interval]
+        out: list[list[Any]] = []
+        t = start
+        while t <= end:
+            rows = await self.klines(symbol, interval, 1500, t, end)
+            if not rows:
+                break
+            out += rows
+            t = int(rows[-1][0]) + tf
+            if len(rows) < 1500:
+                break
+        return out
+
+    async def depth(self, symbol: str, limit: int = 1000) -> dict[str, Any]:
+        w = 2 if limit <= 50 else 5 if limit <= 100 else 10 if limit <= 500 else 20
+        return await self.get("/fapi/v1/depth", {"symbol": symbol, "limit": limit}, weight=w)
+
+    async def open_interest_hist(self, symbol: str, limit: int = 500) -> list[dict[str, Any]]:
+        return await self.get("/futures/data/openInterestHist", {"symbol": symbol, "period": "5m", "limit": limit})
+
+    async def funding_history(self, symbol: str, limit: int = 100) -> list[dict[str, Any]]:
+        return await self.get("/fapi/v1/fundingRate", {"symbol": symbol, "limit": limit})
+
+
+# =================================================================================================
+# Live layer 2: minimal RFC 6455 WebSocket client (stdlib only, TLS) and a reconnecting stream
+# =================================================================================================
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+class WSClosed(ConnectionError):
+    pass
+
+
+class WebSocket:
+    """Client side of RFC 6455: handshake check, masked frames, ping/pong, fragmentation, close."""
+
+    def __init__(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        self.reader, self.writer = reader, writer
+        self.closed = False
+
+    @classmethod
+    async def connect(cls, url: str, timeout: float = 15.0) -> "WebSocket":
+        u = urllib.parse.urlsplit(url)
+        secure = u.scheme == "wss"
+        host = u.hostname or ""
+        port = u.port or (443 if secure else 80)
+        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port, ssl=ssl_context() if secure else None,
+                                    server_hostname=host if secure else None, limit=2 ** 22), timeout)
+        key = base64.b64encode(os.urandom(16)).decode()
+        hostport = host if port in (80, 443) else f"{host}:{port}"
+        req = (f"GET {path} HTTP/1.1\r\nHost: {hostport}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+               f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\nUser-Agent: stp5m/{VERSION}\r\n\r\n")
+        writer.write(req.encode())
+        await writer.drain()
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout)
+        lines = head.decode(errors="replace").split("\r\n")
+        status = lines[0].split(" ")
+        hdrs = {ln.split(":", 1)[0].strip().lower(): ln.split(":", 1)[1].strip() for ln in lines[1:] if ":" in ln}
+        if len(status) < 2 or status[1] != "101":
+            writer.close()
+            raise WSClosed(f"handshake refused: {lines[0]}")
+        want = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+        if hdrs.get("sec-websocket-accept") != want:
+            writer.close()
+            raise WSClosed("handshake: bad Sec-WebSocket-Accept")
+        return cls(reader, writer)
+
+    async def _send_frame(self, opcode: int, payload: bytes) -> None:
+        n = len(payload)
+        head = bytes([0x80 | opcode])
+        if n < 126:
+            head += bytes([0x80 | n])
+        elif n < 65536:
+            head += bytes([0x80 | 126]) + struct.pack("!H", n)
+        else:
+            head += bytes([0x80 | 127]) + struct.pack("!Q", n)
+        mask = os.urandom(4)
+        if n:
+            arr = np.frombuffer(payload, np.uint8)
+            m = np.frombuffer((mask * (n // 4 + 1))[:n], np.uint8)
+            payload = (arr ^ m).tobytes()
+        self.writer.write(head + mask + payload)
+        await self.writer.drain()
+
+    async def send_text(self, text: str) -> None:
+        if self.closed:
+            raise WSClosed("closed")
+        await self._send_frame(0x1, text.encode())
+
+    async def _read_frame(self) -> tuple[bool, int, bytes]:
+        b0, b1 = await self.reader.readexactly(2)
+        fin, opcode = bool(b0 & 0x80), b0 & 0x0F
+        masked, n = bool(b1 & 0x80), b1 & 0x7F
+        if n == 126:
+            n = struct.unpack("!H", await self.reader.readexactly(2))[0]
+        elif n == 127:
+            n = struct.unpack("!Q", await self.reader.readexactly(8))[0]
+        mask = await self.reader.readexactly(4) if masked else b""
+        data = await self.reader.readexactly(n) if n else b""
+        if masked and n:
+            arr = np.frombuffer(data, np.uint8)
+            m = np.frombuffer((mask * (n // 4 + 1))[:n], np.uint8)
+            data = (arr ^ m).tobytes()
+        return fin, opcode, data
+
+    async def recv(self) -> str | bytes:
+        """Next complete data message. Pings are answered, pongs ignored, close raises WSClosed."""
+        parts: list[bytes] = []
+        first_op = 0
+        while True:
+            try:
+                fin, op, data = await self._read_frame()
+            except (asyncio.IncompleteReadError, ConnectionError, OSError) as e:
+                self.closed = True
+                raise WSClosed(f"connection lost: {e!r}") from e
+            if op == 0x9:
+                with contextlib.suppress(Exception):
+                    await self._send_frame(0xA, data)
+                continue
+            if op == 0xA:
+                continue
+            if op == 0x8:
+                code = struct.unpack("!H", data[:2])[0] if len(data) >= 2 else 1005
+                with contextlib.suppress(Exception):
+                    await self._send_frame(0x8, data[:2])
+                self.closed = True
+                raise WSClosed(f"closed by server (code {code})")
+            if op in (0x1, 0x2):
+                parts, first_op = [data], op
+            elif op == 0x0:
+                parts.append(data)
+            if fin:
+                msg = b"".join(parts)
+                return msg.decode() if first_op == 0x1 else msg
+
+    async def close(self, code: int = 1000) -> None:
+        if not self.closed:
+            self.closed = True
+            with contextlib.suppress(Exception):
+                await self._send_frame(0x8, struct.pack("!H", code))
+        with contextlib.suppress(Exception):
+            self.writer.close()
+
+
+class StreamConn:
+    """One reconnecting combined-stream connection (<base>/stream?streams=a/b/...).
+
+    * stale detection: no message for `stale_s` -> reconnect
+    * proactive reconnect after `max_age_s` (Binance drops connections after 24 h)
+    * exponential back-off with jitter; SUBSCRIBE / UNSUBSCRIBE for universe changes (<= 5 msgs/s)
+    * on_state(connected, streams) lets the owner resync order books and backfill klines after a gap
+    """
+
+    def __init__(self, name: str, base_url: str, on_message: Callable[[str, dict[str, Any]], None],
+                 on_state: Callable[[bool, set[str]], None] | None = None, stale_s: float = 30.0,
+                 max_age_s: float = 23 * 3600, connect: Callable[[str], Any] = WebSocket.connect,
+                 max_streams: int = 200):
+        self.name, self.base = name, base_url.rstrip("/")
+        self.on_message, self.on_state = on_message, on_state or (lambda up, s: None)
+        self.stale_s, self.max_age_s = stale_s, max_age_s
+        self.connect = connect
+        self.max_streams = max_streams
+        self.wanted: set[str] = set()
+        self.active: set[str] = set()
+        self.ws: WebSocket | None = None
+        self.connects = 0
+        self.messages = 0
+        self.last_msg = 0.0
+        self._changed = asyncio.Event()
+        self._stop = False
+        self._req_id = 0
+
+    def set_streams(self, streams: Iterable[str]) -> None:
+        new = set(list(streams)[: self.max_streams])
+        if new != self.wanted:
+            self.wanted = new
+            self._changed.set()
+
+    def url(self, streams: Iterable[str]) -> str:
+        return f"{self.base}/stream?streams={'/'.join(sorted(streams))}"
+
+    async def stop(self) -> None:
+        self._stop = True
+        self._changed.set()
+        if self.ws:
+            await self.ws.close()
+
+    async def _sync_subs(self) -> None:
+        if not self.ws:
+            return
+        add, rem = sorted(self.wanted - self.active), sorted(self.active - self.wanted)
+        for method, items in (("UNSUBSCRIBE", rem), ("SUBSCRIBE", add)):
+            for k in range(0, len(items), 50):
+                self._req_id += 1
+                await self.ws.send_text(json.dumps({"method": method, "params": items[k:k + 50], "id": self._req_id}))
+                await asyncio.sleep(0.25)
+        self.active = set(self.wanted)
+
+    async def run(self) -> None:
+        backoff = 1.0
+        while not self._stop:
+            if not self.wanted:
+                self._changed.clear()
+                await self._changed.wait()
+                continue
+            streams = set(self.wanted)
+            try:
+                self.ws = await asyncio.wait_for(self.connect(self.url(streams)), 20)
+            except (OSError, WSClosed, asyncio.TimeoutError, ssl.SSLError) as e:
+                log.warning("WS %s connect failed: %r; retry in %.0fs", self.name, e, backoff)
+                await asyncio.sleep(backoff * (0.8 + 0.4 * random.random()))
+                backoff = min(backoff * 2, 60.0)
+                continue
+            self.connects += 1
+            self.active = streams
+            born = time.time()
+            self.last_msg = born
+            log.info("WS %s connected (%d streams)", self.name, len(streams))
+            self.on_state(True, set(streams))
+            try:
+                while not self._stop:
+                    if self._changed.is_set():
+                        self._changed.clear()
+                        await self._sync_subs()
+                    if time.time() - born > self.max_age_s:
+                        log.info("WS %s proactive reconnect after %.1f h", self.name, (time.time() - born) / 3600)
+                        break
+                    try:
+                        raw = await asyncio.wait_for(self.ws.recv(), timeout=self.stale_s)
+                    except asyncio.TimeoutError:
+                        log.warning("WS %s stale (no message for %.0fs): reconnecting", self.name, self.stale_s)
+                        break
+                    backoff = 1.0
+                    self.last_msg = time.time()
+                    self.messages += 1
+                    try:
+                        msg = jloads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(msg, dict) and "stream" in msg and "data" in msg:
+                        try:
+                            self.on_message(msg["stream"], msg["data"])
+                        except Exception:  # noqa: BLE001 - a handler bug must not kill the stream
+                            log.exception("WS %s handler error", self.name)
+            except WSClosed as e:
+                log.warning("WS %s: %s", self.name, e)
+            finally:
+                ws, self.ws = self.ws, None
+                if ws:
+                    await ws.close()
+                self.active = set()
+                self.on_state(False, streams)
+            if not self._stop:
+                await asyncio.sleep(backoff * (0.8 + 0.4 * random.random()))
+                backoff = min(backoff * 2, 60.0)
+
+
+# =================================================================================================
+# Live layer 3: local order book (snapshot + diff stream with U / u / pu checks)
+# =================================================================================================
+
+class OrderBook:
+    """Futures diff-depth book. Rules (Binance USDT-M):
+      * buffer stream events, then fetch a REST snapshot (lastUpdateId L)
+      * drop events with u < L; the first applied event must have U <= L <= u
+      * every following event must have pu == previous u, otherwise the book is out of sync -> resync
+    Walls / spoofing are measured from this live book only (no history exists): display, never scored."""
+
+    def __init__(self, symbol: str, max_buffer: int = 5000):
+        self.symbol = symbol
+        self.bids: dict[float, float] = {}
+        self.asks: dict[float, float] = {}
+        self.synced = False
+        self.snapshot_id: int | None = None
+        self.last_u: int | None = None
+        self.buffer: deque[dict[str, Any]] = deque(maxlen=max_buffer)
+        self.resyncs = 0
+        self.last_update_ms = 0
+        self.need_snapshot = True
+        self._walls: dict[tuple[int, float], dict[str, float]] = {}
+        self.spoof_events: deque[dict[str, Any]] = deque(maxlen=50)
+
+    def reset(self, why: str = "") -> None:
+        if self.synced and why:
+            log.info("order book %s out of sync (%s): resync", self.symbol, why)
+            self.resyncs += 1
+        self.synced = False
+        self.need_snapshot = True
+        self.snapshot_id = self.last_u = None
+        self.bids.clear()
+        self.asks.clear()
+
+    @staticmethod
+    def _apply_side(book: dict[float, float], levels: list[list[str]]) -> None:
+        for p, q in levels:
+            pf, qf = float(p), float(q)
+            if qf == 0.0:
+                book.pop(pf, None)
+            else:
+                book[pf] = qf
+
+    def _apply(self, ev: dict[str, Any]) -> None:
+        self._apply_side(self.bids, ev.get("b", []))
+        self._apply_side(self.asks, ev.get("a", []))
+        self.last_u = int(ev["u"])
+        self.last_update_ms = int(ev.get("E") or ev.get("T") or 0)
+
+    def on_event(self, ev: dict[str, Any]) -> None:
+        if not self.synced:
+            self.buffer.append(ev)
+            return
+        U, u, pu = int(ev["U"]), int(ev["u"]), int(ev.get("pu", -1))
+        if self.last_u is None:                       # first event after the snapshot
+            if u < (self.snapshot_id or 0):
+                return
+            if U <= (self.snapshot_id or 0) <= u:
+                self._apply(ev)
+                return
+            self.reset("gap after snapshot")
+            self.buffer.append(ev)
+            return
+        if pu != self.last_u:
+            self.reset(f"pu {pu} != last u {self.last_u}")
+            self.buffer.append(ev)
+            return
+        self._apply(ev)
+
+    def apply_snapshot(self, snap: dict[str, Any]) -> bool:
+        """Install a REST snapshot and replay the buffered events. False: the buffer did not connect (retry)."""
+        L = int(snap["lastUpdateId"])
+        self.bids = {float(p): float(q) for p, q in snap.get("bids", []) if float(q) > 0}
+        self.asks = {float(p): float(q) for p, q in snap.get("asks", []) if float(q) > 0}
+        self.snapshot_id, self.last_u = L, None
+        self.synced = True
+        self.need_snapshot = False
+        buf = list(self.buffer)
+        self.buffer.clear()
+        for ev in buf:
+            self.on_event(ev)
+            if not self.synced:
+                return False
+        return True
+
+    # ---------------------------------------------------------------- reads
+    def best(self) -> tuple[float, float] | None:
+        if not self.synced or not self.bids or not self.asks:
+            return None
+        b, a = max(self.bids), min(self.asks)
+        return (b, a) if b < a else None
+
+    def spread_bps(self) -> float | None:
+        ba = self.best()
+        if ba is None:
+            return None
+        b, a = ba
+        return (a - b) / ((a + b) / 2) * 1e4
+
+    def imbalance(self, pct: float) -> float | None:
+        """(bid notional - ask notional) / total within ±pct of mid. None when the book does not reach the band."""
+        ba = self.best()
+        if ba is None:
+            return None
+        mid = (ba[0] + ba[1]) / 2
+        lo, hi = mid * (1 - pct), mid * (1 + pct)
+        if min(self.bids) > lo or max(self.asks) < hi:
+            return None                                # snapshot depth does not cover the band: unknown
+        bn = sum(p * q for p, q in self.bids.items() if p >= lo)
+        an = sum(p * q for p, q in self.asks.items() if p <= hi)
+        return (bn - an) / (bn + an) if bn + an > 0 else None
+
+    def walls(self, pct: float = 0.01, mult: float = 8.0, now_ms: int = 0) -> list[dict[str, Any]]:
+        """Levels whose notional is >= mult x the median level notional within ±pct. Tracks walls that vanish
+        within 30 s while price never reached them (a spoofing hint, display only)."""
+        ba = self.best()
+        if ba is None:
+            return []
+        mid = (ba[0] + ba[1]) / 2
+        out: list[dict[str, Any]] = []
+        for side, book, sgn in (("bid", self.bids, -1), ("ask", self.asks, 1)):
+            lv = [(p, p * q) for p, q in book.items() if abs(p / mid - 1) <= pct]
+            if len(lv) < 10:
+                continue
+            med = float(np.median([n for _, n in lv]))
+            for p, n in lv:
+                if med > 0 and n >= mult * med:
+                    out.append({"side": side, "price": p, "notional": n, "x_median": n / med,
+                                "dist_pct": sgn * (p / mid - 1) * 100})
+        if now_ms:
+            seen = {(1 if w["side"] == "ask" else -1, w["price"]) for w in out}
+            for key in list(self._walls):
+                if key not in seen:
+                    info = self._walls.pop(key)
+                    side, price = key
+                    reached = (mid >= price) if side == 1 else (mid <= price)
+                    if now_ms - info["since"] <= 30_000 and not reached:
+                        self.spoof_events.append({"t": now_ms, "side": "ask" if side == 1 else "bid", "price": price,
+                                                  "notional": info["notional"], "lived_ms": now_ms - info["since"]})
+            for w in out:
+                key = (1 if w["side"] == "ask" else -1, w["price"])
+                self._walls.setdefault(key, {"since": now_ms, "notional": w["notional"]})
+        return sorted(out, key=lambda w: -w["notional"])[:6]
+
+
+# =================================================================================================
+# Live layer 4: SQLite persistence (signals, events, sent-message ledger) — restart safe, no resends
+# =================================================================================================
+
+def plan_to_dict(p: Plan) -> dict[str, Any]:
+    return _jsonable(dataclasses.asdict(p))
+
+
+def plan_from_dict(d: dict[str, Any]) -> Plan:
+    d = dict(d)
+    st = dict(d.pop("setup"))
+    st["hints"] = [tuple(h) for h in st.get("hints", [])]
+    setup = Setup(**st)
+    d["targets"] = [tuple(x) for x in d.get("targets", [])]
+    return Plan(setup=setup, **d)
+
+
+SIGNAL_FIELDS = ("created_t", "approved", "shadow", "publish_t", "publish_price", "fill_t", "fill_close_t", "stop",
+                 "tp_hits", "remaining", "pnl", "fees", "funding", "exit_t", "close_reason", "micro_count", "mfe",
+                 "mae", "telegram_msg_id", "version")
+
+
+def signal_to_dict(s: Signal) -> dict[str, Any]:
+    d = {k: getattr(s, k) for k in SIGNAL_FIELDS}
+    d.update(id=s.id, state=s.state.value, plan=plan_to_dict(s.plan), n_events=len(s.events))
+    return _jsonable(d)
+
+
+def signal_from_dict(d: dict[str, Any]) -> Signal:
+    s = Signal(id=d["id"], plan=plan_from_dict(d["plan"]), state=SState(d["state"]))
+    for k in SIGNAL_FIELDS:
+        if k in d:
+            setattr(s, k, d[k])
+    s.events = []
+    return s
+
+
+class Storage:
+    """SQLite in WAL mode. Every state change is written before anything is sent to Telegram."""
+
+    SCHEMA = """
+    CREATE TABLE IF NOT EXISTS signals (
+        id TEXT PRIMARY KEY, symbol TEXT, strategy TEXT, direction INTEGER, state TEXT, approved INTEGER,
+        shadow INTEGER, created_t INTEGER, publish_t INTEGER, fill_t INTEGER, exit_t INTEGER, r REAL,
+        score REAL, regime TEXT, last_bar_t INTEGER, body TEXT, updated_t INTEGER);
+    CREATE INDEX IF NOT EXISTS ix_signals_state ON signals(state);
+    CREATE TABLE IF NOT EXISTS events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, signal_id TEXT, t INTEGER, kind TEXT, state TEXT, reason TEXT, data TEXT);
+    CREATE INDEX IF NOT EXISTS ix_events_sig ON events(signal_id);
+    CREATE TABLE IF NOT EXISTS sent (
+        key TEXT PRIMARY KEY, signal_id TEXT, t INTEGER, status TEXT, msg_id INTEGER);
+    CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
+    """
+
+    def __init__(self, path: str):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
+        self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA synchronous=NORMAL")
+        self.db.executescript(self.SCHEMA)
+
+    def close(self) -> None:
+        with contextlib.suppress(sqlite3.Error):
+            self.db.close()
+
+    def save_signal(self, s: Signal, last_bar_t: int | None = None, events: list[Event] | None = None) -> None:
+        body = json.dumps(signal_to_dict(s), separators=(",", ":"))
+        with self.db:
+            self.db.execute("BEGIN")
+            self.db.execute(
+                "INSERT INTO signals(id, symbol, strategy, direction, state, approved, shadow, created_t, publish_t, fill_t,"
+                " exit_t, r, score, regime, last_bar_t, body, updated_t) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+                " ON CONFLICT(id) DO UPDATE SET state=excluded.state, approved=excluded.approved, shadow=excluded.shadow,"
+                " publish_t=excluded.publish_t, fill_t=excluded.fill_t, exit_t=excluded.exit_t, r=excluded.r,"
+                " last_bar_t=COALESCE(excluded.last_bar_t, signals.last_bar_t), body=excluded.body,"
+                " updated_t=excluded.updated_t",
+                (s.id, s.symbol, s.plan.setup.strategy, s.d, s.state.value, int(s.approved), int(s.shadow), s.created_t,
+                 s.publish_t, s.fill_t, s.exit_t, s.r if s.state is SState.CLOSED else None, s.plan.score,
+                 REGIMES.get(s.plan.regime, "RANGE"), last_bar_t, body, now_ms()))
+            for ev in events or []:
+                self.db.execute("INSERT INTO events(signal_id, t, kind, state, reason, data) VALUES (?,?,?,?,?,?)",
+                                (s.id, ev.t, ev.kind, ev.state, ev.reason, json.dumps(_jsonable(ev.data))))
+
+    def load_open(self) -> list[tuple[Signal, int | None]]:
+        rows = self.db.execute("SELECT body, last_bar_t FROM signals WHERE state NOT IN ('CANCELLED','EXPIRED','CLOSED')")
+        out = []
+        for body, last in rows.fetchall():
+            try:
+                out.append((signal_from_dict(json.loads(body)), last))
+            except (ValueError, TypeError, KeyError) as e:
+                log.error("cannot restore a signal from the database: %r", e)
+        return out
+
+    # ---------------------------------------------------------------- sent-message ledger (dedupe)
+    def claim(self, key: str, signal_id: str) -> bool:
+        """Reserve a message key BEFORE sending. False when it was already claimed (sent or in flight before a
+        restart): the message is never sent twice."""
+        try:
+            with self.db:
+                self.db.execute("INSERT INTO sent(key, signal_id, t, status) VALUES (?,?,?, 'claimed')",
+                                (key, signal_id, now_ms()))
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+    def mark_sent(self, key: str, msg_id: int | None, ok: bool) -> None:
+        with self.db:
+            self.db.execute("UPDATE sent SET status=?, msg_id=? WHERE key=?", ("sent" if ok else "failed", msg_id, key))
+
+    def sent_status(self, key: str) -> str | None:
+        row = self.db.execute("SELECT status FROM sent WHERE key=?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def kv_get(self, key: str, default: str | None = None) -> str | None:
+        row = self.db.execute("SELECT value FROM kv WHERE key=?", (key,)).fetchone()
+        return row[0] if row else default
+
+    def kv_set(self, key: str, value: str) -> None:
+        with self.db:
+            self.db.execute("INSERT INTO kv(key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                            (key, value))
+
+    def closed_trades(self) -> list[dict[str, Any]]:
+        rows = self.db.execute("SELECT id, symbol, strategy, direction, shadow, approved, regime, score, fill_t, exit_t, r,"
+                               " body FROM signals WHERE state='CLOSED' AND fill_t IS NOT NULL ORDER BY exit_t")
+        cols = ["id", "symbol", "strategy", "dir", "shadow", "approved", "regime", "score", "fill_t", "exit_t", "r", "body"]
+        return [dict(zip(cols, r)) for r in rows.fetchall()]
+
+    def counts(self) -> dict[str, int]:
+        return {st: n for st, n in self.db.execute("SELECT state, COUNT(*) FROM signals GROUP BY state").fetchall()}
+
+
+# =================================================================================================
+# Live layer 5: Telegram (queue, per-chat pacing, 429 retry_after, reply threading)
+# =================================================================================================
+
+class Telegram:
+    def __init__(self, ts: TelegramSettings, http: Callable[..., tuple[int, dict[str, str], bytes]] = http_request,
+                 clock: Callable[[], float] = time.monotonic):
+        self.ts = ts
+        self.http = http
+        self.clock = clock
+        self.queue: asyncio.Queue[tuple[str, str, int | None, asyncio.Future]] = asyncio.Queue()
+        self.last_sent: dict[str, float] = {}
+        self.window: deque[float] = deque()
+        self.sent = 0
+        self.failed = 0
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.ts.enabled and self.ts.bot_token and self.ts.chat_id)
+
+    def send(self, text: str, chat_id: str | None = None, reply_to: int | None = None) -> asyncio.Future:
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        chat = chat_id or self.ts.chat_id
+        if not self.configured or not chat:
+            fut.set_result(None)
+            return fut
+        self.queue.put_nowait((chat, text, reply_to, fut))
+        return fut
+
+    def admin(self, text: str) -> asyncio.Future:
+        return self.send(text, chat_id=self.ts.admin_chat_id or None) if self.ts.admin_chat_id else self.send_none()
+
+    def send_none(self) -> asyncio.Future:
+        fut: asyncio.Future = asyncio.get_running_loop().create_future()
+        fut.set_result(None)
+        return fut
+
+    async def _pace(self, chat: str) -> None:
+        while True:
+            now = self.clock()
+            while self.window and now - self.window[0] > 60:
+                self.window.popleft()
+            wait = 0.0
+            if len(self.window) >= self.ts.max_per_minute:
+                wait = 60 - (now - self.window[0]) + 0.05
+            last = self.last_sent.get(chat)
+            if last is not None:
+                wait = max(wait, self.ts.min_interval_s - (now - last))
+            if wait <= 0:
+                return
+            await asyncio.sleep(wait)
+
+    async def _post(self, chat: str, text: str, reply_to: int | None) -> int | None:
+        url = f"{self.ts.api_base.rstrip('/')}/bot{self.ts.bot_token}/sendMessage"
+        payload: dict[str, Any] = {"chat_id": chat, "text": text, "parse_mode": "HTML",
+                                   "disable_web_page_preview": True}
+        if reply_to:
+            payload["reply_to_message_id"] = reply_to
+            payload["allow_sending_without_reply"] = True
+        delay = 2.0
+        for attempt in range(self.ts.max_attempts):
+            await self._pace(chat)
+            try:
+                st, _, body = await asyncio.to_thread(self.http, url, "POST", json.dumps(payload).encode(),
+                                                      {"Content-Type": "application/json"}, 15.0)
+            except HttpError as e:
+                log.warning("Telegram network error (%s); retry in %.0fs", e, delay)
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 60)
+                continue
+            now = self.clock()
+            self.last_sent[chat] = now
+            self.window.append(now)
+            try:
+                res = json.loads(body or b"{}")
+            except ValueError:
+                res = {}
+            if st == 200 and res.get("ok"):
+                return int(res["result"]["message_id"])
+            if st == 429:
+                ra = float((res.get("parameters") or {}).get("retry_after", 5))
+                log.warning("Telegram rate limit: waiting %.0fs", ra)
+                await asyncio.sleep(ra + 0.5)
+                continue
+            if st == 400 and "parse" in str(res.get("description", "")).lower() and payload.get("parse_mode"):
+                payload.pop("parse_mode")                  # never lose a signal over HTML formatting
+                payload["text"] = html.unescape(re_strip_tags(text))
+                continue
+            if st in (401, 403, 404):
+                log.error("Telegram refused the message (HTTP %d: %s). Check the token / chat id with "
+                          "`python stp5m.py setup`.", st, res.get("description", ""))
+                return None
+            log.warning("Telegram HTTP %d (%s); retry in %.0fs", st, res.get("description", ""), delay)
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 60)
+        return None
+
+    async def run(self) -> None:
+        while True:
+            chat, text, reply_to, fut = await self.queue.get()
+            try:
+                mid = await self._post(chat, text, reply_to)
+            except Exception as e:  # noqa: BLE001
+                log.exception("Telegram worker error")
+                mid = None
+                if not fut.done():
+                    fut.set_exception(e)
+            if mid is None:
+                self.failed += 1
+            else:
+                self.sent += 1
+            if not fut.done():
+                fut.set_result(mid)
+
+
+def re_strip_tags(text: str) -> str:
+    out, depth = [], 0
+    for ch in text:
+        if ch == "<":
+            depth += 1
+        elif ch == ">" and depth:
+            depth -= 1
+        elif not depth:
+            out.append(ch)
+    return "".join(out)
+
+
+# =================================================================================================
+# Live layer 6: message formatting (Turkish UI, numbers from the plan only)
+# =================================================================================================
+
+TR_OFFSET_MS = 3 * HOUR     # Türkiye saati (UTC+3, yaz/kış saati yok)
+
+
+def tstr(ms: int | float | None) -> str:
+    if ms is None:
+        return "–"
+    return f"{utc(ms, '%H:%M')} UTC ({utc(ms + TR_OFFSET_MS, '%H:%M')} TR)"
+
+
+def pfmt(x: float, tick: float) -> str:
+    nd = max(0, min(10, -int(math.floor(math.log10(tick))) if tick > 0 else 4))
+    return f"{x:.{nd}f}"
+
+
+def evidence_line(strategy: str, d: int) -> str:
+    key = f"{strategy}:{'LONG' if d > 0 else 'SHORT'}"
+    ev = STRATEGY_EVIDENCE.get(key)
+    if not ev or not ev.get("n"):
+        return "Geçmiş test: bu strateji/yön için ölçülmüş kayıt yok (KANITSIZ)"
+    ci = ev.get("ci")
+    ci_txt = f" [%95 GA {ci[0]:+.2f}, {ci[1]:+.2f}]" if ci else ""
+    win = f" · kazanma %{ev['win'] * 100:.0f}" if ev.get("win") is not None else ""
+    verdict = "ONAYLI" if ev.get("approved") else "ONAYSIZ"
+    return (f"Geçmiş test ({APPROVALS_PERIOD or '–'}, saklı dönem, ücretler dahil): {ev['n']} işlem{win} · "
+            f"ort. {ev['avg_r']:+.2f}R{ci_txt} → {verdict}")
+
+
+def format_signal(s: Signal, live: dict[str, Any] | None = None) -> str:
+    p, st = s.plan, s.plan.setup
+    tick = p.tick
+    side = "🟢 LONG" if s.d > 0 else "🔴 SHORT"
+    e = html.escape
+    L = []
+    if not s.approved:
+        L.append("⚠️ <b>ONAYSIZ STRATEJİ</b>: ön-kayıtlı geçmiş testi geçmedi; yalnızca bilgi amaçlı.")
+    L.append(f"<b>{e(st.symbol)}</b> {side} · 5m (bağlam 15m/1h) · LIMIT giriş")
+    L.append(f"Strateji: <b>{e(st.strategy)}</b> — {e(st.label)}")
+    L.append(f"Rejim: {REGIMES.get(p.regime, 'RANGE')} · Volatilite: {VOL_STATES.get(p.vol_state, 'NORMAL_VOL')}")
+    L.append("")
+    L.append(f"Giriş bölgesi: <code>{pfmt(p.zone_lo, tick)} – {pfmt(p.zone_hi, tick)}</code>")
+    L.append(f"İdeal limit: <code>{pfmt(p.entry, tick)}</code> (fiyatı kovalamayın)")
+    L.append(f"Stop: <code>{pfmt(p.stop, tick)}</code> (yapısal; spread + kayma + volatilite payı dahil)")
+    for k, ((tp, why), r) in enumerate(zip(p.targets, p.tp_net_r)):
+        L.append(f"TP{k + 1}: <code>{pfmt(tp, tick)}</code> · net {r:+.2f}R · %{p.alloc[k] * 100:.0f} · {e(why)}")
+    L.append(f"Net R/R (TP1, maliyet sonrası): {p.tp_net_r[0]:.2f} · maliyet {p.cost_r:.2f}R · spread {p.spread_bps:.1f} bps")
+    L.append(f"Skor: {p.score:.0f}/100 ({p.grade})")
+    L.append("")
+    L.append("İptal koşulları:")
+    L.append(f"• {tstr(p.deadline)} itibarıyla dolmazsa iptal")
+    L.append(f"• 5m kapanış <code>{pfmt(p.invalidation, tick)}</code> {'altında' if s.d > 0 else 'üstünde'} ise iptal")
+    L.append(f"• Fiyat dolmadan <code>{pfmt(p.runaway, tick)}</code> seviyesine giderse iptal (kovalanmaz)")
+    L.append(f"• TP1 sonrası stop başabaşa (+ücret): <code>{pfmt(p.be_price, tick)}</code>; en uzun tutma {p.max_hold_ms // HOUR} saat")
+    if live:
+        if live.get("walls"):
+            w = live["walls"][0]
+            L.append(f"Defter (canlı, bilgi): en büyük {('alış' if w['side'] == 'bid' else 'satış')} duvarı "
+                     f"<code>{pfmt(w['price'], tick)}</code> ({w['x_median']:.0f}× medyan)")
+        if live.get("spoof"):
+            L.append(f"Defter: son 5 dk'da {live['spoof']} kez kaybolan duvar (spoofing şüphesi, skora girmez)")
+    if p.missing:
+        L.append(f"Eksik veri (tahminle doldurulmadı): {', '.join(p.missing)}")
+    L.append("")
+    L.append(evidence_line(st.strategy, s.d))
+    L.append(f"Yayın: {tstr(s.publish_t)} · ID <code>{e(s.id)}</code>")
+    L.append("<i>Bu bir işlem önerisi değil, analiz çıktısıdır. Sistem emir göndermez.</i>")
+    return "\n".join(L)
+
+
+def format_update(s: Signal, ev: Event) -> str | None:
+    p, tick = s.plan, s.plan.tick
+    sym = html.escape(s.symbol)
+    if ev.kind == "tp":
+        k = int(ev.reason.replace("TP", "").split()[0]) if ev.reason.startswith("TP") else 0
+        return f"✅ {sym} {s.plan.setup.side} TP{k} gerçekleşti: <code>{pfmt(ev.data.get('price', 0), tick)}</code>"
+    if ev.kind == "stop_moved":
+        return f"🔒 {sym}: stop başabaşa çekildi <code>{pfmt(ev.data.get('stop', 0), tick)}</code>"
+    if ev.kind != "state":
+        return None
+    if ev.state == SState.ENTRY_FILLED.value:
+        return f"📥 {sym} limit doldu: <code>{pfmt(p.entry, tick)}</code> · stop <code>{pfmt(s.stop, tick)}</code>"
+    if ev.state == SState.CLOSED.value:
+        return f"🏁 {sym} kapandı ({html.escape(ev.reason)}): net {s.r:+.2f}R (ücret + funding dahil)"
+    if ev.state in (SState.CANCELLED.value, SState.EXPIRED.value):
+        return f"✖️ {sym} sinyali iptal: {html.escape(ev.reason)} (giriş yapılmadıysa emri iptal edin)"
+    return None
+
+
+# =================================================================================================
+# Live layer 7: universe selection (same ranking as the research: USDT volume, crypto perpetuals only)
+# =================================================================================================
+
+def eligible_symbols(info: dict[str, Any], us: UniverseSettings, excluded: set[str], now: int) -> dict[str, float]:
+    """symbol -> tick size for USDT-M perpetuals that may enter the universe."""
+    out: dict[str, float] = {}
+    for s in info.get("symbols", []):
+        sym = s.get("symbol", "")
+        if (s.get("contractType") != "PERPETUAL" or s.get("quoteAsset") != "USDT" or s.get("status") != "TRADING"
+                or sym in excluded or sym in us.exclude):
+            continue
+        if us.underlying_types and s.get("underlyingType", "COIN") not in us.underlying_types:
+            continue
+        if int(s.get("onboardDate", 0)) > now - us.min_listing_days * DAY:
+            continue
+        tick = 0.0
+        for f in s.get("filters", []):
+            if f.get("filterType") == "PRICE_FILTER":
+                tick = float(f.get("tickSize", 0) or 0)
+        out[sym] = tick
+    return out
+
+
+def select_universe(eligible: dict[str, float], tickers: list[dict[str, Any]], books: list[dict[str, Any]],
+                    us: UniverseSettings, current: list[str]) -> tuple[list[str], dict[str, dict[str, float]]]:
+    """Rank by 24 h USDT volume (liquidity), drop wide spreads (cost) and optional range filters (volatility).
+    Hysteresis: a current member stays while it is still eligible and ranked within `keep_rank`."""
+    bk = {b["symbol"]: b for b in books if "symbol" in b}
+    rows: list[tuple[float, str, dict[str, float]]] = []
+    for t in tickers:
+        sym = t.get("symbol", "")
+        if sym not in eligible:
+            continue
+        qv = float(t.get("quoteVolume", 0) or 0)
+        hi, lo = float(t.get("highPrice", 0) or 0), float(t.get("lowPrice", 0) or 0)
+        rng = (hi - lo) / lo * 100 if lo > 0 else 0.0
+        b = bk.get(sym)
+        spread = None
+        if b:
+            bid, ask = float(b.get("bidPrice", 0) or 0), float(b.get("askPrice", 0) or 0)
+            if bid > 0 and ask > bid:
+                spread = (ask - bid) / ((ask + bid) / 2) * 1e4
+        info = {"qv": qv, "range_pct": rng, "spread_bps": spread if spread is not None else float("nan")}
+        if qv < us.min_quote_volume or spread is None or spread > us.max_spread_bps:
+            continue
+        if us.min_range_pct and rng < us.min_range_pct:
+            continue
+        if us.max_range_pct and rng > us.max_range_pct:
+            continue
+        rows.append((qv, sym, info))
+    rows.sort(reverse=True)
+    rank = {sym: k for k, (_, sym, _) in enumerate(rows)}
+    keep = [s for s in current if s in rank and rank[s] < us.keep_rank]
+    out = sorted(keep, key=lambda s: rank[s])[: us.top_n]
+    for _, sym, _ in rows:
+        if len(out) >= us.top_n:
+            break
+        if sym not in out:
+            out.append(sym)
+    return out, {sym: info for _, sym, info in rows}
+
+
+# =================================================================================================
+# Live layer 8: the engine
+# =================================================================================================
+
+def kline_row_from_ws(k: dict[str, Any]) -> list[Any]:
+    return [k["t"], k["o"], k["h"], k["l"], k["c"], k["v"], k["T"], k["q"], k["n"], k["V"], k["Q"], 0]
+
+
+class SymState:
+    def __init__(self, symbol: str, S: Settings):
+        self.symbol = symbol
+        self.S = S
+        self.tick = 0.0
+        self.m1 = Bars(MIN1)
+        self.m5 = Bars(MIN5)
+        self.m15 = Bars(MIN15)
+        self.h1 = Bars(HOUR)
+        self.oi: dict[int, float] = {}
+        self.depth: deque[tuple[int, float, float]] = deque(maxlen=int(S.engine.history_5m * 10 + 100))
+        self.funding: dict[int, float] = {}
+        self.next_funding: tuple[int, float] | None = None
+        self.book = OrderBook(symbol)
+        self.snapshot_task: asyncio.Task | None = None
+        self.ready = False
+        self.loading = False
+        self.last_1m_t = 0
+        self.trade_cov_since: int | None = None
+        self.F: Features | None = None
+        self.last_analyzed = 0
+
+    def add_1m(self, b: Bars) -> None:
+        E = self.S.engine
+        self.m1 = self.m1.concat(b).tail(E.history_1m)
+        t_close = int(b.t[-1]) + MIN1
+        for tf, attr, hist in ((MIN5, "m5", E.history_5m), (MIN15, "m15", E.history_15m), (HOUR, "h1", E.history_1h)):
+            if t_close % tf:
+                continue
+            k0 = int(np.searchsorted(self.m1.t, t_close - tf, side="left"))
+            sub = self.m1.slice(k0)
+            agg = sub.aggregate(tf)
+            if len(agg) == 0:
+                continue
+            last = agg.slice(len(agg) - 1)
+            if int(last.t[0]) != t_close - tf:
+                continue
+            setattr(self, attr, getattr(self, attr).concat(last).tail(hist))
+
+    def ext(self) -> ExtSeries:
+        oi = None
+        if self.oi:
+            ks = sorted(self.oi)
+            oi = (np.array(ks, np.int64), np.array([self.oi[k] for k in ks]))
+        dep = None
+        if self.depth:
+            a = np.array(self.depth)
+            dep = (a[:, 0].astype(np.int64), a[:, 1], a[:, 2])
+        fu = None
+        if self.funding:
+            ks = sorted(self.funding)
+            fu = (np.array(ks, np.int64), np.array([self.funding[k] for k in ks]))
+        return ExtSeries(oi, dep, fu)
+
+
+class LiveEngine:
+    """WebSocket-first live engine. Detection at 5m closes, state machine on closed 1m bars (and optionally on
+    trades), Telegram only for approved, published limit signals; everything is persisted in SQLite."""
+
+    def __init__(self, S: Settings, rest: RestClient | None = None, tg: Telegram | None = None,
+                 store: Storage | None = None, connect: Callable[[str], Any] = WebSocket.connect,
+                 clock: Callable[[], int] = now_ms):
+        self.S = S
+        self.clock = clock
+        self.rest = rest or RestClient(S.binance)
+        self.tg = tg or Telegram(S.telegram)
+        self.store = store or Storage(S.engine.db_path)
+        self.planner = TradePlanner(S)
+        self.machine = SignalMachine(S.engine.micro_confirm_max_1m, self.funding_rate)
+        self.syms: dict[str, SymState] = {}
+        self.members: list[str] = []
+        self.universe_info: dict[str, dict[str, float]] = {}
+        self.eligible: dict[str, float] = {}
+        self.active: dict[str, Signal] = {}          # non-terminal signals, real and shadow
+        self.cool: dict[str, int] = {}
+        self.btcF: Features | None = None
+        self.btc_done: dict[int, asyncio.Event] = {}
+        self.bar_q: asyncio.Queue[tuple[str, list[Any], bool]] = asyncio.Queue()
+        self.analysis_q: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
+        self.tasks: set[asyncio.Task] = set()
+        self.pub_futs: dict[str, asyncio.Future] = {}
+        self.stats: dict[str, int] = defaultdict(int)
+        self.fatal: str | None = None
+        self.stopping = False
+        bs = S.binance
+        self.market = StreamConn("market", bs.ws_market_url, self.on_market, self.on_market_state, bs.stale_stream_s,
+                                 bs.proactive_reconnect_h * 3600, connect, bs.max_streams_per_conn)
+        self.public = StreamConn("public", bs.ws_public_url, self.on_public, self.on_public_state, bs.stale_stream_s,
+                                 bs.proactive_reconnect_h * 3600, connect, bs.max_streams_per_conn)
+
+    # ------------------------------------------------------------------ helpers
+    def spawn(self, coro: Any, name: str = "") -> asyncio.Task:
+        t = asyncio.create_task(coro, name=name or None)
+        self.tasks.add(t)
+        t.add_done_callback(self._task_done)
+        return t
+
+    def _task_done(self, t: asyncio.Task) -> None:
+        self.tasks.discard(t)
+        if not t.cancelled() and t.exception() is not None:
+            e = t.exception()
+            if isinstance(e, BinanceError) and e.fatal:
+                self.fatal = str(e)
+            log.error("task %s failed: %r", t.get_name(), e, exc_info=e)
+
+    def funding_rate(self, sym: str, t: int) -> float:
+        st = self.syms.get(sym)
+        if st is None:
+            return 0.0
+        if t in st.funding:
+            return st.funding[t]
+        if st.next_funding and st.next_funding[0] == t:
+            return st.next_funding[1]             # premiumIndex rate polled shortly before this settlement
+        return 0.0
+
+    def watch_set(self) -> list[str]:
+        ctx = self.S.universe.context_symbol
+        need = set(self.members) | {s.symbol for s in self.active.values()} | {ctx}
+        return sorted(need)
+
+    def update_streams(self) -> None:
+        w = [s for s in self.watch_set() if s in self.syms]
+        mk = [f"{s.lower()}@kline_1m" for s in w]
+        if self.S.engine.use_trades:
+            inplay = {s.symbol for s in self.active.values() if s.state in (SState.LIMIT_ENTRY_SIGNAL, *OPEN_STATES)}
+            mk += [f"{s.lower()}@aggTrade" for s in sorted(inplay) if s in self.syms]
+        self.market.set_streams(mk)
+        self.public.set_streams([f"{s.lower()}@{self.S.engine.depth_stream}" for s in w])
+
+    # ------------------------------------------------------------------ websocket callbacks
+    def on_market(self, stream: str, data: dict[str, Any]) -> None:
+        if data.get("e") == "kline":
+            k = data["k"]
+            if k.get("x") and k.get("s") in self.syms:
+                self.bar_q.put_nowait((k["s"], kline_row_from_ws(k), True))
+        elif data.get("e") == "aggTrade":
+            sym = data.get("s")
+            st = self.syms.get(sym)
+            if st is None:
+                return
+            t = int(data["T"])
+            if st.trade_cov_since is None:
+                st.trade_cov_since = t - t % MIN1 + MIN1     # coverage starts with the next full minute
+            price = float(data["p"])
+            for s in [x for x in self.active.values() if x.symbol == sym]:
+                evs = self.machine.on_trade(s, t, price)
+                if evs:
+                    self.handle_events(s, evs, None)
+
+    def on_market_state(self, up: bool, streams: set[str]) -> None:
+        for st in self.syms.values():
+            st.trade_cov_since = None
+        self.stats["market_ws_" + ("up" if up else "down")] += 1
+
+    def on_public(self, stream: str, data: dict[str, Any]) -> None:
+        if data.get("e") != "depthUpdate":
+            return
+        st = self.syms.get(data.get("s", ""))
+        if st is None:
+            return
+        st.book.on_event(data)
+        if st.book.need_snapshot and (st.snapshot_task is None or st.snapshot_task.done()):
+            st.snapshot_task = self.spawn(self.load_snapshot(st), f"snapshot-{st.symbol}")
+
+    def on_public_state(self, up: bool, streams: set[str]) -> None:
+        for st in self.syms.values():
+            st.book.reset("stream reconnect" if up else "stream down")
+            st.book.buffer.clear()
+        self.stats["public_ws_" + ("up" if up else "down")] += 1
+
+    async def load_snapshot(self, st: SymState) -> None:
+        for attempt in range(5):
+            await asyncio.sleep(0.5 + attempt)
+            if not st.book.buffer:
+                continue
+            snap = await self.rest.depth(st.symbol, self.S.binance.depth_snapshot_limit)
+            if st.book.apply_snapshot(snap):
+                self.stats["book_syncs"] += 1
+                return
+        log.warning("order book %s: could not sync after 5 snapshots", st.symbol)
+
+    # ------------------------------------------------------------------ history bootstrap
+    async def bootstrap(self, sym: str) -> None:
+        st = self.syms.setdefault(sym, SymState(sym, self.S))
+        if st.ready or st.loading:
+            return
+        st.loading = True
+        E = self.S.engine
+        try:
+            now = self.clock()
+            last_closed = now - now % MIN1 - MIN1
+            st.tick = self.eligible.get(sym, 0.0)
+            for tf, attr, hist in ((MIN5, "m5", E.history_5m), (MIN15, "m15", E.history_15m), (HOUR, "h1", E.history_1h)):
+                iv = {MIN5: "5m", MIN15: "15m", HOUR: "1h"}[tf]
+                start = now - now % tf - hist * tf
+                rows = await self.rest.klines_range(sym, iv, start, now - now % tf - tf)
+                b = Bars.from_rows(tf, [r for r in rows if int(r[0]) + tf <= now])
+                setattr(st, attr, b.tail(hist))
+            rows = await self.rest.klines(sym, "1m", min(E.history_1m, 1500))
+            st.m1 = Bars.from_rows(MIN1, [r for r in rows if int(r[0]) <= last_closed]).tail(E.history_1m)
+            st.last_1m_t = int(st.m1.t[-1]) if len(st.m1) else 0
+            with contextlib.suppress(BinanceError):
+                for r in await self.rest.open_interest_hist(sym, 500):
+                    st.oi[int(r["timestamp"]) + MIN5] = float(r["sumOpenInterest"])
+            with contextlib.suppress(BinanceError):
+                for r in await self.rest.funding_history(sym, 100):
+                    t = int(r["fundingTime"]) // MIN1 * MIN1
+                    st.funding[t] = float(r["fundingRate"])
+            st.ready = True
+            log.info("%s history loaded: 1m %d, 5m %d, 15m %d, 1h %d, OI %d, funding %d", sym, len(st.m1), len(st.m5),
+                     len(st.m15), len(st.h1), len(st.oi), len(st.funding))
+        finally:
+            st.loading = False
+
+    # ------------------------------------------------------------------ 1m bars -> state machines
+    async def bar_worker(self) -> None:
+        while True:
+            sym, row, from_ws = await self.bar_q.get()
+            try:
+                await self.process_1m(sym, row, from_ws)
+            except BinanceError as e:
+                if e.fatal:
+                    self.fatal = str(e)
+                log.error("bar %s: %s", sym, e)
+            except Exception:  # noqa: BLE001
+                log.exception("bar processing failed for %s", sym)
+
+    async def process_1m(self, sym: str, row: list[Any], from_ws: bool = True) -> None:
+        st = self.syms.get(sym)
+        if st is None or not st.ready:
+            return
+        t = int(row[0])
+        if t <= st.last_1m_t:
+            return
+        if st.last_1m_t and t > st.last_1m_t + MIN1:
+            gap = await self.rest.klines_range(sym, "1m", st.last_1m_t + MIN1, t - MIN1)
+            self.stats["gap_bars"] += len(gap)
+            for g in gap:
+                if st.last_1m_t < int(g[0]) < t:
+                    self._apply_1m(st, g, False)
+        self._apply_1m(st, row, from_ws)
+
+    def _apply_1m(self, st: SymState, row: list[Any], from_ws: bool) -> None:
+        b = Bars.from_rows(MIN1, [row])
+        if len(b) == 0:
+            return
+        t = int(b.t[0])
+        st.add_1m(b)
+        st.last_1m_t = t
+        self.stats["bars"] += 1
+        o, h, l, c = float(b.o[0]), float(b.h[0]), float(b.l[0]), float(b.c[0])
+        qv, tbq = float(b.qv[0]), float(b.tbq[0])
+        dr = (2 * tbq - qv) / qv if qv > 0 else 0.0
+        covered = bool(from_ws and self.S.engine.use_trades and st.trade_cov_since is not None and st.trade_cov_since <= t)
+        for s in [x for x in self.active.values() if x.symbol == st.symbol]:
+            evs = self.machine.on_bar(s, t, o, h, l, c, dr, trades_covered=covered)
+            self.handle_events(s, evs, t)
+        if (t + MIN1) % MIN5 == 0:
+            self.analysis_q.put_nowait((st.symbol, t + MIN1))
+
+    # ------------------------------------------------------------------ 5m analysis -> new signals
+    def build_features(self, st: SymState, btc: Features | None) -> Features:
+        return Features(st.symbol, st.m5, st.m15, st.h1, st.ext(), btc, st.tick)
+
+    async def analysis_worker(self) -> None:
+        ctx = self.S.universe.context_symbol
+        while True:
+            sym, t5 = await self.analysis_q.get()
+            try:
+                st = self.syms[sym]
+                if sym != ctx and sym not in self.members:
+                    continue                          # watched only for an open signal: no new setups
+                if sym != ctx:
+                    ev = self.btc_done.setdefault(t5, asyncio.Event())
+                    with contextlib.suppress(asyncio.TimeoutError):
+                        await asyncio.wait_for(ev.wait(), 20)
+                ext = st.ext()                        # built on the event-loop thread (deques change there)
+                F = await asyncio.to_thread(Features, st.symbol, st.m5, st.m15, st.h1, ext,
+                                            None if sym == ctx else self.btcF, st.tick)
+                if sym == ctx:
+                    F._btc(F)
+                    self.btcF = F
+                    self.btc_done.setdefault(t5, asyncio.Event()).set()
+                    for k in [k for k in self.btc_done if k < t5 - HOUR]:
+                        self.btc_done.pop(k, None)
+                st.F = F
+                st.last_analyzed = t5
+                if sym in self.members:
+                    self.analyze(st, F, t5)
+            except Exception:  # noqa: BLE001
+                log.exception("analysis failed for %s", sym)
+
+    def data_ok(self, st: SymState, t5: int) -> str:
+        if st.last_1m_t + MIN1 < t5:
+            return "1m data not current"
+        if len(st.m5) == 0 or int(st.m5.t[-1]) + MIN5 != t5:
+            return "5m bar missing"
+        if st.book.spread_bps() is None:
+            return "order book not in sync (no live spread)"
+        return ""
+
+    def analyze(self, st: SymState, F: Features, t5: int) -> None:
+        i = F.n - 1
+        if i < 0 or int(F.t[i]) + MIN5 != t5:
+            return
+        why = self.data_ok(st, t5)
+        if why:
+            self.stats["skipped_data"] += 1
+            log.debug("%s: no new setups (%s)", st.symbol, why)
+            return
+        spread = st.book.spread_bps()
+        setups = [x for det in DETECTORS.values() for x in det.detect(F, np.array([i]))]
+        self.stats["setups"] += len(setups)
+        cands: list[tuple[Plan, bool]] = []
+        for x in setups:
+            plan, why = self.planner.plan(F, x, spread)
+            if plan is None:
+                self.stats["rejected_plan"] += 1
+                continue
+            score_plan(F, plan, self.S.plan.max_cost_r)
+            ok, _ = approval_for(x.strategy, x.direction, plan.regime, plan.score)
+            cands.append((plan, ok))
+        # shadow book: every strategy/direction alone, exactly like the research replay
+        for plan, ok in cands:
+            key = (st.symbol, plan.setup.strategy, plan.d)
+            if any(s.shadow and (s.symbol, s.plan.setup.strategy, s.d) == key for s in self.active.values()):
+                continue
+            self.start_signal(plan, ok, shadow=True, t5=t5, price=float(F.c[i]))
+        # real book: approved (or, if the user allows it, unapproved) setups under the portfolio rules
+        real = [(p, ok) for p, ok in cands if ok or self.S.telegram.send_unapproved]
+        real.sort(key=lambda x: -x[0].score)
+        if real and not any(not s.shadow and s.symbol == st.symbol for s in self.active.values()) \
+                and self.cool.get(st.symbol, 0) <= t5:
+            plan, ok = real[0]
+            self.start_signal(plan, ok, shadow=False, t5=t5, price=float(F.c[i]))
+
+    def start_signal(self, plan: Plan, approved: bool, shadow: bool, t5: int, price: float) -> Signal:
+        sid = make_signal_id(plan) + ("-SH" if shadow else "")
+        s = Signal(id=sid, plan=plan, approved=approved, shadow=shadow)
+        self.active[sid] = s
+        evs = self.machine.start(s, t5, price)
+        self.handle_events(s, evs, None)
+        st = self.syms[plan.setup.symbol]
+        if st.last_1m_t >= t5 and not s.is_terminal:      # bars processed while the analysis ran
+            k0 = int(np.searchsorted(st.m1.t, t5, side="left"))
+            for k in range(k0, len(st.m1)):
+                qv, tbq = float(st.m1.qv[k]), float(st.m1.tbq[k])
+                evs = self.machine.on_bar(s, int(st.m1.t[k]), float(st.m1.o[k]), float(st.m1.h[k]), float(st.m1.l[k]),
+                                          float(st.m1.c[k]), (2 * tbq - qv) / qv if qv > 0 else 0.0)
+                self.handle_events(s, evs, int(st.m1.t[k]))
+        if not shadow:
+            self.update_streams()
+        return s
+
+    # ------------------------------------------------------------------ events -> SQLite + Telegram
+    def live_published(self, exclude: str = "") -> list[Signal]:
+        return [s for s in self.active.values() if not s.shadow and s.id != exclude
+                and s.state in (SState.LIMIT_ENTRY_SIGNAL, *OPEN_STATES)]
+
+    def handle_events(self, s: Signal, evs: list[Event], last_bar_t: int | None) -> None:
+        if not evs:
+            return
+        out: list[Event] = []
+        for ev in evs:
+            out.append(ev)
+            if ev.kind == "state" and ev.state == SState.LIMIT_ENTRY_SIGNAL.value and not s.shadow:
+                live = self.live_published(exclude=s.id)
+                nd = sum(1 for x in live if x.d == s.d)
+                if len(live) >= self.S.engine.max_active or nd >= self.S.engine.max_per_direction:
+                    out += self.machine.cancel(s, ev.t, "portfolio limit (max active / per direction)")
+                    self.stats["portfolio_drops"] += 1
+                    break
+        self.store.save_signal(s, last_bar_t, out)
+        if not s.shadow:
+            for ev in out:
+                self.notify(s, ev)
+        if s.state is SState.CLOSED and s.close_reason.startswith("stop loss") and not s.shadow:
+            self.cool[s.symbol] = int(s.exit_t or 0) + self.S.engine.cooldown_after_stop_min * MIN1
+        if s.is_terminal:
+            self.active.pop(s.id, None)
+            self.stats["closed_" + s.state.value.lower()] += 1
+            if not s.shadow:
+                self.update_streams()
+
+    def notify(self, s: Signal, ev: Event) -> None:
+        if ev.kind == "state" and ev.state == SState.LIMIT_ENTRY_SIGNAL.value and s.state is not SState.CANCELLED:
+            key = f"{s.id}:publish"
+            if not self.store.claim(key, s.id):
+                return
+            st = self.syms.get(s.symbol)
+            live = {}
+            if st is not None:
+                live["walls"] = st.book.walls(now_ms=self.clock())
+                live["spoof"] = sum(1 for x in st.book.spoof_events if self.clock() - x["t"] <= 5 * MIN1)
+            text = format_signal(s, live)
+            self.stats["published"] += 1
+            if not self.tg.configured:
+                log.info("SIGNAL (Telegram is not configured, shown here only):\n%s", html.unescape(re_strip_tags(text)))
+            fut = self.tg.send(text)
+            self.pub_futs[s.id] = fut
+            self.spawn(self._after_send(s, key, fut, is_pub=True), f"tg-{s.id}")
+            return
+        if s.publish_t is None or not self.S.telegram.send_updates:
+            return
+        if self.store.sent_status(f"{s.id}:publish") is None:
+            return                                   # never published (e.g. dropped by the portfolio limit)
+        text = format_update(s, ev)
+        if not text:
+            return
+        key = f"{s.id}:{ev.kind}:{ev.state}:{ev.reason}:{ev.t}"
+        if not self.store.claim(key, s.id):
+            return
+        self.spawn(self._send_reply(s, key, text), f"tg-{s.id}")
+
+    async def _after_send(self, s: Signal, key: str, fut: asyncio.Future, is_pub: bool) -> None:
+        mid = await fut
+        self.store.mark_sent(key, mid, mid is not None)
+        if is_pub and mid is not None:
+            s.telegram_msg_id = mid
+            self.store.save_signal(s)
+
+    async def _send_reply(self, s: Signal, key: str, text: str) -> None:
+        mid = s.telegram_msg_id
+        if mid is None and s.id in self.pub_futs:
+            mid = await self.pub_futs[s.id]
+        fut = self.tg.send(text, reply_to=mid)
+        res = await fut
+        self.store.mark_sent(key, res, res is not None)
+
+    # ------------------------------------------------------------------ periodic jobs
+    async def refresh_universe(self) -> None:
+        now = self.clock()
+        info = await self.rest.exchange_info()
+        excluded = set(self.S.research.tradfi)
+        self.eligible = eligible_symbols(info, self.S.universe, excluded, now)
+        tickers = await self.rest.tickers_24h()
+        books = await self.rest.book_tickers()
+        members, self.universe_info = select_universe(self.eligible, tickers, books, self.S.universe, self.members)
+        added = [s for s in members if s not in self.members]
+        removed = [s for s in self.members if s not in members]
+        for sym in [self.S.universe.context_symbol] + members:
+            if sym not in self.syms or not self.syms[sym].ready:
+                await self.bootstrap(sym)
+        self.members = members
+        if added or removed:
+            log.info("universe: %d symbols (+%s -%s)", len(members), ",".join(added) or "none", ",".join(removed) or "none")
+        self.update_streams()
+
+    async def poll_oi(self) -> None:
+        for sym in self.watch_set():
+            st = self.syms.get(sym)
+            if st is None or not st.ready:
+                continue
+            with contextlib.suppress(BinanceError):
+                for r in await self.rest.open_interest_hist(sym, 3):
+                    st.oi[int(r["timestamp"]) + MIN5] = float(r["sumOpenInterest"])
+            cut = self.clock() - 3 * DAY
+            for k in [k for k in st.oi if k < cut]:
+                st.oi.pop(k, None)
+
+    async def poll_funding(self) -> None:
+        now = self.clock()
+        rows = await self.rest.premium_index()
+        for r in rows:
+            st = self.syms.get(r.get("symbol", ""))
+            if st is None:
+                continue
+            nxt, rate = int(r.get("nextFundingTime") or 0), float(r.get("lastFundingRate") or 0)
+            prev = st.next_funding
+            if prev and now >= prev[0] + MIN1 and prev[0] not in st.funding:
+                with contextlib.suppress(BinanceError):
+                    for h in await self.rest.funding_history(st.symbol, 5):
+                        st.funding[int(h["fundingTime"]) // MIN1 * MIN1] = float(h["fundingRate"])
+            if nxt:
+                st.next_funding = (nxt // MIN1 * MIN1, rate)
+
+    def sample_depth(self) -> None:
+        now = self.clock()
+        for sym in self.watch_set():
+            st = self.syms.get(sym)
+            if st is None:
+                continue
+            a, b = st.book.imbalance(0.002), st.book.imbalance(0.01)
+            if a is not None and b is not None:
+                st.depth.append((now, a, b))
+            st.book.walls(now_ms=now)
+
+    async def watchdog(self) -> None:
+        """REST fallback when a symbol's 1m bar did not arrive over the WebSocket."""
+        now = self.clock()
+        expected = now - now % MIN1 - MIN1
+        if now - (expected + MIN1) < 8000:
+            return
+        for sym in self.watch_set():
+            st = self.syms.get(sym)
+            if st is None or not st.ready or st.last_1m_t >= expected:
+                continue
+            rows = await self.rest.klines_range(sym, "1m", st.last_1m_t + MIN1, expected)
+            self.stats["rest_fallback_bars"] += len(rows)
+            for r in rows:
+                if int(r[0]) <= expected:
+                    self.bar_q.put_nowait((sym, r, False))
+
+    async def every(self, period_s: float, fn: Callable[[], Any], name: str, offset_s: float = 0.0) -> None:
+        if offset_s:
+            await asyncio.sleep(offset_s)
+        while True:
+            t0 = time.time()
+            try:
+                res = fn()
+                if asyncio.iscoroutine(res):
+                    await res
+            except BinanceError as e:
+                if e.fatal:
+                    self.fatal = str(e)
+                    return
+                log.warning("%s: %s", name, e)
+            except Exception:  # noqa: BLE001
+                log.exception("%s failed", name)
+            await asyncio.sleep(max(1.0, period_s - (time.time() - t0)))
+
+    def health(self) -> None:
+        synced = sum(1 for s in self.members if s in self.syms and self.syms[s].book.synced)
+        real = [s for s in self.active.values() if not s.shadow]
+        log.info("health: universe %d (books in sync %d) · active signals %d (+%d shadow) · bars %d · "
+                 "ws msgs %d/%d · REST weight %d/min · telegram sent %d failed %d · %s",
+                 len(self.members), synced, len(real), len(self.active) - len(real), self.stats["bars"],
+                 self.market.messages, self.public.messages, self.rest.used, self.tg.sent, self.tg.failed,
+                 dict((k, v) for k, v in self.stats.items() if k not in ("bars",)))
+
+    # ------------------------------------------------------------------ restart recovery
+    async def restore(self) -> None:
+        rows = self.store.load_open()
+        for s, last in rows:
+            self.active[s.id] = s
+        if not rows:
+            return
+        log.info("restored %d open signal(s) from SQLite", len(rows))
+        for sym in sorted({s.symbol for s, _ in rows}):
+            await self.bootstrap(sym)
+            st = self.syms[sym]
+            sigs = [(s, last) for s, last in rows if s.symbol == sym]
+            start = min((last or s.created_t - MIN1) for s, last in sigs) + MIN1
+            if st.last_1m_t < start:
+                continue
+            bars = await self.rest.klines_range(sym, "1m", start, st.last_1m_t)
+            for r in bars:
+                t = int(r[0])
+                o, h, l, c, qv, tbq = (float(r[k]) for k in (1, 2, 3, 4, 7, 10))
+                dr = (2 * tbq - qv) / qv if qv > 0 else 0.0
+                for s, last in sigs:
+                    if s.id in self.active and t > (last or s.created_t - MIN1):
+                        self.handle_events(s, self.machine.on_bar(s, t, o, h, l, c, dr), t)
+
+    # ------------------------------------------------------------------ main loop
+    async def run(self, max_seconds: float | None = None) -> int:
+        E = self.S.engine
+        tg_task = asyncio.create_task(self.tg.run(), name="telegram")
+        try:
+            try:
+                await self.refresh_universe()
+            except BinanceError as e:
+                if e.fatal:
+                    log.error("Binance: %s. The engine needs Binance public market data and cannot run here.", e)
+                    return 3
+                raise
+            await self.restore()
+            self.update_streams()
+            n_ok = len(APPROVED)
+            msg = (f"STP5M {VERSION} başladı · evren {len(self.members)} sembol · onaylı strateji/yön: {n_ok}"
+                   + ("" if n_ok else " (onaylı yok: sinyaller yalnızca gölge kayıt, Telegram'a işlem sinyali gitmez)"))
+            log.info(msg)
+            self.tg.admin(msg)
+            jobs = [
+                self.spawn(self.market.run(), "ws-market"), self.spawn(self.public.run(), "ws-public"),
+                self.spawn(self.bar_worker(), "bars"), self.spawn(self.analysis_worker(), "analysis"),
+                self.spawn(self.every(self.S.universe.refresh_min * 60, self.refresh_universe, "universe",
+                                      self.S.universe.refresh_min * 60), "universe"),
+                self.spawn(self.every(E.oi_poll_s, self.poll_oi, "oi", 20), "oi"),
+                self.spawn(self.every(300, self.poll_funding, "funding", 5), "funding"),
+                self.spawn(self.every(E.depth_sample_s, self.sample_depth, "depth"), "depth"),
+                self.spawn(self.every(10, self.watchdog, "watchdog", 10), "watchdog"),
+                self.spawn(self.every(E.health_log_s, self.health, "health", E.health_log_s), "health"),
+            ]
+            t0 = time.time()
+            while self.fatal is None and not self.stopping:
+                await asyncio.sleep(0.2)
+                if max_seconds is not None and time.time() - t0 >= max_seconds:
+                    break
+            if self.fatal:
+                log.error("stopping: %s", self.fatal)
+                return 3
+            return 0
+        finally:
+            await self.market.stop()
+            await self.public.stop()
+            for t in list(self.tasks):
+                t.cancel()
+            with contextlib.suppress(Exception):
+                await asyncio.gather(*self.tasks, return_exceptions=True)
+            # let queued Telegram messages go out (bounded)
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._drain_tg(), 10)
+            tg_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await tg_task
+
+    def request_stop(self) -> None:
+        self.stopping = True
+
+    async def _drain_tg(self) -> None:
+        while not self.tg.queue.empty():
+            await asyncio.sleep(0.2)
+
+
+# =================================================================================================
+# Commands: backtest, live, report, setup
+# =================================================================================================
+
+def _say(msg: str) -> None:
+    print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
+
+
+def cmd_backtest(args: argparse.Namespace) -> int:
+    """Every strategy/direction alone (no selection) + the approved set and the unfiltered set under the live
+    portfolio rules, for any period. Uses the same archive data, simulator and records as `research`."""
+    S = load_settings(args.config)
+    rs = S.research
+    start, end = parse_day(args.start), parse_day(args.end) + DAY
+    if end <= start:
+        print("--end must not be before --start")
+        return 2
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    store = ArchiveStore(args.cache or rs.cache_dir, rs.archive_url)
+    u = research_universe(store, S, start, end, out_dir, _say)
+    jobs = make_jobs(u, S, str(store.root), rs.use_book_depth and not args.no_depth)
+    _say(f"{len(jobs)} jobs over {len({j.symbol for j in jobs})} symbols")
+    if not args.no_download:
+        prefetch(store, jobs, S, _say)
+    store.klines(S.universe.context_symbol, "1m", start - rs.warmup_days * DAY, end + DAY)
+    workers = args.workers or rs.workers or max(1, os.cpu_count() or 1)
+    results = run_phase1(jobs, workers, out_dir / f"records-{args.start}-{args.end}.jsonl.gz", _say)
+    recs = [r for res in results for r in res["records"]]
+    wanted = set(args.strategy.split(",")) if args.strategy else set(DETECTORS)
+    unknown = wanted - set(DETECTORS)
+    if unknown:
+        print(f"unknown strategy: {', '.join(sorted(unknown))}; choose from {', '.join(DETECTORS)}")
+        return 2
+    days = (end - start) / DAY
+    lines = [f"# STP5M backtest {args.start} → {args.end}\n",
+             "Her strateji/yön tek başına; skor/rejim filtresi yok. Ücretler, kayma, funding dahil; R = tam stopun net kaybı.\n",
+             "| Strateji:yön | Sinyal | Sinyal/gün | Dolum | Kazanma | Ort. R | %95 GA (gün kümeli) | PF | Maks. DD (R) | Onaylı filtreyle dolum / ort. R |",
+             "|---|---|---|---|---|---|---|---|---|---|"]
+    print(f"\n{'strategy:dir':36s} {'sig/day':>8s} {'fills':>6s} {'win':>5s} {'avgR':>7s}  CI95")
+    for name in DETECTORS:
+        if name not in wanted:
+            continue
+        for d in (1, -1):
+            key = f"{name}:{'LONG' if d > 0 else 'SHORT'}"
+            rk = [x for x in recs if x["strategy"] == name and x["dir"] == d]
+            m = metrics(replay(rk, 0.0, None, start, end), days)
+            ap = APPROVED.get(key)
+            apt = "–"
+            if ap:
+                ma = metrics(replay(rk, float(ap["min_score"]), set(ap["regimes"]), start, end), days)
+                apt = f"{ma['filled']} / {fnum(ma['avg_r'], 3)}"
+            pf = "–" if m["pf"] is None else ("∞" if m["pf"] == float("inf") else f"{m['pf']:.2f}")
+            lines.append(f"| {key} | {m['signals']} | {m['signals_per_day']:.2f} | {m['filled']} | {_pct(m['win_rate'])} | "
+                         f"{fnum(m['avg_r'], 3)} | {_ci(m['ci95'])} | {pf} | {m['max_dd_r']:.1f} | {apt} |")
+            print(f"{key:36s} {m['signals_per_day']:8.2f} {m['filled']:6d} {_pct(m['win_rate']):>5s} "
+                  f"{fnum(m['avg_r'], 3):>7s}  {_ci(m['ci95'])}")
+
+    def ok(x: dict[str, Any]) -> bool:
+        if x["strategy"] not in wanted:
+            return False
+        a = APPROVED.get(f"{x['strategy']}:{'LONG' if x['dir'] > 0 else 'SHORT'}")
+        return bool(a) and x["regime"] in a["regimes"] and x["score"] >= float(a["min_score"])
+    lines += ["\n## Portföy kurallarıyla birleşik\n",
+              "| Küme | Sinyal/gün | Dolum oranı | Dolum | Kazanma | Ort. R | %95 GA | Toplam R | Maks. DD (R) |",
+              "|---|---|---|---|---|---|---|---|---|"]
+    for nm, fn in (("Onaylı stratejiler (APPROVED)", ok), ("Filtresiz", lambda x: x["strategy"] in wanted)):
+        m = metrics(portfolio_replay(recs, S.engine, start, end, fn), days)
+        lines.append(f"| {nm} | {m['signals_per_day']:.1f} | {_pct(m['fill_rate'])} | {m['filled']} | {_pct(m['win_rate'])} | "
+                     f"{fnum(m['avg_r'], 3)} | {_ci(m['ci95'])} | {m['net_r']:+.1f} | {m['max_dd_r']:.1f} |")
+        print(f"portfolio {nm}: {m['signals_per_day']:.1f} signals/day, {m['filled']} fills, avg {fnum(m['avg_r'], 3)}R "
+              f"CI {_ci(m['ci95'])}")
+    if not APPROVED:
+        lines.append("\nNot: APPROVED boş — ön-kayıtlı araştırmayı geçen strateji yok; canlı motor işlem sinyali göndermez.")
+    path = out_dir / f"backtest-{args.start}-{args.end}.md"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _say(f"report: {path}")
+    return 0
+
+
+def cmd_live(args: argparse.Namespace) -> int:
+    S = load_settings(args.config)
+    setup_logging(S.engine.log_level, S.engine.log_file)
+    log.info("STP5M %s live · Telegram token %s · chat %s · approved strategy/direction pairs: %d · send_unapproved=%s",
+             VERSION, mask(S.telegram.bot_token), mask(S.telegram.chat_id), len(APPROVED), S.telegram.send_unapproved)
+    if not (S.telegram.bot_token and S.telegram.chat_id):
+        log.warning("Telegram is not configured (run `python stp5m.py setup`): signals are only written to the log")
+    if not APPROVED and not S.telegram.send_unapproved:
+        log.warning("No strategy has passed the pre-registered test (APPROVED is empty): the engine tracks every setup "
+                    "as a shadow signal in SQLite and sends NO trade signal to Telegram.")
+    eng = LiveEngine(S)
+    try:
+        return asyncio.run(eng.run(args.seconds))
+    except KeyboardInterrupt:
+        log.info("stopped by user")
+        return 0
+    finally:
+        eng.store.close()
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    S = load_settings(args.config)
+    db = Path(args.db or S.engine.db_path)
+    if not db.is_file():
+        print(f"no database yet: {db}")
+        return 1
+    st = Storage(str(db))
+    try:
+        rows = st.closed_trades()
+        print(f"signals by state: {st.counts()}")
+        if not rows:
+            print("no closed trades yet")
+            return 0
+        groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for r in rows:
+            groups[(f"{r['strategy']}:{'LONG' if r['dir'] > 0 else 'SHORT'}", "shadow" if r["shadow"] else "sent")].append(r)
+        print(f"\nLIVE forward results (closed trades, fees and funding included)\n"
+              f"{'strategy:dir':34s} {'book':7s} {'n':>5s} {'win':>5s} {'avgR':>7s} {'sumR':>7s}  CI95 (day-clustered)")
+        for (k, book), xs in sorted(groups.items()):
+            r = np.array([x["r"] for x in xs], float)
+            ci = day_cluster_ci(np.array([int(x["fill_t"]) // DAY for x in xs]), r)
+            print(f"{k:34s} {book:7s} {len(xs):5d} {np.mean(r > 0) * 100:4.0f}% {r.mean():+7.3f} {r.sum():+7.2f}  {_ci(ci)}")
+        print("\nFewer than 100 trades in a row is not evidence either way.")
+        return 0
+    finally:
+        st.close()
+
+
+def _env_name(keys: tuple[str, ...], path: Path) -> str:
+    """Keep the user's existing variable name (QSE_... or plain) when it is already in .env."""
+    txt = path.read_text(encoding="utf-8") if path.is_file() else ""
+    for k in keys:
+        if any(ln.strip().startswith(k + "=") for ln in txt.splitlines()):
+            return k
+    return keys[-1]
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    S = load_settings(args.config)
+    env = Path(args.env or ENV_FILE)
+    print("Telegram ayarı (.env dosyasına yazılır; diğer satırlar korunur)")
+    print(f"  mevcut token  : {mask(S.telegram.bot_token)}")
+    print(f"  mevcut chat id: {mask(S.telegram.chat_id)}")
+    try:
+        import getpass
+        tok = getpass.getpass("Yeni bot token (boş = değiştirme): ").strip()
+    except (EOFError, KeyboardInterrupt, OSError):
+        tok = ""
+    try:
+        chat = input("Yeni chat id (boş = değiştirme): ").strip()
+    except (EOFError, KeyboardInterrupt):
+        chat = ""
+    vals: dict[str, str] = {}
+    if tok:
+        vals[_env_name(_SECRET_ENV[("telegram", "bot_token")], env)] = tok
+    if chat:
+        vals[_env_name(_SECRET_ENV[("telegram", "chat_id")], env)] = chat
+    if vals:
+        update_env_file(vals, env)
+        os.environ.update(vals)
+        print(f"kaydedildi: {', '.join(vals)} → {env} (izinler 600)")
+    else:
+        print("değişiklik yok")
+    S = load_settings(args.config, env)
+    if S.telegram.bot_token and S.telegram.chat_id:
+        try:
+            ans = input("Test mesajı gönderilsin mi? [e/H]: ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            ans = ""
+        if ans in ("e", "evet", "y", "yes"):
+            async def go() -> int | None:
+                tg = Telegram(S.telegram)
+                task = asyncio.create_task(tg.run())
+                mid = await tg.send(f"STP5M {VERSION}: test mesajı ✅")
+                task.cancel()
+                return mid
+            mid = asyncio.run(go())
+            print("gönderildi" if mid else "gönderilemedi: token / chat id ve bot'un sohbete ekli olduğunu kontrol edin")
+    return 0
+
+
+# =================================================================================================
+# CLI
+# =================================================================================================
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="stp5m.py", description="Binance USDT-M 5m signal engine (analysis only, no orders)")
+    ap.add_argument("--config", default=None, help="JSON settings file (default: stp5m_config.json next to the script)")
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("live", help="real-time engine")
+    p.add_argument("--seconds", type=float, default=None, help="stop after N seconds (testing)")
+    for name, hlp in (("research", "pre-registered dev/holdout study on the Binance archive"),
+                      ("backtest", "every strategy alone + portfolio on any period")):
+        p = sub.add_parser(name, help=hlp)
+        p.add_argument("--start", default="2026-03-01")
+        p.add_argument("--end", default="2026-11-30", help="inclusive")
+        p.add_argument("--cache", default=None, help="archive cache directory")
+        p.add_argument("--workers", type=int, default=0)
+        p.add_argument("--no-download", action="store_true")
+        p.add_argument("--no-depth", action="store_true", help="skip bookDepth (faster; depth features become 'missing')")
+        if name == "research":
+            p.add_argument("--split", default="2026-08-01", help="first day of the holdout")
+            p.add_argument("--wf-start", default=None, help="first walk-forward test month (default start + 3 months)")
+            p.add_argument("--out", default=str(HERE / "reports" / "stp5m_research"))
+            p.add_argument("--write-approvals", action="store_true", help="write the result into APPROVED in this file")
+        else:
+            p.add_argument("--strategy", default="", help="comma separated detector names (default: all)")
+            p.add_argument("--out", default=str(HERE / "reports" / "stp5m_backtest"))
+    p = sub.add_parser("report", help="live forward results stored in SQLite")
+    p.add_argument("--db", default=None)
+    p = sub.add_parser("setup", help="store the Telegram token / chat id in .env")
+    p.add_argument("--env", default=None)
+    sub.add_parser("selftest", help="built-in checks (no network)")
+    return ap
+
+
+def menu() -> list[str]:
+    print(f"STP5M {VERSION} — Binance USDT-M 5m sinyal motoru (yalnızca analiz, emir göndermez)")
+    print("  1) Canlı motor (live)\n  2) Telegram ayarı (setup)\n  3) Canlı sonuç raporu (report)\n"
+          "  4) Kendi kendini test (selftest)\n  5) Backtest (son 30 gün)\n  0) Çıkış")
+    try:
+        c = input("Seçim: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return []
+    if c == "5":
+        end = utc(now_ms() - 2 * DAY, "%Y-%m-%d")
+        start = utc(now_ms() - 32 * DAY, "%Y-%m-%d")
+        return ["backtest", "--start", start, "--end", end]
+    return {"1": ["live"], "2": ["setup"], "3": ["report"], "4": ["selftest"]}.get(c, [])
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if not argv:
+        argv = menu()
+        if not argv:
+            return 0
+    args = build_parser().parse_args(argv)
+    if args.cmd == "live":
+        return cmd_live(args)
+    if args.cmd == "research":
+        return cmd_research(args)
+    if args.cmd == "backtest":
+        return cmd_backtest(args)
+    if args.cmd == "report":
+        return cmd_report(args)
+    if args.cmd == "setup":
+        return cmd_setup(args)
+    if args.cmd == "selftest":
+        return run_selftest()
+    build_parser().print_help()
+    return 2
+
+
+# =================================================================================================
+# Self-test (no network): python stp5m.py selftest
+# =================================================================================================
+
+def synthetic_1m(days: float, seed: int = 1, start: int = 1_780_012_800_000, price: float = 100.0) -> Bars:
+    """Synthetic 1m klines for OFFLINE TESTS ONLY (regime-switching random walk with volatility clusters and
+    taker flow). Never used for any performance figure."""
+    rng = np.random.default_rng(seed)
+    n = int(days * 1440)
+    regime = np.repeat(rng.choice([-1.0, 0.0, 1.0], size=n // 240 + 1), 240)[:n]
+    vol = 0.0012 * np.exp(np.cumsum(rng.normal(0, 0.03, n)).clip(-1.2, 1.2))
+    ret = regime * 0.00012 + rng.standard_t(4, n) * vol * 0.7
+    c = price * np.exp(np.cumsum(ret))
+    o = np.concatenate([[price], c[:-1]])
+    wick = np.abs(rng.normal(0, 1, (2, n))) * vol * c * 0.6
+    h = np.maximum(o, c) + wick[0]
+    l = np.minimum(o, c) - wick[1]
+    v = rng.lognormal(3, 0.6, n) * (1 + 40 * np.abs(ret))
+    qv = v * c
+    share = np.clip(0.5 + np.sign(ret) * 0.18 + rng.normal(0, 0.08, n), 0.05, 0.95)
+    t = start + np.arange(n, dtype=np.int64) * MIN1
+    return Bars(MIN1, {"t": t, "o": o, "h": h, "l": l, "c": c, "v": v, "qv": qv,
+                       "n": rng.integers(50, 500, n).astype(float), "tbv": v * share, "tbq": qv * share})
+
+
+def _test_plan(d: int = 1, confirm: str = "none", t0: int = 1_780_012_800_000) -> Plan:
+    """A hand-made plan for state machine / format / storage tests."""
+    entry, stop = (100.0, 99.0) if d > 0 else (100.0, 101.0)
+    tps = [entry + d * x for x in (1.2, 2.0, 3.0)]
+    st = Setup("TESTUSDT", "sweep_reclaim", d, 500, t0, min(entry, entry + d * 0.3), max(entry, entry + d * 0.3), entry,
+               stop, entry - d * 0.8, [], confirm, 6, 0.6, "test setup")
+    maker, taker, ss, sm = 0.0002, 0.0005, 0.0003, 0.0002
+    xp = stop * (1 - d * ss)
+    rn = d * (entry - xp) + entry * maker + xp * taker
+    tp_r = [(d * (tp - entry) - entry * maker - tp * maker) / rn for tp in tps]
+    p = Plan(st, entry, st.zone_lo, st.zone_hi, stop, abs(entry - stop), rn, [(x, "liquidity") for x in tps], tp_r,
+             [0.5, 0.3, 0.2], 0.1, entry * (1 + d * (maker + taker + 2 * ss)), 1.5, entry + d * 0.8 * 1.2,
+             t0 + 6 * MIN5, 720 * MIN1, st.invalidation, 0.01, 2.0, 1.0, 1, 0, maker, taker, ss, sm, 0.01)
+    p.detect_close = entry + d * 1.0
+    p.score, p.grade = 66.0, "B"
+    return p
+
+
+def _st_causality() -> str:
+    m1 = synthetic_1m(9, seed=3)
+    F = Features("TESTUSDT", m1.aggregate(MIN5), m1.aggregate(MIN15), m1.aggregate(HOUR))
+    names = ["atr", "ema20", "vwap", "dr", "flow6", "vz", "pdh", "asia_high", "h1_e20", "extension", "maturity"]
+    rng = np.random.default_rng(5)
+    checked = 0
+    n_setups = 0
+    for k in sorted(rng.integers(F.n // 2, F.n - 5, 6).tolist()):
+        cut = int(F.t[k]) + MIN5
+        pre = m1.slice(0, int(np.searchsorted(m1.t, cut, side="left")))
+        P = Features("TESTUSDT", pre.aggregate(MIN5), pre.aggregate(MIN15), pre.aggregate(HOUR))
+        assert P.n == k + 1, (P.n, k)
+        for nm in names:
+            a, b = getattr(F, nm)[k], getattr(P, nm)[k]
+            assert (np.isnan(a) and np.isnan(b)) or abs(a - b) <= 1e-9 * max(1.0, abs(a)), (nm, k, a, b)
+        for nm in ("regime", "h15_trend"):
+            assert getattr(F, nm)[k] == getattr(P, nm)[k], (nm, k)
+        assert F.st.trend[k] == P.st.trend[k]
+        for det in DETECTORS.values():
+            a = [(x.direction, round(x.ideal, 9), round(x.stop_anchor, 9), x.label) for x in det.detect(F, np.array([k]))]
+            b = [(x.direction, round(x.ideal, 9), round(x.stop_anchor, 9), x.label) for x in det.detect(P, np.array([k]))]
+            assert a == b, (det.name, k, a, b)
+            n_setups += len(a)
+        checked += 1
+    return f"{checked} cut points × {len(names) + 3} features and {len(DETECTORS)} detectors identical on prefixes"
+
+
+def _st_planner() -> str:
+    S = Settings()
+    m1 = synthetic_1m(10, seed=11)
+    F = Features("TESTUSDT", m1.aggregate(MIN5), m1.aggregate(MIN15), m1.aggregate(HOUR))
+    pl = TradePlanner(S)
+    idx = np.arange(F.n)
+    n_set = n_ok = 0
+    for det in DETECTORS.values():
+        for st in det.detect(F, idx):
+            n_set += 1
+            plan, why = pl.plan(F, st)
+            if plan is None:
+                continue
+            n_ok += 1
+            score_plan(F, plan, S.plan.max_cost_r)
+            d = plan.d
+            assert d * (plan.entry - plan.stop) > 0, "stop on the wrong side"
+            assert d * (st.stop_anchor - plan.stop) > 0, "stop not beyond the structural anchor"
+            assert plan.cost_r <= S.plan.max_cost_r + 1e-9
+            assert plan.tp_net_r[0] >= S.plan.min_tp1_net_r - 1e-9
+            tps = [t for t, _ in plan.targets]
+            assert all(d * (b - a) > 0 for a, b in zip([plan.entry] + tps[:-1], tps)), "targets not ordered"
+            assert abs(sum(plan.alloc) - 1.0) < 1e-9 and 0 <= plan.score <= 100
+            xp = plan.stop * (1 - d * plan.slip_stop)
+            full_stop = d * (xp - plan.entry) - plan.entry * plan.maker - xp * plan.taker
+            assert abs(full_stop / plan.risk_net + 1.0) < 1e-9, "a full stop must be exactly -1R"
+    assert n_set > 0, "no setups on synthetic data"
+    return f"{n_set} synthetic setups, {n_ok} plans: stop side, cost gate, TP1 net R/R, target order, -1R stop"
+
+
+def _random_sim_case(rng: np.random.Generator) -> tuple[Plan, M1, dict[int, float], int | None]:
+    T0 = 1_780_000_000_000 - (1_780_000_000_000 % (8 * HOUR)) + 8 * HOUR - 40 * MIN1
+    n = 900
+    ret = rng.normal(0, 0.0015, n) * (1 + 2 * (rng.random() < 0.3))
+    c = 100 * np.exp(np.cumsum(ret))
+    o = np.concatenate([[100], c[:-1]])
+    h = np.maximum(o, c) * (1 + np.abs(rng.normal(0, 0.0008, n)))
+    l = np.minimum(o, c) * (1 - np.abs(rng.normal(0, 0.0008, n)))
+    t = T0 + np.arange(n) * MIN1
+    if rng.random() < 0.3:
+        k = int(rng.integers(50, 600))
+        keep = np.ones(n, bool)
+        keep[k:k + int(rng.integers(1, 30))] = False
+        t, o, h, l, c = t[keep], o[keep], h[keep], l[keep], c[keep]
+    M = M1(t, o, h, l, c, rng.normal(0, 0.3, t.size))
+    d = 1 if rng.random() < 0.5 else -1
+    c0 = 100 * (1 + rng.normal(0, 0.002))
+    a = 0.3
+    entry = c0 - d * a * rng.uniform(-0.2, 1.5)
+    stop = entry - d * a * rng.uniform(0.5, 2.0)
+    tps = sorted([entry + d * a * x for x in rng.uniform(0.3, 4.0, int(rng.integers(1, 4)))], key=lambda x: d * (x - entry))
+    alloc = {1: [1.0], 2: [0.6, 0.4], 3: [0.5, 0.3, 0.2]}[len(tps)]
+    zlo, zhi = sorted([entry - d * a * 0.3, entry + d * a * 0.3])
+    st = Setup("TESTUSDT", "x", d, 0, T0, zlo, zhi, entry, stop, entry - d * a * rng.uniform(0.2, 1.2), [],
+               "micro" if rng.random() < 0.4 else "none", int(rng.integers(2, 12)), 0.5, "T")
+    maker, taker, ss, sm = 0.0002, 0.0005, 0.0003, 0.0002
+    xp = stop * (1 - d * ss)
+    rn = d * (entry - xp) + entry * maker + xp * taker
+    p = Plan(st, entry, zlo, zhi, stop, abs(entry - stop), rn, [(x, "t") for x in tps], [0.0] * len(tps), alloc, 0.1,
+             entry * (1 + d * (maker + taker + 2 * ss)), a * rng.uniform(0.5, 2.0), entry + d * 0.8 * abs(tps[0] - entry),
+             T0 + st.expiry_bars * MIN5, int(rng.integers(20, 400)) * MIN1, st.invalidation, 0.0, 2.0, a, 0, 0, maker,
+             taker, ss, sm, entry * 1e-4)
+    p.detect_close = c0
+    step = int(rng.choice([1, 4, 8])) * HOUR
+    funding = {int(x): float(rng.normal(0, 0.0005)) for x in range(T0 - T0 % HOUR, T0 + 20 * HOUR, step)}
+    force = int(T0 + int(rng.integers(1, 150)) * MIN5) if rng.random() < 0.3 else None
+    return p, M, funding, force
+
+
+def _event_run(p: Plan, M: M1, funding: dict[int, float], force: int | None) -> Signal:
+    mach = SignalMachine(6, lambda sym, t: funding.get(int(t), 0.0))
+    s = Signal("x", p)
+    mach.start(s, p.setup.t, p.detect_close)
+    end = p.deadline + p.max_hold_ms + 2 * MIN5
+    for k in range(M.t.size):
+        if M.t[k] < p.setup.t:
+            continue
+        if M.t[k] >= end:
+            break
+        mach.on_bar(s, int(M.t[k]), M.o[k], M.h[k], M.l[k], M.c[k], M.dr[k])
+        if force is not None and M.t[k] + MIN1 >= force and not s.is_terminal:
+            mach.force_exit(s, int(M.t[k] + MIN1), M.c[k], "reverse signal")
+        if s.is_terminal:
+            break
+        if force is not None and M.t[k] + MIN1 >= force:
+            force = None
+    return s
+
+
+def _st_equivalence(n: int = 600, seed: int = 0) -> str:
+    rng = np.random.default_rng(seed)
+    states: dict[str, int] = defaultdict(int)
+    for _ in range(n):
+        p, M, f, force = _random_sim_case(rng)
+        s = _event_run(p, M, f, force)
+        o = fast_simulate(p, M, f, force_t=force)
+        a = s.state.value if s.is_terminal else "OPEN"
+        b = o.final_state if o.final_state in ("CLOSED", "CANCELLED", "EXPIRED") else "OPEN"
+        assert a == b, (a, b)
+        if s.is_terminal:
+            assert (s.close_reason or s.events[-1].reason) == o.reason, (s.close_reason, s.events[-1].reason, o.reason)
+            assert s.publish_t == o.publish_t and s.fill_t == o.fill_t and s.tp_hits == o.tp_hits
+            assert abs(s.r - o.r) < 1e-9, (s.r, o.r)
+        states[a] += 1
+    return f"{n} random cases: event state machine == vectorised simulator ({dict(states)})"
+
+
+def _st_transitions() -> str:
+    p = _test_plan(1)
+    mach = SignalMachine(6)
+    s = Signal("T", p)
+    try:
+        mach._go(s, SState.ENTRY_FILLED, 0, "illegal")
+        raise AssertionError("illegal transition accepted")
+    except InvalidTransition:
+        pass
+    t0 = p.setup.t
+    mach.start(s, t0, 100.9)                                    # 0.9 away, arm distance 1.5 -> published at once
+    assert s.state is SState.LIMIT_ENTRY_SIGNAL, s.state
+    mach.on_bar(s, t0, 100.9, 100.95, 100.5, 100.6, 0.1)         # no trade-through yet, below the runaway level
+    assert s.state is SState.LIMIT_ENTRY_SIGNAL
+    mach.on_bar(s, t0 + MIN1, 100.6, 100.7, 99.95, 100.2, -0.1)  # traded through 100.00 - tick
+    assert s.state is SState.ENTRY_FILLED and s.fill_t == t0 + MIN1
+    mach.on_bar(s, t0 + 2 * MIN1, 100.2, 101.3, 100.1, 101.2, 0.3)  # TP1 101.2 + tick
+    assert s.state is SState.MANAGED_TRADE and s.tp_hits == 1 and s.stop == p.be_price
+    mach.on_bar(s, t0 + 3 * MIN1, 101.2, 101.25, p.be_price - 0.05, 100.2, -0.3)
+    assert s.state is SState.CLOSED and s.close_reason == "break-even stop" and s.r > 0, (s.state, s.close_reason, s.r)
+    path = " -> ".join(dict.fromkeys(e.state for e in s.events if e.kind == "state"))
+    # micro path and cancellations
+    s2 = Signal("T2", _test_plan(1, "micro"))
+    mach.start(s2, t0, 100.9)
+    assert s2.state is SState.ARMED_ENTRY_ZONE
+    mach.on_bar(s2, t0, 100.9, 100.9, 100.2, 100.25, -0.2)        # touches the zone -> MICRO_CONFIRM
+    assert s2.state is SState.MICRO_CONFIRM
+    for k in range(1, 7):
+        mach.on_bar(s2, t0 + k * MIN1, 100.25, 100.28, 100.2, 100.22, -0.1)
+    assert s2.state is SState.CANCELLED and "confirmation" in s2.events[-1].reason
+    s3 = Signal("T3", _test_plan(-1))
+    mach.start(s3, t0, 99.1)
+    mach.on_bar(s3, t0, 99.0, 99.1, 97.9, 98.0, -0.4)              # runs toward TP1 without a retest
+    assert s3.state is SState.CANCELLED
+    return f"illegal transition rejected; {path}; micro timeout; runaway cancel"
+
+
+def _st_metrics() -> str:
+    recs = []
+    for k, r in enumerate([1.0, -1.0, 0.5, -1.0, 2.0, 0.0] * 2):
+        recs.append({"published": True, "filled": True, "final_state": "CLOSED", "r": r, "exit_t": k * HOUR,
+                     "fill_t": k * DAY, "tp_hits": 1 if r > 0 else 0, "reason": "TP1" if r > 0 else "stop loss",
+                     "fees_r": 0.1, "funding_r": 0.0})
+    recs.append({"published": True, "filled": False, "final_state": "EXPIRED", "r": 0.0, "exit_t": 9 * HOUR,
+                 "fill_t": None, "tp_hits": 0, "reason": "x", "fees_r": 0.0, "funding_r": 0.0})
+    m = metrics(recs, 7.0)
+    assert m["filled"] == 12 and m["signals"] == 13 and abs(m["avg_r"] - 0.25) < 1e-12
+    assert abs(m["pf"] - 3.5 / 2.0) < 1e-12 and abs(m["max_dd_r"] - 1.5) < 1e-12 and abs(m["win_rate"] - 0.5) < 1e-12
+    assert abs(m["fill_rate"] - 12 / 13) < 1e-12 and m["ci95"] is not None and m["ci95"][0] < 0.25 < m["ci95"][1]
+    return "mean R, PF, max drawdown, fill rate and the day-clustered bootstrap CI on a known sample"
+
+
+def _st_format() -> str:
+    s = Signal("TESTUSDT-L-ABC", _test_plan(1), approved=True, shadow=False)
+    SignalMachine(6).start(s, s.plan.setup.t, 100.9)
+    txt = format_signal(s, {"walls": [{"side": "bid", "price": 99.5, "notional": 1e6, "x_median": 12.0}], "spoof": 1})
+    for need in ("TESTUSDT", "LONG", "LIMIT", "Giriş bölgesi", "İdeal limit", "Stop", "TP1", "TP2", "TP3", "Net R/R",
+                 "Skor", "İptal koşulları", "Rejim", "sweep_reclaim", "UTC", "TR)"):
+        assert need in txt, need
+    assert "None" not in txt and "nan" not in txt.lower() and len(txt) < 4096
+    assert txt.count("<b>") == txt.count("</b>") and txt.count("<code>") == txt.count("</code>")
+    s.approved = False
+    assert "ONAYSIZ STRATEJİ" in format_signal(s)
+    ev = Event(0, "state", SState.ENTRY_FILLED.value, "filled")
+    assert "doldu" in (format_update(s, ev) or "")
+    return "signal message has every required field, balanced HTML, < 4096 chars; update messages"
+
+
+def _st_storage(tmp: Path) -> str:
+    db = tmp / "t.sqlite3"
+    st = Storage(str(db))
+    s = Signal("TESTUSDT-L-1", _test_plan(1), approved=True, shadow=False)
+    evs = SignalMachine(6).start(s, s.plan.setup.t, 100.9)
+    st.save_signal(s, s.plan.setup.t, evs)
+    assert st.claim("TESTUSDT-L-1:publish", s.id)
+    st.mark_sent("TESTUSDT-L-1:publish", 42, True)
+    s.telegram_msg_id = 42
+    st.save_signal(s)
+    st.close()
+    st2 = Storage(str(db))
+    rows = st2.load_open()
+    assert len(rows) == 1
+    r, last = rows[0]
+    assert r.id == s.id and r.state is SState.LIMIT_ENTRY_SIGNAL and r.telegram_msg_id == 42 and last == s.plan.setup.t
+    assert abs(r.plan.entry - s.plan.entry) < 1e-12 and r.plan.targets[0][0] == s.plan.targets[0][0]
+    assert not st2.claim("TESTUSDT-L-1:publish", s.id), "a sent message could be sent again after restart"
+    assert st2.sent_status("TESTUSDT-L-1:publish") == "sent"
+    st2.close()
+    return "signal + plan round-trip through SQLite; publication ledger blocks a resend after restart"
+
+
+def _st_orderbook() -> str:
+    ob = OrderBook("TESTUSDT")
+    ob.on_event({"U": 95, "u": 99, "pu": 94, "b": [["99.9", "1"]], "a": []})   # older than the snapshot: dropped
+    ob.on_event({"U": 100, "u": 102, "pu": 99, "b": [["99.95", "2"]], "a": [["100.05", "3"]]})
+    ok = ob.apply_snapshot({"lastUpdateId": 101, "bids": [[f"{100 - 0.05 * k:.2f}", "1"] for k in range(1, 60)],
+                            "asks": [[f"{100 + 0.05 * k:.2f}", "1"] for k in range(1, 60)]})
+    assert ok and ob.synced and ob.last_u == 102 and ob.bids[99.95] == 2.0
+    ob.on_event({"U": 103, "u": 104, "pu": 102, "b": [["99.95", "0"]], "a": []})
+    assert 99.95 not in ob.bids and ob.last_u == 104
+    imb = ob.imbalance(0.01)
+    assert imb is not None and -1 <= imb <= 1
+    assert ob.imbalance(0.5) is None, "a band the book does not cover must be unknown, not guessed"
+    ob.on_event({"U": 110, "u": 111, "pu": 109, "b": [], "a": []})              # gap: pu != last u
+    assert not ob.synced and ob.need_snapshot and ob.resyncs == 1
+    ob.apply_snapshot({"lastUpdateId": 120, "bids": [["99", "1"]], "asks": [["101", "1"]]})
+    assert ob.synced and ob.best() == (99.0, 101.0)
+    return "snapshot + buffered diff replay, U/u/pu gap -> resync, imbalance coverage check"
+
+
+async def _fake_ws_server(script: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Any]) -> tuple[Any, int]:
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        head = await reader.readuntil(b"\r\n\r\n")
+        key = [ln.split(":", 1)[1].strip() for ln in head.decode().split("\r\n") if ln.lower().startswith("sec-websocket-key")][0]
+        acc = base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+        writer.write(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      f"Sec-WebSocket-Accept: {acc}\r\n\r\n").encode())
+        await writer.drain()
+        try:
+            await script(reader, writer)
+        except (ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+    srv = await asyncio.start_server(handle, "127.0.0.1", 0)
+    return srv, srv.sockets[0].getsockname()[1]
+
+
+def ws_frame(op: int, payload: bytes, fin: bool = True) -> bytes:
+    """Unmasked server frame (tests)."""
+    n = len(payload)
+    head = bytes([(0x80 if fin else 0) | op])
+    if n < 126:
+        head += bytes([n])
+    elif n < 65536:
+        head += bytes([126]) + struct.pack("!H", n)
+    else:
+        head += bytes([127]) + struct.pack("!Q", n)
+    return head + payload
+
+
+async def _read_client_frame(reader: asyncio.StreamReader) -> tuple[int, bytes]:
+    b0, b1 = await reader.readexactly(2)
+    n = b1 & 0x7F
+    if n == 126:
+        n = struct.unpack("!H", await reader.readexactly(2))[0]
+    elif n == 127:
+        n = struct.unpack("!Q", await reader.readexactly(8))[0]
+    mask = await reader.readexactly(4)
+    data = bytearray(await reader.readexactly(n))
+    for k in range(n):
+        data[k] ^= mask[k % 4]
+    return b0 & 0x0F, bytes(data)
+
+
+def _st_websocket() -> str:
+    async def go() -> str:
+        conns = {"n": 0}
+        pong = {"ok": False}
+
+        async def script(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            conns["n"] += 1
+            k = conns["n"]
+            msg = json.dumps({"stream": "x@kline_1m", "data": {"e": "kline", "conn": k, "big": "y" * 70000}}).encode()
+            writer.write(ws_frame(0x9, b"hi"))                          # ping first
+            writer.write(ws_frame(0x1, msg[:100], fin=False) + ws_frame(0x0, msg[100:], fin=True))  # fragmented, 64-bit len
+            await writer.drain()
+            op, data = await _read_client_frame(reader)
+            pong["ok"] = pong["ok"] or (op == 0xA and data == b"hi")
+            if k == 1:
+                writer.write(ws_frame(0x8, struct.pack("!H", 1001)))     # server closes -> client must reconnect
+                await writer.drain()
+                return
+            await asyncio.sleep(3)                                       # silent -> stale detection
+
+        srv, port = await _fake_ws_server(script)
+        got: list[int] = []
+        states: list[bool] = []
+        sc = StreamConn("t", f"ws://127.0.0.1:{port}", lambda st, d: got.append(d["conn"]),
+                        lambda up, s: states.append(up), stale_s=1.0)
+        sc.set_streams(["x@kline_1m"])
+        task = asyncio.create_task(sc.run())
+        t0 = time.time()
+        while time.time() - t0 < 12 and conns["n"] < 3:
+            await asyncio.sleep(0.05)
+        await sc.stop()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        srv.close()
+        assert conns["n"] >= 3, f"no reconnect after close / stale ({conns['n']} connections)"
+        assert got[:2] == [1, 2] and pong["ok"] and states[:2] == [True, False]
+        return f"handshake, ping/pong, fragmented 64-bit frames, server close + stale -> {conns['n']} connections"
+    return asyncio.run(go())
+
+
+def _st_rest() -> str:
+    calls: list[str] = []
+    clock = {"t": 1_000_000.0}
+
+    def http(url: str, method: str, body: Any, headers: dict[str, str], timeout: float) -> tuple[int, dict[str, str], bytes]:
+        calls.append(url)
+        if len(calls) == 1:
+            return 429, {"retry-after": "0.2"}, b'{"code":-1003}'
+        if len(calls) == 2:
+            return 503, {}, b""
+        return 200, {"x-mbx-used-weight-1m": "1795"}, b'{"ok": 1}'
+
+    async def go() -> str:
+        rc = RestClient(BinanceSettings(max_weight_per_min=1800), http=http, clock=time.time)
+        res = await rc.get("/fapi/v1/ping", weight=1)
+        assert res == {"ok": 1} and len(calls) == 3 and rc.used >= 1795
+        t = time.time()
+        rc2 = RestClient(BinanceSettings(max_weight_per_min=10), http=lambda *a: (200, {}, b"[]"), clock=lambda: clock["t"])
+        for _ in range(10):
+            await rc2.get("/x", weight=1)
+        assert rc2.used == 10
+        clock["t"] += 61
+        await rc2.get("/x", weight=5)
+        assert rc2.used == 5
+        rc3 = RestClient(BinanceSettings(), http=lambda *a: (451, {}, b"restricted"))
+        try:
+            await rc3.get("/x")
+            raise AssertionError("451 not raised")
+        except BinanceError as e:
+            assert e.fatal
+        return f"429 Retry-After pause, 5xx retry, used-weight header, per-minute budget, 451 fatal ({time.time() - t:.1f}s)"
+    return asyncio.run(go())
+
+
+def _st_telegram() -> str:
+    sent: list[dict[str, Any]] = []
+
+    def http(url: str, method: str, body: bytes, headers: dict[str, str], timeout: float) -> tuple[int, dict[str, str], bytes]:
+        assert "/botTOKEN123/sendMessage" in url
+        p = json.loads(body)
+        if not sent and "retry" not in p:
+            sent.append({"retry": True})
+            return 429, {}, b'{"ok":false,"parameters":{"retry_after":0.1}}'
+        if "<bad>" in p["text"] and p.get("parse_mode"):
+            return 400, {}, b'{"ok":false,"description":"Bad Request: can\'t parse entities"}'
+        sent.append(p)
+        return 200, {}, json.dumps({"ok": True, "result": {"message_id": len(sent)}}).encode()
+
+    async def go() -> str:
+        tg = Telegram(TelegramSettings(bot_token="TOKEN123", chat_id="-100", min_interval_s=0.01), http=http)
+        task = asyncio.create_task(tg.run())
+        a = await tg.send("hello <b>x</b>")
+        b = await tg.send("reply", reply_to=a)
+        c = await tg.send("<bad> text")
+        task.cancel()
+        assert a and b and c and sent[-2]["reply_to_message_id"] == a and "parse_mode" not in sent[-1]
+        assert redact_url("https://api.telegram.org/botTOKEN123/sendMessage?x=1") == "https://api.telegram.org/bot***/sendMessage"
+        return "queue, 429 retry_after, reply threading, HTML fallback, token redaction in errors"
+    return asyncio.run(go())
+
+
+def _write_archive(root: Path, sym: str, m1: Bars) -> None:
+    """Write synthetic data in the Binance archive layout (offline pipeline test)."""
+    by_month: dict[tuple[int, int], list[str]] = defaultdict(list)
+    for k in range(len(m1)):
+        y, mo = map(int, utc(int(m1.t[k]), "%Y %m").split())
+        by_month[(y, mo)].append(",".join(str(x) for x in (
+            int(m1.t[k]), m1.o[k], m1.h[k], m1.l[k], m1.c[k], m1.v[k], int(m1.t[k]) + MIN1 - 1, m1.qv[k], int(m1.n[k]),
+            m1.tbv[k], m1.tbq[k], 0)))
+    for (y, mo), rows in by_month.items():
+        rel = root / f"data/futures/um/monthly/klines/{sym}/1m/{sym}-1m-{y}-{mo:02d}.zip"
+        rel.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(rel, "w") as z:
+            z.writestr(f"{sym}-1m-{y}-{mo:02d}.csv", "open_time,open,high,low,close,volume,close_time,quote_volume,"
+                       "count,taker_buy_volume,taker_buy_quote_volume,ignore\n" + "\n".join(rows))
+    days = sorted({int(t) // DAY * DAY for t in m1.t})
+    rng = np.random.default_rng(len(sym))
+    oi = 1e6
+    for d in days:
+        rows = ["create_time,symbol,sum_open_interest,sum_open_interest_value"]
+        for k in range(288):
+            oi *= 1 + rng.normal(0, 0.002)
+            rows.append(f"{utc(d + k * MIN5, '%Y-%m-%d %H:%M:%S')},{sym},{oi:.3f},{oi * 100:.3f}")
+        p = root / f"data/futures/um/daily/metrics/{sym}/{sym}-metrics-{utc(d, '%Y-%m-%d')}.zip"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr(p.stem + ".csv", "\n".join(rows))
+    for (y, mo) in by_month:
+        first = parse_day(f"{y}-{mo:02d}-01")
+        rows = ["calc_time,funding_interval_hours,last_funding_rate"]
+        rows += [f"{first + k * 8 * HOUR + 7},8,{rng.normal(0, 1e-4):.8f}" for k in range(93)]
+        p = root / f"data/futures/um/monthly/fundingRate/{sym}/{sym}-fundingRate-{y}-{mo:02d}.zip"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr(p.stem + ".csv", "\n".join(rows))
+
+
+def _st_pipeline(tmp: Path) -> str:
+    S = Settings()
+    start = parse_day("2026-05-01")
+    btc = synthetic_1m(14, seed=21, start=start - 8 * DAY, price=60000.0)
+    alt = synthetic_1m(14, seed=22, start=start - 8 * DAY, price=2.0)
+    root = tmp / "archive"
+    _write_archive(root, "BTCUSDT", btc)
+    _write_archive(root, "ALTUSDT", alt)
+    store = ArchiveStore(str(root), "http://127.0.0.1:9")       # nothing may be downloaded in this test
+    m1 = store.klines("ALTUSDT", "1m", start - 8 * DAY, start + 6 * DAY)
+    assert len(m1) == 14 * 1440 and np.allclose(m1.c, alt.c) and np.allclose(m1.tbq, alt.tbq)
+    oi_t, oi_v = store.open_interest("ALTUSDT", start, start + DAY)
+    assert oi_t.size == 288 and oi_t[0] == start + MIN5, "OI must be stamped as known 5 minutes after its period"
+    days = [start + k * DAY for k in range(5)]
+    jobs = [SymbolJob("ALTUSDT", days, days[0], days[-1] + DAY, str(root), "http://127.0.0.1:9", job_settings(S), False),
+            SymbolJob("BTCUSDT", days, days[0], days[-1] + DAY, str(root), "http://127.0.0.1:9", job_settings(S), False)]
+    results = run_phase1(jobs, 1, tmp / "rec.jsonl.gz", lambda x: None)
+    recs = [r for res in results for r in res["records"]]
+    assert results[0]["quality"]["oi"] and results[0]["quality"]["funding"] and results[0]["quality"]["gaps_1m"] == 0
+    assert recs and all(start < r["t"] <= days[-1] + DAY for r in recs), "setups outside the member days"
+    again = run_phase1(jobs, 1, tmp / "rec.jsonl.gz", lambda x: None)
+    assert sum(len(r["records"]) for r in again) == len(recs), "resume changed the records"
+    res = analyze(results, S, start, start + 3 * DAY, start + 5 * DAY, start + 2 * DAY)
+    assert set(res["strategies"]) == {f"{n}:{d}" for n in DETECTORS for d in ("LONG", "SHORT")}
+    assert not any(v["approved"] for v in res["strategies"].values()), "5 synthetic days cannot approve anything"
+    write_report(res, tmp / "report.md", S)
+    assert "Karar tablosu" in (tmp / "report.md").read_text()
+    return f"archive zip -> 1m/OI/funding -> features -> {len(recs)} setups -> simulate -> resume -> analysis/report"
+
+
+SELFTESTS: list[tuple[str, Callable[..., str]]] = [
+    ("no lookahead (features + detectors on prefixes)", _st_causality),
+    ("trade planner invariants", _st_planner),
+    ("state machine == backtest simulator", _st_equivalence),
+    ("state transitions", _st_transitions),
+    ("metrics", _st_metrics),
+    ("Telegram message format", _st_format),
+    ("SQLite restart / no resend", _st_storage),
+    ("order book sequencing", _st_orderbook),
+    ("WebSocket client: errors and reconnect", _st_websocket),
+    ("REST rate limiting", _st_rest),
+    ("Telegram delivery", _st_telegram),
+    ("archive -> research pipeline (offline)", _st_pipeline),
+]
+
+
+def run_selftest(names: Iterable[str] | None = None) -> int:
+    import inspect
+    import tempfile
+    wanted = set(names) if names else None
+    fails = 0
+    with tempfile.TemporaryDirectory() as td:
+        for k, (name, fn) in enumerate(SELFTESTS):
+            if wanted and name not in wanted:
+                continue
+            t0 = time.time()
+            try:
+                sub = Path(td) / f"t{k}"
+                sub.mkdir()
+                msg = fn(sub) if "tmp" in inspect.signature(fn).parameters else fn()
+                print(f"PASS  {name} ({time.time() - t0:.1f}s): {msg}", flush=True)
+            except Exception as e:  # noqa: BLE001
+                fails += 1
+                print(f"FAIL  {name}: {e!r}", flush=True)
+                traceback.print_exc()
+    print("selftest:", "OK" if not fails else f"{fails} FAILED")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
