@@ -12,23 +12,221 @@ analiz platformu.
 > gerçek arşiv verisinden ölçülür ve `reports/` altında raporlanır. Bu depodaki ölçülmüş sonuçlar ve
 > yorumları için bkz. [Performans ölçüm raporu](#performans-ölçüm-raporu).
 
+> **Yeni: `stp5m.py`.** Sıfırdan yazılmış, bağımsız 5m motoru. Ön-kayıtlı geçmiş testte 30 strateji/yön
+> çiftinin hiçbiri onay kuralını geçemedi; bu yüzden varsayılan ayarla Telegram'a işlem sinyali göndermez,
+> yalnızca gölge kayıt tutar. Ayrıntı: [STP5M](#stp5m-stp5mpy-sıfırdan-yazılmış-5m-sinyal-motoru).
+
 ---
 
 ## İçindekiler
 
-1. [Mimari ve veri akışı](#mimari-ve-veri-akışı)
-2. [Veri kaynakları: gerçek / yaklaşık / tahmini / harici](#veri-kaynakları)
-3. [Modüller](#modüller)
-4. [Karar motoru](#karar-motoru)
-5. [Sinyal yaşam döngüsü](#sinyal-yaşam-döngüsü)
-6. [Telegram mesajı](#telegram-mesajı)
-7. [Kurulum ve çalıştırma](#kurulum-ve-çalıştırma)
-8. [Backtest metodolojisi](#backtest-metodolojisi)
-9. [Öğrenme, kalibrasyon, drift ve rollback](#öğrenme-kalibrasyon-drift-ve-rollback)
-10. [Test sonuçları](#test-sonuçları)
-11. [5m strateji spesifikasyonu: mimari ve eksikler](#5m-strateji-spesifikasyonu-mimari-ve-eksikler)
-12. [Performans ölçüm raporu](#performans-ölçüm-raporu)
-13. [Bilinen sınırlamalar](#bilinen-sınırlamalar)
+1. [STP5M: sıfırdan yazılmış 5m sinyal motoru (`stp5m.py`) ve ölçülen sonucu](#stp5m-stp5mpy-sıfırdan-yazılmış-5m-sinyal-motoru)
+2. [Mimari ve veri akışı](#mimari-ve-veri-akışı)
+3. [Veri kaynakları: gerçek / yaklaşık / tahmini / harici](#veri-kaynakları)
+4. [Modüller](#modüller)
+5. [Karar motoru](#karar-motoru)
+6. [Sinyal yaşam döngüsü](#sinyal-yaşam-döngüsü)
+7. [Telegram mesajı](#telegram-mesajı)
+8. [Kurulum ve çalıştırma](#kurulum-ve-çalıştırma)
+9. [Backtest metodolojisi](#backtest-metodolojisi)
+10. [Öğrenme, kalibrasyon, drift ve rollback](#öğrenme-kalibrasyon-drift-ve-rollback)
+11. [Test sonuçları](#test-sonuçları)
+12. [5m strateji spesifikasyonu: mimari ve eksikler](#5m-strateji-spesifikasyonu-mimari-ve-eksikler)
+13. [Performans ölçüm raporu](#performans-ölçüm-raporu)
+14. [Bilinen sınırlamalar](#bilinen-sınırlamalar)
+
+---
+
+## STP5M (`stp5m.py`): sıfırdan yazılmış 5m sinyal motoru
+
+`stp5m.py`, `qse/` paketinden ve `stp1.py`'den **bağımsız** tek dosyalık yeni motordur. Eski kurallar kopyalanmadı. Her strateji ayrı bir dedektördür ve geçmişte tek başına, rejime ve yöne göre test edilir. Stratejiler otomatik olarak birleştirilmez. Geçmiş testi geçemeyen bir strateji/yön canlıda **Telegram'a işlem sinyali olarak gönderilmez**; yalnızca SQLite'a "gölge" (shadow) kayıt olarak yazılır ve canlı sonucu izlenir.
+
+> **Emir yok.** Dosyada Binance'e emir gönderen, kaldıraç değiştiren veya hesap okuyan **hiçbir kod yoktur**. Testte bu kontrol edilir: `test_no_order_placing_code`. Yalnızca halka açık piyasa verisi kullanılır. API anahtarı gerekmez ve hiçbir isteğe eklenmez.
+
+### Ölçülmüş sonuç: hiçbir strateji onaylanmadı (önce bunu okuyun)
+
+Test kuralları sonuçlar hesaplanmadan önce yazıldı ve commit edildi: [`preregistration.md`](reports/stp5m_research/preregistration.md). Tam rapor [`report.md`](reports/stp5m_research/report.md) dosyasında, sayısal özet `results.json` dosyasındadır.
+
+**Kapsam**
+- Dönem 2026-03-01 → 2026-12-01'dir. Evren her gün, önceki günün hacmine göre ilk 20 semboldür; toplam 342 sembol en az bir gün evrene girdi.
+- 18.9 milyon 1m bar işlendi; eksik bar 0'dır.
+- OI, bookDepth ve funding verisi 672 işin hepsinde vardı.
+- Toplam 109,966 kurulum oluştu.
+
+**Geliştirme dönemi (Mart–Temmuz).** 30 strateji/yön çiftinin 26'sı burada elendi: hiçbir rejimde ≥ 30 dolum ve pozitif ortalama R yoktu.
+
+**Saklı dönem (Ağustos–Kasım).** Seçimi geçen 4 çiftin hepsi negatif çıktı:
+
+| Çift | Seçilen rejim / min skor | Saklı dolum | Ort. R | %95 GA | Walk-forward OOS |
+|---|---|---|---|---|---|
+| fvg_retest:SHORT | STRONG_UPTREND / 0 | 225 | −0.123 | [−0.342, +0.137] | −0.153 |
+| harmonic_abcd:LONG | RANGE / 0 | 80 | −0.187 | [−0.451, +0.081] | −0.072 |
+| flag_pennant:LONG | WEAK_UPTREND / 65 | 75 | −0.262 | [−0.499, +0.010] | −0.192 |
+| liquidation_flush:LONG | WEAK_UPTREND / 60 | 43 | −0.161 | [−0.531, +0.250] | −0.185 |
+
+**Filtresiz sistem (yalnızca bilgi amaçlı).** Her strateji açık, canlı portföy kurallarıyla, saklı dönemde:
+- 120.3 sinyal/gün; dolum oranı %65; 9,561 dolum; kazanma %27.
+- Ortalama **−0.189R**, %95 GA [−0.219, −0.160], toplam −1,810R.
+- 25–40 sinyal/gün hedefi sayı olarak aşılıyor, ama bu sinyallerin ölçülen beklentisi negatif.
+
+**Kasım 2026 `backtest` komutu.** Bu ay saklı dönemin parçasıdır, yani bağımsız bir kanıt değildir. Sonuç: filtresiz 121.8 sinyal/gün, ortalama −0.142R, GA [−0.202, −0.082]. Rapor: `reports/stp5m_backtest/backtest-2026-11-01-2026-11-30.md`.
+
+**Neden negatif?** Tüm dönem ve tüm stratejiler birlikte, 56,324 kapanmış dolum:
+- Ortalama net sonuç −0.169R. Komisyon geri eklendiğinde bile −0.102R kalıyor. Yani zararın kaynağı yalnızca maliyet değil; limit girişlerin yön avantajı yok.
+- "Dolum barında stop" varsayımı dolumların %7.8'ini etkiliyor. Bu dolumlar tamamen çıkarılsa bile ortalama −0.099R (iyimser sınır). Sonucu bar içi varsayım belirlemiyor.
+- TP1'in medyan uzaklığı 2.29R. Buna karşılık, dolumdan sonra fiyatın lehte gittiği en uzak noktanın medyanı 0.80R.
+- Dolumların yalnızca %44.5'i +1R'ye, %27.3'ü TP1'e ulaşıyor. Limit dolduktan sonra fiyat çoğunlukla aynı yönde devam ediyor, yani limit emirler ters seçime uğruyor.
+
+**Sonuç ve varsayılan davranış**
+- `APPROVED` boştur. `STRATEGY_EVIDENCE`, her çiftin saklı dönem kanıtını ve neden reddedildiğini içerir.
+- Canlı motor varsayılan ayarla **Telegram'a işlem sinyali göndermez**. Her kurulumu SQLite'a gölge kayıt olarak yazar ve sonucunu izler (`python stp5m.py report`).
+- `telegram.send_unapproved=true` yapılırsa sinyaller "ONAYSIZ" uyarısıyla gelir. Bu sinyallerin ölçülen beklentisi negatiftir; işlem için kullanılmamalıdır.
+- Bu depoda maliyet sonrası pozitif ölçülen tek kural hâlâ `stp1.py`'nin 4 saatlik swing SHORT modudur; bkz. [4 saatlik swing modu](#en-güncel-4-saatlik-swing-modu-1h4h-araştırması-20242026--önce-bunu-okuyun). O kuralda da yön seçimi 2025–2026 sonuçları görüldükten sonra yapıldı ve tek bağımsız testinde (2024) sonuç düzdü.
+
+### Mimari
+
+```
+Binance REST (geçmiş, snapshot, OI, funding, evren)        Binance WS /market: kline_1m (+ isteğe bağlı aggTrade)
+            │                                               Binance WS /public: depth@500ms
+            ▼                                                           │
+  SymState: 1m tampon → 5m/15m/1h toplama  ◄────────────────────────────┘   (eksik dakika → REST ile tamamlanır)
+            │  yerel emir defteri (snapshot + diff, U/u/pu kontrolü, boşlukta yeniden senkron)
+            ▼
+  Features (her değer yalnızca o barın KAPANIŞINDA bilinen veriyle): ATR/EMA/VWAP, swing'ler (3 bar sonra teyitli),
+  HH/HL/LH/LL, BOS / CHoCH / MSS, rejim (1h EMA20/50 + yapı + verimlilik), volatilite durumu, oturum seviyeleri,
+  taker delta (kline taker-buy, gerçek), OI değişimi / z-skoru, defter dengesizliği ±%0.2 / ±%1, funding, BTC bağlamı
+            ▼
+  15 bağımsız dedektör → TradePlanner (LIMIT giriş bölgesi + ideal giriş, yapısal stop + spread/kayma/vol tamponu,
+  TP1 = en yakın likidite, TP2/TP3 = sonraki yapısal seviyeler, maliyet sonrası net R/R; TP1 < 0.8R ise RED)
+            ▼
+  score_plan (strateji başına 0–100 skor) → approval_for (araştırmanın APPROVED kararı: rejim + min skor)
+            ▼
+  SignalMachine (canlı ve backtest AYNI kurallar) → SQLite (önce yazılır) → Telegram (yalnızca onaylı, yayınlanmış LIMIT)
+```
+
+**Durumlar:** RAW_CANDIDATE → SETUP_DETECTED → PENDING_RETEST → ARMED_ENTRY_ZONE → (MICRO_CONFIRM) → LIMIT_ENTRY_SIGNAL (Telegram) → ENTRY_FILLED → MANAGED_TRADE (TP1 sonrası, stop başabaşa) → CLOSED. Ayrıca CANCELLED ve EXPIRED vardır. İzin verilmeyen geçiş hata verir.
+
+**Girişte kovalama yok.** Limit, fiyat bölgeye 1.2 ATR'den fazla yaklaşmadan yayınlanmaz. Fiyat TP1 yolunun %80'ini dolum olmadan katederse sinyal iptal edilir. Fiyat tespit anında zaten oradaysa sinyal hiç yayınlanmaz.
+
+**Dolum.** Fiyat limiti 1 bps **geçmeden** dolmuş sayılmaz.
+
+**Bar içi sıralama.**
+- Stop ve TP aynı bardaysa önce stop sayılır.
+- Dolum barında TP sayılmaz.
+- TP1'den sonra stop bir sonraki bardan itibaren başabaşa (+ücret) çekilir.
+- Funding gerçek uzlaşma saatlerinde uygulanır (1 saat, 4 saat veya 8 saat).
+
+**Portföy kuralları (canlı ve geçmiş testte aynı):**
+- sembol başına tek sinyal
+- aynı barda en yüksek skor önce
+- stop-loss sonrası 30 dk bekleme
+- yayın anında en fazla 6 aktif sinyal ve yön başına 4
+
+### 15 strateji (dedektör)
+
+| Dedektör | Aile | Ne arar |
+|---|---|---|
+| `sweep_reclaim` | dönüş | Önemli seviyenin (swing, önceki gün, Asya seansı) altı/üstü süpürülür, kapanış geri içeride |
+| `failed_break` | dönüş | Seviyeyi kıran mum bir sonraki kapanışta geri döner |
+| `breakout_retest` | devam | BOS + kırılan seviyeye geri test |
+| `compression_expansion` | devam | Sıkışma → genişleme mumu → ilk geri çekilme |
+| `flag_pennant` | devam | Güçlü itki + dar bayrak/flama + kırılım |
+| `double_top_bottom` | dönüş | İkili tepe/dip + boyun çizgisi kırılımı |
+| `head_shoulders` | dönüş | OBO / ters OBO + boyun çizgisi |
+| `fvg_retest` | devam | Yön değiştiren itkinin bıraktığı FVG'ye geri dönüş |
+| `supply_demand` | dönüş | Taban → sert çıkış bölgesine ilk dönüş |
+| `harmonic_bat` | dönüş | Bat / Alt Bat: XABCD Fibonacci oranları açıkça kontrol edilir, PRZ, D teyit edilmeden sinyal yok |
+| `harmonic_abcd` | dönüş | AB=CD (oran + zaman simetrisi) |
+| `harmonic_gartley` | dönüş | Gartley |
+| `harmonic_butterfly_crab` | dönüş | Butterfly / Crab (uzatmalı D) |
+| `liquidation_flush` | dönüş | OI sert düşüşü + aşırı fiyat hareketi + toparlanma. Gerçek likidasyon verisi yoktur; OI'ye dayanır. |
+| `htf_pullback` | devam | 1h trend yönünde 5m geri çekilme + yapı teyidi |
+
+Harmonikler ve pivotlar **yeniden çizmez**. Bir pivot ancak sağındaki 3 bar kapandıktan sonra bilinir. Formasyon için hiçbir başarı oranı yazılmamıştır; mesajdaki karne satırı yalnızca ölçülen geçmiş testten gelir.
+
+### Veri gereksinimleri: gerçek, yaklaşık, olmayan
+
+| Veri | Canlı | Geçmiş test (data.binance.vision) | Not |
+|---|---|---|---|
+| 1m kline + taker-buy hacmi | WS `kline_1m` + REST | aylık/günlük klines | Gerçek. Order flow (delta) bar düzeyinde buradan gelir. |
+| 5m / 15m / 1h | REST geçmiş + 1m'den toplama | 1m'den toplama | Eksik 1m içeren üst bar "tamamlanmamış" sayılır ve sinyal üretmez. |
+| Emir defteri (L2) | WS diff depth + REST snapshot | **yok**. Yalnızca 30 sn'lik ±%0.2/±%1 kümülatif derinlik (bookDepth). | Dengesizlik iki tarafta da var. **Duvar ve spoofing yalnızca canlıda** ölçülür, bilgi amaçlıdır ve skora girmez. |
+| Spread | Canlı defterden | **yok** (2026 bookTicker arşivi 404) | Geçmiş testte sabit 2 bps varsayılır. |
+| Açık pozisyon (OI) | REST `openInterestHist` 5m | günlük metrics 5m | T damgalı değer T+5 dk'da bilinmiş sayılır. |
+| Funding | REST premiumIndex + fundingRate | aylık fundingRate | Gerçek uzlaşma saatleri kullanılır. |
+| Likidasyon | – | **yok** (liquidationSnapshot 404) | Kullanılmaz; uydurulmaz. |
+| Tick büyüklüğü | exchangeInfo | yok, fiyatlardan tahmin edilir | |
+
+**Eksik veri tahminle doldurulmaz.** OI, derinlik veya spread yoksa ilgili skor bileşeni sabit "bilinmiyor" değerini alır ve mesajda "Eksik veri (tahminle doldurulmadı)" satırında gösterilir. Canlıda defter senkron değilse o sembolde yeni kurulum üretilmez.
+
+### API kısıtları ve bilinen engeller
+
+- **REST:** IP başına 2400 ağırlık/dk sınırı vardır. Motor 1800'de durur, `X-MBX-USED-WEIGHT-1M` başlığını izler, 429/418'de `Retry-After` kadar bekler. 451/403 (bölge engeli) ölümcül hatadır; motor açık bir mesajla durur.
+- **WebSocket:** Binance 2026'da yolları ayırdı: `wss://fstream.binance.com/public` (depth) ve `/market` (kline, aggTrade). Eski `/ws` ve `/stream` yolları kullanılmaz.
+  - Bağlantı 24 saatte kapatılır; motor 23. saatte kendisi yeniden bağlanır.
+  - 30 sn mesaj gelmezse bağlantı "bayat" sayılır ve yeniden kurulur.
+  - Kopmada emir defterleri yeniden senkronlanır, kaçan 1m barlar REST'ten tamamlanır.
+- **Telegram:** sohbet başına ≥ 1.1 sn ve dakikada ≤ 18 mesaj gönderilir. 429'da `retry_after` beklenir. HTML hatasında mesaj düz metin olarak yine gönderilir.
+- **Bu geliştirme ortamı Binance API'sine erişemiyor (HTTP 451).** Canlı yol bu yüzden gerçek Binance'e karşı çalıştırılamadı. Yalnızca yerel sahte sunucularla test edildi (aşağıda). Geçmiş test verisi `data.binance.vision` arşivinden geldi; o erişilebilir.
+
+### Kullanıcının dolduracağı ayarlar
+
+Kimlik bilgileri dosyaya yazılmaz. Ortam değişkeninden veya betiğin yanındaki `.env` dosyasından okunur. İsimler `stp1.py` ile aynıdır; mevcut `.env` aynen çalışır.
+
+| Değişken | Gerekli mi | Açıklama |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` (veya `QSE_TELEGRAM_BOT_TOKEN`) | sinyal almak için evet | BotFather token'ı |
+| `TELEGRAM_CHAT_ID` (veya `QSE_TELEGRAM_CHAT_ID`) | sinyal almak için evet | Kanal/grup/kişi id |
+| `TELEGRAM_ADMIN_CHAT_ID` (veya `QSE_…`) | hayır | Başlangıç/hata bildirimleri |
+| `BINANCE_API_KEY` (veya `QSE_…`) | **hayır** | Kullanılmaz, gönderilmez |
+
+`python stp5m.py setup` token'ı ve chat id'yi `.env`'e yazar. Bunu yaparken mevcut değişken adınızı (QSE_ veya düz) korur, diğer satırlara dokunmaz ve dosya iznini 600 yapar. Loglarda token maskelenir. Ağ hatalarında URL'deki bot token'ı `bot***` olarak gizlenir.
+
+Diğer ayarlar `stp5m_config.json` ile değiştirilir. Örnek:
+
+```json
+{"universe": {"top_n": 20, "max_spread_bps": 8},
+ "engine": {"max_active": 6, "max_per_direction": 4, "use_trades": false},
+ "telegram": {"send_unapproved": false, "send_updates": true}}
+```
+
+`telegram.send_unapproved=true` yapılırsa onaysız stratejiler de "⚠️ ONAYSIZ STRATEJİ" uyarısıyla gönderilir. Varsayılan `false`'tur, çünkü kanıtı olmayan sinyal işlem sinyali değildir.
+
+### Komutlar
+
+```bash
+python stp5m.py                 # menü (Android / Pydroid 3)
+python stp5m.py live            # canlı motor
+python stp5m.py setup           # Telegram ayarı
+python stp5m.py report          # canlı (gölge + gönderilen) sinyallerin sonuçları, gün-kümeli GA ile
+python stp5m.py selftest        # 12 yerleşik kontrol, ağ gerekmez
+python stp5m.py research --start 2026-03-01 --split 2026-08-01 --end 2026-11-30 [--write-approvals]
+python stp5m.py backtest --start 2026-10-01 --end 2026-11-30 [--strategy fvg_retest,sweep_reclaim]
+```
+
+Gereksinim: Python ≥ 3.10 ve `numpy`. `certifi` isteğe bağlıdır; Android'de TLS sertifikaları için önerilir.
+
+### Testler (bu ortamda çalıştırıldı)
+
+`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 23/23 GEÇTİ. Depodaki diğer testler: 80/80 GEÇTİ.
+
+| Kontrol | Ne doğrular |
+|---|---|
+| Gelecek verisi yok | Özellikler ve 15 dedektör, verinin bir önekinde hesaplandığında tam veriyle aynı sonucu verir. |
+| Planlayıcı değişmezleri | Stop yapısal noktanın ötesindedir; maliyet kapısı ve TP1 net R/R uygulanır; hedefler sıralıdır; tam stop tam olarak −1R'dir. |
+| Durum makinesi = backtest simülatörü | Rastgele 5100 senaryoda olay tabanlı makine ile vektörel simülatör birebir aynı durum, neden, zaman ve R'yi verir. |
+| Durum geçişleri | Geçersiz geçiş reddedilir; mikro teyit zaman aşımı ve kaçış iptali çalışır. |
+| Metrikler | Bilinen örnekte ortalama R, PF, en büyük düşüş ve gün-kümeli bootstrap güven aralığı doğru çıkar. |
+| Telegram formatı | Zorunlu alanların hepsi vardır; HTML dengelidir; mesaj 4096 karakterin altındadır. |
+| SQLite yeniden başlatma | Sinyal ve plan veritabanından eksiksiz geri gelir; gönderim defteri yeniden gönderimi engeller. |
+| Emir defteri | Snapshot + diff akışı doğru birleşir; U/u/pu boşluğunda yeniden senkron olur; bant kapsanmıyorsa değer "bilinmiyor" döner. |
+| WebSocket | Yerel sunucuya karşı: el sıkışma, ping/pong, parçalı 64-bit çerçeveler, sunucu kapatması ve bayat bağlantı sonrası yeniden bağlanma. |
+| REST | 429 Retry-After beklemesi, 5xx yeniden denemesi, ağırlık başlığı, dakikalık bütçe, 451'in ölümcül sayılması. |
+| Telegram teslimi | Kuyruk, 429 retry_after, yanıt zinciri, HTML'den düz metne geri dönüş, hata mesajlarında token'ın gizlenmesi. |
+| Arşiv → araştırma hattı | Çevrimdışı: zip → 1m/OI/funding → özellikler → simülasyon → kaldığı yerden devam → analiz/rapor. |
+| Canlı motor uçtan uca (pytest) | Sahte Binance/Telegram ile şu zincir doğrulanır: WS kline + depth → 5m analiz → yayın → dolum → WS kopması ve yeniden bağlanma → motor işlemin ortasında durur → yeniden başlatmada kapalıyken oluşan barlar REST'ten işlenir (TP1, başabaş stop). Sonuçta tam 5 mesaj gider ve hiçbiri tekrar edilmez. |
+| Boşluk doldurma + gölge (pytest) | WS'de kaybolan 1m bar REST'ten alınır. Onaysız kurulum yalnızca gölge kayıt olur, Telegram'a gitmez. |
+| Güvenlik (pytest) | Emir/hesap kodu yoktur; `.env` diğer satırları ve değişken adlarını korur; kimlik bilgileri işçi süreçlere ve raporlara girmez. |
 
 ---
 
