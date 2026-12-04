@@ -177,8 +177,17 @@ def write_md(res: dict[str, Any], out_dir: Path, meta: dict[str, Any]) -> Path:
         st = res["strategies"][level]
         for s in sorted(st, key=lambda k: (k.startswith("*"), -(st[k].get("expectancy_r") or -9))):
             L.append(row(s, st[s]))
-    L += ["", "## The three core strategies and the pattern strategies (all candidates)", ""]
+    L += ["", "## Pre-registered verdict (reports/strategy_study/preregistration.md)", "",
+          "| strategy | filled | avg R | 95% CI | proven | failed criteria |", "|---|---:|---:|---|---|---|"]
     st = res["strategies"]["all"]
+    for s in sorted((k for k in st if not k.startswith("*") and st[k].get("filled")), key=lambda k: -(st[k].get("expectancy_r") or -9)):
+        ok, fails = verdict(res, s)
+        L.append(f"| {s} | {st[s]['filled']} | {fmt(st[s].get('expectancy_r'))} | {fmt(st[s].get('ci95'))} | "
+                 f"{'**YES**' if ok else 'no'} | {'; '.join(fails) or '–'} |")
+    if not any(verdict(res, s)[0] for s in st if not s.startswith("*") and st[s].get("filled")):
+        L += ["", "**No strategy meets the pre-registered criteria.** No 5m strategy is labelled proven, so there is nothing "
+                  "proven to combine; 5m signals stay marked as unproven / observation."]
+    L += ["", "## The three core strategies and the pattern strategies (all candidates)", ""]
     for fam, names in FAMILIES.items():
         for s in names:
             if s not in st:

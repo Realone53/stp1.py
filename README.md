@@ -26,8 +26,9 @@ analiz platformu.
 8. [Backtest metodolojisi](#backtest-metodolojisi)
 9. [Öğrenme, kalibrasyon, drift ve rollback](#öğrenme-kalibrasyon-drift-ve-rollback)
 10. [Test sonuçları](#test-sonuçları)
-11. [Performans ölçüm raporu](#performans-ölçüm-raporu)
-12. [Bilinen sınırlamalar](#bilinen-sınırlamalar)
+11. [5m strateji spesifikasyonu: mimari ve eksikler](#5m-strateji-spesifikasyonu-mimari-ve-eksikler)
+12. [Performans ölçüm raporu](#performans-ölçüm-raporu)
+13. [Bilinen sınırlamalar](#bilinen-sınırlamalar)
 
 ---
 
@@ -369,6 +370,37 @@ Telegram ile `LiveApp`'in tam çalıştırılması; **4h swing modu**: canlı ku
 aynı stopla tetiklenmesi, TP1 → başa baş → TP2 / önce stop / boşlukta açılış fiyatı / süre sonu, mesaj biçimi,
 tarama → yayın → takip → yeniden başlatmada geri yükleme.
 
+## 5m strateji spesifikasyonu: mimari ve eksikler
+
+Bu bölüm 5m/15m/1m altcoin sinyal spesifikasyonunun (harmonikler, klasik formasyonlar, likidite, yapı, order
+flow, giriş/SL/TP motorları, 100 puanlık skor, bağımsız strateji testi) mevcut mimariyle karşılaştırmasıdır.
+Mimari yıkılmadı; eksik parçalar mevcut katmanlara eklendi.
+
+**Akış:** Binance REST/WS → `qse/data` (5m/15m/1m bar, aggTrade, bookTicker, L2) → `ContextBuilder`
+(yapı, likidite, order flow, formasyonlar, **harmonikler**, rejim, MTF) → `qse/strategy/library.py` (kurulumlar)
+→ giriş / stop / TP / risk planlama → 100 puanlık skor (A/B/C) → `SignalPipeline` → `SignalManager`
+(durum makinesi, Telegram, SQLite). Backtest aynı `ContextBuilder` + `SignalPipeline` kodunu arşiv verisinde oynatır.
+
+| Spesifikasyon | Önceki durum | Bu turda |
+|---|---|---|
+| Harmonik Bat, Alt Bat, Gartley, Butterfly, Crab, Deep Crab, AB=CD | yoktu | `qse/analysis/harmonics.py`: yeniden çizmeyen (non-repainting) pivotlar, Carney oranları, PRZ, geçersizlik seviyesi, **kapanışla dönüş teyidi** (D noktası tek başına sinyal değildir); 5m ve 15m |
+| Bat/ABCD öncelikli, Butterfly/Crab koşullu, Gartley ayrı | – | 4 ayrı strateji: `harmonic_bat`, `harmonic_abcd`, `harmonic_gartley`, `harmonic_butterfly_crab`; her biri ayrı test edildi |
+| Hikkake | yoktu | `patterns.py` (inside bar → sahte kırılım → 3 bar içinde ters taraftan kapanış) + `hikkake` stratejisi |
+| Bayrak, üçgen, kama, OBO, ikili tepe/dip, range/squeeze kırılımı, trend çizgisi | vardı | değişmedi |
+| Likidite süpürme + reclaim + MSS | vardı | etikete `+ MSS` / `+ CHOCH` eklendi (ayrı ölçülebilsin diye) |
+| Kırılım + retest + order flow | vardı | etikete `+ ORDER FLOW` eklendi (delta ≥ %10 ya da agresif taraf aynı yönde) |
+| Order flow: delta, CVD uyumsuzluğu, absorpsiyon, agresif taraf | vardı (canlıda + L2 duvar/dengesizlik) | harmonik PRZ'de kanıt olarak kullanılıyor |
+| Stratejileri **birbirinden bağımsız** test etme | yoktu (stratejiler birbirini eliyordu) | `backtest.independent_strategies` + `tools/strategy_study.py` |
+| Telegram: giriş bölgesi, ideal giriş, SL, TP1–3, TP başına R/R, teyit, geçersizlik, güncellemeler | vardı | strateji karnesi satırı, kanıtsız strateji uyarısı, yayın anı bid/ask |
+| SQLite, async, rate limit, durum makinesi | vardı | durum adları eşlemesi: [Sinyal yaşam döngüsü](#sinyal-yaşam-döngüsü) |
+
+**Veri olmadığı için yapılmayan / sahte değerle doldurulmayan:**
+- Binance arşivinde **L2 emir defteri ve tick geçmişi yok**. Duvar, dengesizlik, spoofing ve footprint kanıtları
+  yalnızca canlıda var; backtest'te ölçülemedi. Backtest order flow'u kline taker-buy hacminden (gerçek, bar düzeyi) gelir.
+- **Likidasyon ısı haritası** Binance'te yok; likidasyon kümeleri OI + kaldıraç varsayımıyla tahmindir ve öyle etiketlenir.
+- **Günde 25–40 sinyal hedefi** kota olarak uygulanmadı (spesifikasyon da kota değil diyor). Gerçek sayılar ölçüldü (aşağıda).
+- Formasyon başarı oranları yazılmadı; mesajdaki karne satırı yalnızca ölçülen backtest sonucunu gösterir.
+
 ## Performans ölçüm raporu
 
 ### En güncel: 4 saatlik swing modu (1h/4h araştırması, 2024–2026) — önce bunu okuyun
@@ -424,6 +456,55 @@ Tam rapor: [`reports/swing_study/swing_study.md`](reports/swing_study/swing_stud
 - **Uyarı:** stopu genişletmeyin.
 - **Doğrulama:** canlı kural araştırma koduyla aynı mumlarda, aynı stopla tetikleniyor. Bunu
   `tests/test_swing.py` doğruluyor. Araştırmayı yeniden üretmek için `tools/swing/` içindeki betikleri kullanın.
+
+### 5m stratejileri tek tek test edildi (2026-12, harmonikler ve Hikkake dahil)
+
+Spesifikasyonun istediği gibi her strateji **tek başına** test edildi: kendi sinyal yuvası, kendi portföy
+oynatması, diğer stratejilerle çakışma çözümü yok. Kurallar ve harmonik oranları sonuçlardan önce sabitlendi;
+geçme kriterleri sonuçlar görülmeden yazılıp commit'lendi
+([`reports/strategy_study/preregistration.md`](reports/strategy_study/preregistration.md)).
+
+- **Dönem:** 2026-08-01 → 2026-11-25 (116 gün), Binance USDT-M arşivi. Havuz 30 sembol, her gün önceki günün
+  verisine göre ilk 20 (listeden çıkanlar dahil).
+- **Maliyet:** komisyon, kayma, fonlama; limit dolumu için fiyatın seviyeyi geçmesi şartı; bar içinde önce stop varsayımı.
+- **Kayıt:** 113.527 aday. Tam rapor: [`reports/strategy_study/strategy_study.md`](reports/strategy_study/strategy_study.md)
+  (yön, rejim, volatilite, dönem yarıları ve etiket kırılımları dahil).
+- **Kriter:** ≥100 dolan işlem, ortalama R > 0, gün kümeli %95 GA alt sınırı > −0,05R, iki yarı da > 0,
+  B+ eşiğindeki alt küme −0,05R'den kötü değil.
+
+| Strateji (tek başına, tüm adaylar) | dolan işlem | kazanç | ort. R | %95 GA | sinyal/gün | kanıtlandı mı |
+|---|---:|---:|---:|---|---:|---|
+| 1. Liquidity sweep + reclaim (+MSS) | 2176 | %45 | −0,120 | [−0,156, −0,085] | 28,3 | hayır |
+| 2. Breakout + retest (+order flow) | 1256 | %45 | −0,093 | [−0,140, −0,048] | 16,0 | hayır |
+| 3a. Harmonik Bat / Alt Bat | 5 | %60 | +0,310 | – | 0,04 | hayır (örneklem çok küçük) |
+| 3b. Harmonik AB=CD | 41 | %39 | −0,131 | [−0,354, +0,084] | 0,4 | hayır |
+| 3c. Harmonik Gartley | 7 | %57 | −0,081 | – | 0,06 | hayır (örneklem çok küçük) |
+| 3d. Butterfly / Crab / Deep Crab | 3 | %33 | −0,032 | – | 0,03 | hayır (örneklem çok küçük) |
+| Bayrak devamı | 624 | %47 | −0,047 | [−0,134, +0,044] | 8,8 | hayır |
+| Hikkake | 1185 | %45 | −0,133 | [−0,189, −0,075] | 15,1 | hayır |
+| Hepsi birlikte (sembol/yön başına tek sinyal) | 5733 | %45 | −0,106 | [−0,131, −0,083] | 76,5 | – |
+| Hepsi birlikte, B+ eşiği | 1610 | %41 | −0,114 | [−0,160, −0,070] | 21,4 | – |
+
+**Sonuç: hiçbir 5m stratejisi kriterleri geçmedi.** Kanıtlanmış strateji olmadığı için birleştirilecek bir şey
+yok; spesifikasyondaki "sadece kanıtlananları birleştir" kuralı bu yüzden boş küme verdi.
+- Diğer 9 stratejinin hepsi de negatif (−0,064R ile −0,164R arası). Tablo raporda.
+- `+ MSS` ve `+ ORDER FLOW` etiketleri ayrı ölçüldü. MSS'li süpürmeler 4 ayda toplam 10 dolan işlem; karar verilemez.
+  `+ ORDER FLOW` ekli retestler eksiz retestlerden **daha kötü** (−0,13R / −0,09R'ye karşı −0,05R / +0,004R).
+- Harmonik formasyonlar ders kitabı oranlarıyla 5m/15m'de çok seyrek: 4 ayda 30 sembolde toplam 56 işlem.
+  Bat'in +0,31R'si 5 işlemdir, istatistiksel anlamı yoktur.
+- Dolan işlem başına maliyet: giriş ~0,05R, TP1'e kadar gidiş-dönüş 0,20–0,27R. 5m stoplar dar olduğu için
+  komisyon R'nin büyük kısmını yiyor.
+- Telegram mesajındaki karne satırı bu sonuçları gösterir (`qse/notify/strategy_record.py`, elle yazılmaz).
+  Kanıtsız stratejinin sinyali **⚠️ UNPROVEN STRATEGY** başlığıyla gelir. Hiç göndermemek için
+  `telegram.unproven_policy: suppress` (sinyaller yine izlenir ve SQLite'a yazılır).
+- Ölçülmüş tek (küçük) avantaj hâlâ yukarıdaki **4h swing short** modudur.
+
+Yeniden üretmek için:
+```
+python tools/strategy_study.py --start 2026-08-01 --end 2026-11-25 --out reports/strategy_study --workers 4
+python tools/strategy_study.py --records reports/strategy_study/records.jsonl.gz --start 2026-08-01 --end 2026-11-25 \
+    --out reports/strategy_study --write-record   # yalnız faz 2 + karne dosyası
+```
 
 ### Güncel sonuç: 4 aylık test (2026-08-01 → 2026-11-25) — 5m motoru
 
