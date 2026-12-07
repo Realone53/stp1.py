@@ -72,7 +72,8 @@ brüt kenar 1–2 bp, maliyet 5 bp+ düzeyinde.
    - Coin başına tek açık sinyal.
    - Sonuç: günde ~34 sinyal.
 4. **İşlem:** 5m kapanışında piyasa girişi; stop 3 ATR; hedef 1.5× stop (limit); 2 saat dolunca çıkış.
-5. **Takip:** sinyal canlıda 1m barlarla takip edilir. Kapanınca net R (ücret, kayma, spread, funding dahil) yanıt
+5. **Hız:** akış motorunun kendi kuyruğu var ve formasyon analizinden önce çalışır. BTC'nin barı geç gelse bile hiçbir coin kuyruğu bekletmez (test: `test_btc_arriving_last_does_not_stall_the_round`).
+6. **Takip:** sinyal canlıda 1m barlarla takip edilir. Kapanınca net R (ücret, kayma, spread, funding dahil) yanıt
    olarak gönderilir. Günlük raporda toplanır. Yeniden başlatmada kaçan barlar REST'ten işlenir.
 
 **Ölçülen sonuç** (saklı dönem: 2025-07 → 2025-12 ve 2026-09 → 2026-11; ücret, kayma, spread, funding dahil; gün kümeli %95 GA)
@@ -441,7 +442,7 @@ Gereksinim: Python ≥ 3.10 ve `numpy`. `certifi` isteğe bağlıdır; Android'd
 
 ### Testler (bu ortamda çalıştırıldı)
 
-`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 31/31 GEÇTİ. `pytest tests/test_stp5m_v2.py`: 18/18 GEÇTİ. `pytest tests/test_stp5m_adaptive.py`: 14/14 GEÇTİ. `pytest tests/test_stp5m_flow.py`: 14/14 GEÇTİ. Depodaki diğer testler: 86/86 GEÇTİ (toplam 163).
+`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 31/31 GEÇTİ. `pytest tests/test_stp5m_v2.py`: 18/18 GEÇTİ. `pytest tests/test_stp5m_adaptive.py`: 14/14 GEÇTİ. `pytest tests/test_stp5m_flow.py`: 15/15 GEÇTİ. Depodaki diğer testler: 86/86 GEÇTİ (toplam 164).
 
 | Kontrol | Ne doğrular |
 |---|---|

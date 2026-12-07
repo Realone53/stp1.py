@@ -388,3 +388,52 @@ def test_example_config_loads_and_keeps_credentials_out(monkeypatch):
     assert S.quality.policy == "shadow" and S.flow.enabled and S.flow.publish and S.flow.per_day_raw == 160
     assert S.universe.top_n == 20                                 # the research universe was the daily top 20
     assert S.telegram.bot_token == "" and S.telegram.chat_id == ""
+
+
+def test_btc_arriving_last_does_not_stall_the_round(tmp_path, monkeypatch):
+    """Live: when BTC's 1m kline arrives AFTER the other coins' (common on a real stream), both the flow engine and
+    the detector analysis finish the 5m round within seconds. The old single worker blocked up to 20 s per coin
+    queued ahead of BTC."""
+    import time as _time
+    hist_end = START + 4 * m.DAY
+    btc = m.synthetic_1m(4.1, seed=71, start=START, price=60000.0)
+    alt = m.synthetic_1m(4.1, seed=72, start=START, price=50.0)
+    data = {"BTCUSDT": btc.slice(0, int(np.searchsorted(btc.t, hist_end + 10 * m.MIN5))),
+            T.T_TEST: alt.slice(0, int(np.searchsorted(alt.t, hist_end + 10 * m.MIN5)))}
+    clock = {"t": hist_end + 1000}
+    monkeypatch.setattr(m, "DETECTORS", {})
+    tg_http = T.FakeTelegramHTTP()
+
+    async def main():
+        hub = T.Hub()
+        S = _flow_settings(tmp_path / "late.sqlite3")
+        eng = m.LiveEngine(S, rest=FlowRest(data, lambda: clock["t"]), tg=m.Telegram(S.telegram, http=tg_http),
+                           connect=hub.connect, clock=lambda: clock["t"])
+        task = asyncio.create_task(eng.run())
+        await T._until(lambda: hub.connects["market"] >= 1 and hub.connects["public"] >= 1)
+        for sym in ("BTCUSDT", T.T_TEST):
+            hub.push("public", f"{sym.lower()}@depth@500ms",
+                     {"e": "depthUpdate", "s": sym, "E": 0, "U": 999, "u": 1001, "pu": 998, "b": [], "a": []})
+        await T._until(lambda: all(eng.syms[s].book.synced for s in ("BTCUSDT", T.T_TEST)))
+        k0 = int(np.searchsorted(btc.t, hist_end))
+        took = []
+        for k in range(k0, k0 + 10):
+            clock["t"] = int(btc.t[k]) + m.MIN1 + 1000
+            for sym, b in ((T.T_TEST, alt), ("BTCUSDT", btc)):          # BTC last
+                row = {f: (float(getattr(b, f)[k]) if f != "t" else int(b.t[k])) for f in m.BAR_FIELDS}
+                hub.push("market", f"{sym.lower()}@kline_1m", T._ws_kline(sym, row))
+            if (int(alt.t[k]) + m.MIN1) % m.MIN5 == 0:
+                t5 = int(alt.t[k]) + m.MIN1
+                t0 = _time.monotonic()
+                await T._until(lambda: eng.syms[T.T_TEST].last_analyzed == t5 and
+                               len(eng.store.flow_preds(t5 - m.MIN5, t5)) == 2, timeout=15)
+                took.append(_time.monotonic() - t0)
+            else:
+                await T._until(lambda: eng.syms[T.T_TEST].last_1m_t == int(alt.t[k]))
+        eng.request_stop()
+        assert await task == 0
+        eng.store.close()
+        return took
+
+    took = asyncio.run(main())
+    assert len(took) == 2 and max(took) < 5.0, took

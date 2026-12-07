@@ -9297,7 +9297,9 @@ class LiveEngine:
         self.btcF: Features | None = None
         self.btc_done: dict[int, asyncio.Event] = {}
         self.bar_q: asyncio.Queue[tuple[str, list[Any], bool]] = asyncio.Queue()
-        self.analysis_q: asyncio.Queue[tuple[str, int]] = asyncio.Queue()
+        # 5m closes. (None, t5) releases the coins held for that close when BTC is late (see _hold_for_btc).
+        self.analysis_q: asyncio.Queue[tuple[str | None, int]] = asyncio.Queue()
+        self.flow_q: asyncio.Queue[tuple[str | None, int]] = asyncio.Queue()   # flow engine: its own worker, first
         self.tasks: set[asyncio.Task] = set()
         self.pub_futs: dict[str, asyncio.Future] = {}
         self.stats: dict[str, int] = defaultdict(int)
@@ -9522,41 +9524,97 @@ class LiveEngine:
         for tr in [x for x in self.flow_open.values() if x.symbol == st.symbol]:
             self.flow_bar(tr, t, o, h, l, c)
         if (t + MIN1) % MIN5 == 0:
+            if self.S.flow.enabled:
+                self.flow_q.put_nowait((st.symbol, t + MIN1))
             self.analysis_q.put_nowait((st.symbol, t + MIN1))
 
     # ------------------------------------------------------------------ 5m analysis -> new signals
     def build_features(self, st: SymState, btc: Features | None) -> Features:
         return Features(st.symbol, st.m5, st.m15, st.h1, st.ext(), btc, st.tick)
 
+    async def _release_after(self, q: asyncio.Queue, t5: int, wait_s: float) -> None:
+        await asyncio.sleep(wait_s)
+        q.put_nowait((None, t5))
+
+    def _hold_for_btc(self, q: asyncio.Queue, held: dict[int, list[str]], sym: str, t5: int) -> None:
+        """Park a coin until BTC's bar of the same close is done. The worker keeps running, so BTC is never stuck
+        behind coins that wait for it (before: each such coin blocked the single worker for up to 20 s)."""
+        if t5 not in held:
+            self.spawn(self._release_after(q, t5, 20.0), f"btc-wait-{t5}")
+        held.setdefault(t5, []).append(sym)
+        for k in [k for k in held if k < t5 - HOUR]:
+            held.pop(k, None)
+
     async def analysis_worker(self) -> None:
+        """Pattern detectors (shadow by default). Coins whose bar arrives before BTC's wait without blocking."""
         ctx = self.S.universe.context_symbol
+        held: dict[int, list[str]] = {}
         while True:
             sym, t5 = await self.analysis_q.get()
-            try:
-                st = self.syms[sym]
-                if sym != ctx and sym not in self.members:
-                    continue                          # watched only for an open signal: no new setups
-                if sym != ctx:
-                    ev = self.btc_done.setdefault(t5, asyncio.Event())
-                    with contextlib.suppress(asyncio.TimeoutError):
-                        await asyncio.wait_for(ev.wait(), 20)
-                ext = st.ext()                        # built on the event-loop thread (deques change there)
-                F = await asyncio.to_thread(Features, st.symbol, st.m5, st.m15, st.h1, ext,
-                                            None if sym == ctx else self.btcF, st.tick)
-                if sym == ctx:
-                    F._btc(F)
-                    self.btcF = F
-                    self.btc_done.setdefault(t5, asyncio.Event()).set()
-                    for k in [k for k in self.btc_done if k < t5 - HOUR]:
-                        self.btc_done.pop(k, None)
-                st.F = F
-                st.last_analyzed = t5
-                if sym in self.members:
-                    self.analyze(st, F, t5)
-                if self.S.flow.enabled and sym in self.members:
-                    await self.flow_eval(st, t5)
-            except Exception:  # noqa: BLE001
-                log.exception("analysis failed for %s", sym)
+            if sym is None:                                   # BTC was late: go on with the latest BTC context
+                for s in held.pop(t5, []):
+                    await self._analyze_one(s, t5)
+                continue
+            if sym != ctx and sym in self.members and not self.btc_done.get(t5, asyncio.Event()).is_set():
+                bst = self.syms.get(ctx)
+                if bst is None or bst.last_analyzed < t5:
+                    self._hold_for_btc(self.analysis_q, held, sym, t5)
+                    continue
+            await self._analyze_one(sym, t5)
+            if sym == ctx:
+                for s in held.pop(t5, []):
+                    await self._analyze_one(s, t5)
+
+    async def _analyze_one(self, sym: str, t5: int) -> None:
+        ctx = self.S.universe.context_symbol
+        try:
+            st = self.syms.get(sym)
+            if st is None or (sym != ctx and sym not in self.members):
+                return                                        # watched only for an open signal: no new setups
+            ext = st.ext()                                    # built on the event-loop thread (deques change there)
+            F = await asyncio.to_thread(Features, st.symbol, st.m5, st.m15, st.h1, ext,
+                                        None if sym == ctx else self.btcF, st.tick)
+            if sym == ctx:
+                F._btc(F)
+                self.btcF = F
+                self.btc_done.setdefault(t5, asyncio.Event()).set()
+                for k in [k for k in self.btc_done if k < t5 - HOUR]:
+                    self.btc_done.pop(k, None)
+            st.F = F
+            st.last_analyzed = t5
+            if sym in self.members:
+                self.analyze(st, F, t5)
+        except Exception:  # noqa: BLE001
+            log.exception("analysis failed for %s", sym)
+
+    async def flow_worker(self) -> None:
+        """Flow engine, separate from (and ahead of) the pattern detectors so its signals go out right after the
+        5m close. A coin waits only for BTC's 5m BAR of the same close (an input of the model), not for any analysis."""
+        ctx = self.S.universe.context_symbol
+        held: dict[int, list[str]] = {}
+        while True:
+            sym, t5 = await self.flow_q.get()
+            if sym is None:
+                for s in held.pop(t5, []):
+                    await self._flow_one(s, t5)
+                continue
+            bst = self.syms.get(ctx)
+            btc_ready = bst is not None and len(bst.m5) > 0 and int(bst.m5.t[-1]) + MIN5 >= t5
+            if sym != ctx and not btc_ready:
+                self._hold_for_btc(self.flow_q, held, sym, t5)
+                continue
+            await self._flow_one(sym, t5)
+            if sym == ctx:
+                for s in held.pop(t5, []):
+                    await self._flow_one(s, t5)
+
+    async def _flow_one(self, sym: str, t5: int) -> None:
+        try:
+            st = self.syms.get(sym)
+            if st is not None and self.S.flow.enabled and sym in self.members:
+                await self.flow_eval(st, t5)
+        except Exception:  # noqa: BLE001
+            log.exception("flow analysis failed for %s", sym)
 
     def data_ok(self, st: SymState, t5: int) -> str:
         if st.last_1m_t + MIN1 < t5:
@@ -10109,7 +10167,8 @@ class LiveEngine:
             self.tg.admin(msg)
             jobs = [
                 self.spawn(self.market.run(), "ws-market"), self.spawn(self.public.run(), "ws-public"),
-                self.spawn(self.bar_worker(), "bars"), self.spawn(self.analysis_worker(), "analysis"),
+                self.spawn(self.bar_worker(), "bars"), self.spawn(self.flow_worker(), "flow"),
+                self.spawn(self.analysis_worker(), "analysis"),
                 self.spawn(self.every(self.S.universe.refresh_min * 60, self.refresh_universe, "universe",
                                       self.S.universe.refresh_min * 60), "universe"),
                 self.spawn(self.every(E.oi_poll_s, self.poll_oi, "oi", 20), "oi"),
