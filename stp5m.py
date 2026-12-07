@@ -8893,6 +8893,11 @@ class LiveEngine:
             q = self.gate.evaluate(x.strategy, x.direction, REGIMES.get(plan.regime, "RANGE"), x.symbol, t5)
             x.meta["gate"] = gate_meta(q)
             cands.append((plan, ok, q))
+            log.info("kalite kapısı: %s %s %s (%s) · tahmini beklenti %+.2fR %s eşik %+.2fR → %s", x.symbol, x.strategy,
+                     "LONG" if x.direction > 0 else "SHORT", REGIMES.get(plan.regime, "RANGE"), q["ev"],
+                     "≥" if q["ok"] else "<", q["thr"],
+                     f"GEÇTİ (kalite {q['grade']}): fiyat giriş bölgesine yaklaşınca Telegram'a gider" if q["ok"] or ok
+                     else "gönderilmez, gölge kayıt olarak izlenir")
         # shadow book: every strategy/direction alone, exactly like the research replay (the gate learns from it)
         for plan, ok, _ in cands:
             key = (st.symbol, plan.setup.strategy, plan.d)
