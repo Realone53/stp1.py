@@ -51,8 +51,17 @@ def metrics_full(store: S.ArchiveStore, sym: str, a: int, b: int) -> np.ndarray:
     return a_[keep]
 
 
+def slog(x: np.ndarray) -> np.ndarray:
+    """log with non-positive values as missing (NaN), never -inf."""
+    x = np.asarray(x, float)
+    with np.errstate(invalid="ignore"):
+        return np.log(np.where(x > 0, x, np.nan))
+
+
 def roll_sum(x: np.ndarray, n: int) -> np.ndarray:
-    c = np.concatenate([[0.0], np.cumsum(np.nan_to_num(x))])
+    # non-finite values count as 0. (Before the 2026-12-07 fix this used nan_to_num, which turns -inf into
+    # -1.8e308: one log(0) then broke every later window of the series. See reports/flow_research/report.md.)
+    c = np.concatenate([[0.0], np.cumsum(np.where(np.isfinite(x), x, 0.0))])
     out = np.full(x.size, np.nan)
     out[n - 1:] = c[n:] - c[:-n]
     return out
@@ -129,7 +138,7 @@ def base_features(g: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
     F["cvdz12"] = cvd12 / (roll_std_prior(d, 864) * math.sqrt(12))
     lqv = np.log(np.where(qv > 0, qv, np.nan))
     F["volz"] = (lqv - roll_mean_prior(lqv, 288)) / roll_std_prior(lqv, 288)
-    vol3 = np.log(roll_sum(qv, 3))
+    vol3 = slog(roll_sum(qv, 3))
     F["volz3"] = (vol3 - roll_mean_prior(vol3, 288)) / roll_std_prior(vol3, 288)
     ats = np.log(np.where(n > 0, qv / n, np.nan))
     F["atsz"] = (ats - roll_mean_prior(ats, 288)) / roll_std_prior(ats, 288)
@@ -153,16 +162,16 @@ def ext_features(t_close: np.ndarray, met: np.ndarray, dep: tuple | None, fu: tu
 
         def al(col: int, shift: int = 0) -> np.ndarray:
             return S.align_known(t_close - shift, kt, met[:, col], max_age_ms=20 * S.MIN1)
-        oi = np.log(al(1))
+        oi = slog(al(1))
         for k, nm in ((3, "doi3"), (12, "doi12"), (48, "doi48")):
-            F[nm] = oi - np.log(al(1, k * MIN5))
+            F[nm] = oi - slog(al(1, k * MIN5))
         sd = roll_std_prior(F["doi3"], 864)
         F["doiz3"] = F["doi3"] / sd
         F["doiz12"] = F["doi12"] / (sd * 2)
         for col, nm in ((3, "topacc"), (4, "toppos"), (5, "glacc")):
-            x = np.log(al(col))
+            x = slog(al(col))
             F[nm + "_z"] = (x - roll_mean_prior(x, 864)) / roll_std_prior(x, 864)
-            F[nm + "_d12"] = x - np.log(al(col, 12 * MIN5))
+            F[nm + "_d12"] = x - slog(al(col, 12 * MIN5))
         F["smart"] = F["toppos_z"] - F["glacc_z"]
     if dep is not None and dep[0].size:
         imb1 = S.align_known(t_close, dep[0], dep[2], max_age_ms=3 * S.MIN1)

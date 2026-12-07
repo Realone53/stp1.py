@@ -23,11 +23,18 @@ Commands (no argument opens a menu, handy on Android / Pydroid 3):
     python stp5m.py check [--send-test]       where credentials come from (masked); bot / chat / API check
     python stp5m.py selftest                  built-in checks (no network)
 
-Layers: data (REST/WS, order book, OI) -> causal features (structure, regime, liquidity, order flow)
--> independent strategy detectors -> trade planner (limit entry, structural stop, liquidity targets,
-net R/R after costs) -> per-strategy score -> publishing policy (default: adaptive quality gate that learns
-from every closed trade, with an automatic brake; or research approvals only; or everything) ->
-state machine (shared by the live engine and the backtest) -> Telegram + SQLite (+ a daily results message).
+Two signal sources:
+  FLOW engine (default publisher, ~34 signals/day): buyer/seller flow and positioning (taker delta, CVD, volume,
+      open interest, top-trader and global long/short ratios, order-book imbalance, funding, BTC residual) ->
+      ridge model of the next hour's move in ATR units -> causal daily threshold (previous 7 days) -> market entry,
+      3 ATR stop, 1.5x stop target, 2 h time exit -> followed on 1m bars, net R after costs -> Telegram + SQLite.
+      Holdout (2025-07..12 + 2026-09..11, costs included): -0.022R per trade, 47.6% wins: NO profit evidence
+      (reports/flow_research/report.md).
+  Pattern detectors (shadow by default): causal features (structure, regime, liquidity, order flow) ->
+      independent strategy detectors -> trade planner -> per-strategy score -> publishing policy ("shadow":
+      tracked, not sent; "adaptive" learning quality gate; "approved"; "all") -> state machine (shared by the live
+      engine and the backtest).
+Both write to SQLite; a daily results message covers both.
 
 Requires: Python >= 3.10 and numpy. Optional: websockets, certifi, orjson.
 """
@@ -49,8 +56,12 @@ Requires: Python >= 3.10 and numpy. Optional: websockets, certifi, orjson.
 # already holds them (secrets.json if it exists, otherwise .env).
 # Any setting in the Settings classes below can be overridden in `stp5m_config.json`, e.g.
 #     {"universe": {"top_n": 20}, "telegram": {"send_unapproved": false}, "engine": {"max_active": 6}}
-# Publishing policy (what reaches Telegram), e.g. {"quality": {"policy": "adaptive", "ev_min": 0.05}}:
-#     "adaptive" (default) learning quality gate · "approved" research approvals only · "all" every setup
+# Flow engine (default Telegram publisher), e.g. {"flow": {"per_day_raw": 160, "publish": true}}:
+#     per_day_raw 120 -> ~26 signals/day, 160 -> ~34/day · "publish": false keeps them in SQLite only ·
+#     "enabled": false turns the engine off
+# Pattern-detector policy, e.g. {"quality": {"policy": "adaptive", "ev_min": 0.05}}:
+#     "shadow" (default) tracked only · "adaptive" learning quality gate · "approved" research approvals only ·
+#     "all" every setup
 # =================================================================================================
 
 from __future__ import annotations
@@ -223,8 +234,11 @@ class QualitySettings:
               regime -> coin, recent trades weigh more) reaches the threshold; a run of losing SENT signals
               raises the threshold automatically (brake), recovered results lower it again.
     approved: only strategies that passed the research holdout test (plus `telegram.send_unapproved`).
-    all:      every setup that passes the trade planner (no quality gate)."""
-    policy: str = "adaptive"
+    all:      every setup that passes the trade planner (no quality gate).
+    shadow:   (default) no pattern-detector signal is sent; every setup is still tracked as a shadow trade and the
+              gate keeps learning. Telegram signals come from the flow engine (FlowSettings) instead, which
+              measured -0.02R per trade on its holdout versus -0.20R for the gated detectors."""
+    policy: str = "shadow"
     half_life_days: float = 90.0         # a trade closed 90 days ago counts half as much as one closed now
     shrink_k: float = 30.0               # small samples are pulled toward the parent cell (in trades)
     ev_min: float = 0.05                 # send when the expected net R per filled trade is at least this
@@ -234,6 +248,27 @@ class QualitySettings:
     grade_b: float = 0.10
     daily_report: bool = True            # Telegram summary of the sent signals' results once a day (UTC)
     daily_report_hour_utc: int = 0
+
+
+@dataclass
+class FlowSettings:
+    """Flow engine (pre-registered: reports/flow_research/preregistration.md; result: report.md).
+    A ridge model on 41 order-flow / positioning / order-book / BTC-context features predicts the next hour's move
+    in ATR units. A causal daily threshold keeps the rate near `per_day_raw` candidates per day (about 34 signals
+    per day after the one-open-signal-per-coin rule). Market entry after the 5m close, stop `stop_atr` x ATR,
+    target `target_x` x the stop distance, exit at market after `hold_bars` 5m bars."""
+    enabled: bool = True
+    publish: bool = True                 # send flow signals to Telegram (False: tracked in SQLite only)
+    per_day_raw: float = 160.0           # holdout: 120 -> 26 signals/day, 160 -> 34 signals/day (same mean R)
+    window_days: int = 7                 # the threshold comes from the previous 7 days of predictions
+    atr_min_bps: float = 40.0            # 5m ATR >= 0.40 %: keeps costs a small part of the stop distance
+    stop_atr: float = 3.0
+    target_x: float = 1.5
+    hold_bars: int = 24                  # 2 hours
+    metrics_delay_min: int = 15          # a metrics row stamped T is used from T + 15 min (see the research report)
+    metrics_pages: int = 2               # 2 x 500 rows of 5m metrics history at start (>= 3 days for the z-scores)
+    poll_s: float = 300.0
+    log_round: bool = True               # one INFO line per 5m close: threshold, strongest coins, decisions
 
 
 @dataclass
@@ -274,6 +309,7 @@ class Settings:
     engine: EngineSettings = field(default_factory=EngineSettings)
     research: ResearchSettings = field(default_factory=ResearchSettings)
     quality: QualitySettings = field(default_factory=QualitySettings)
+    flow: FlowSettings = field(default_factory=FlowSettings)
 
 
 _SECRET_ENV = {
@@ -4015,7 +4051,7 @@ def adaptive_scorecard_embedded(Q: QualitySettings) -> AdaptiveScorecard:
     return AdaptiveScorecard.from_snapshot(snap, ADAPTIVE_ASOF, Q.half_life_days, Q.shrink_k)
 
 
-POLICIES = ("adaptive", "approved", "all")
+POLICIES = ("shadow", "adaptive", "approved", "all")
 
 
 def gate_meta(q: dict[str, Any]) -> dict[str, Any]:
@@ -4031,6 +4067,8 @@ def select_real(cands: list[tuple[Any, bool, dict[str, Any]]], policy: str,
                 send_unapproved: bool) -> list[tuple[Any, bool, dict[str, Any]]]:
     """Which planned setups of one bar may become real (Telegram) signals, best first.
     cands: (plan, research-approved, gate decision)."""
+    if policy == "shadow":
+        return []
     if policy == "all":
         return sorted(cands, key=lambda c: -c[0].score)
     if policy == "approved":
@@ -5051,6 +5089,546 @@ ADAPTIVE_SCORECARD_Z: list[str] = [
     'Q9JR1AhZ9HvH+RL8oOLeORCwOhmg27N9vZOkPaAoWaCmMYuguORov1KvB4C+q4y9XBKWXm8u/o//9/8BCq3Dzg==',
 ]
 # <<< adaptive evidence
+
+
+# =================================================================================================
+# Flow engine: order flow + positioning + depth -> next-hour direction (pre-registered and measured)
+#   rules:  reports/flow_research/preregistration.md (committed before the holdout was evaluated)
+#   result: reports/flow_research/report.md (holdout 2025-07..12 + 2026-09..11: mean -0.028R, no evidence)
+# The feature code is a line-by-line port of tools/flow_research/panel.py (the research panel) and the
+# trade rules of tools/flow_research/sim.py; tests/test_stp5m_flow.py checks that both give the same numbers.
+# =================================================================================================
+
+def _fl_log(x: np.ndarray) -> np.ndarray:
+    """log with non-positive values as missing (NaN), never -inf (an OI of 0 or an empty 15 min must not break
+    every later rolling window: the 2026-12-07 fix, same as tools/flow_research/panel.slog)."""
+    x = np.asarray(x, float)
+    with np.errstate(invalid="ignore"):
+        return np.log(np.where(x > 0, x, np.nan))
+
+
+def _fl_roll_sum(x: np.ndarray, n: int) -> np.ndarray:
+    c = np.concatenate([[0.0], np.cumsum(np.where(np.isfinite(x), x, 0.0))])
+    out = np.full(x.size, np.nan)
+    if x.size >= n:
+        out[n - 1:] = c[n:] - c[:-n]
+    return out
+
+
+def _fl_mean_prior(x: np.ndarray, n: int) -> np.ndarray:
+    """mean of x[i-n .. i-1] (the current bar is excluded)."""
+    s = _fl_roll_sum(x, n)
+    out = np.full(x.size, np.nan)
+    if x.size > n:
+        out[n:] = s[n - 1:-1] / n
+    return out
+
+
+def _fl_std_prior(x: np.ndarray, n: int) -> np.ndarray:
+    m = _fl_mean_prior(x, n)
+    m2 = _fl_mean_prior(x * x, n)
+    return np.sqrt(np.maximum(m2 - m * m, 0))
+
+
+def _fl_rolling_max(x: np.ndarray, n: int) -> np.ndarray:
+    from numpy.lib.stride_tricks import sliding_window_view
+    out = np.full(x.size, np.nan)
+    if x.size >= n:
+        out[n - 1:] = sliding_window_view(x, n).max(axis=1)
+    return out
+
+
+def _fl_lag(x: np.ndarray, k: int) -> np.ndarray:
+    out = np.full(x.size, np.nan)
+    if x.size > k:
+        out[k:] = x[:-k]
+    return out
+
+
+def flow_grid(b: Bars, a: int, e: int) -> dict[str, np.ndarray]:
+    """5m bars on a regular grid [a, e). Missing or incomplete buckets stay NaN (never filled)."""
+    t = np.arange(a - a % MIN5, e, MIN5, dtype=np.int64)
+    out: dict[str, np.ndarray] = {"t": t}
+    if t.size == 0:
+        for f in ("o", "h", "l", "c", "v", "qv", "n", "tbv", "tbq"):
+            out[f] = np.zeros(0)
+        return out
+    idx = np.searchsorted(t, b.t)
+    ok = (idx < t.size) & (t[np.minimum(idx, t.size - 1)] == b.t) & b.complete
+    for f in ("o", "h", "l", "c", "v", "qv", "n", "tbv", "tbq"):
+        arr = np.full(t.size, np.nan)
+        arr[idx[ok]] = getattr(b, f)[ok]
+        out[f] = arr
+    return out
+
+
+def flow_base_features(g: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+    c, h, l, qv, n, tbq = g["c"], g["h"], g["l"], g["qv"], g["n"], g["tbq"]
+    pc = _fl_lag(c, 1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        tr = np.nanmax(np.vstack([h - l, np.abs(h - pc), np.abs(l - pc)]), axis=0) if c.size else np.zeros(0)
+        trp = tr / c
+        atr = _fl_mean_prior(trp, 48) * 0.5 + _fl_mean_prior(trp, 288) * 0.5   # blend: recent + daily
+        lc = np.log(c)
+        F: dict[str, np.ndarray] = {"atr": atr}
+        for k in (1, 3, 12, 48):
+            r = lc - _fl_lag(lc, k)
+            F[f"r{k}"] = r
+            F[f"rn{k}"] = r / (atr * math.sqrt(k))
+        d = 2 * tbq - qv
+        for k in (1, 3, 12):
+            F[f"dl{k}"] = _fl_roll_sum(d, k) / _fl_roll_sum(qv, k)
+        cvd12 = _fl_roll_sum(d, 12)
+        F["cvdz12"] = cvd12 / (_fl_std_prior(d, 864) * math.sqrt(12))
+        lqv = np.log(np.where(qv > 0, qv, np.nan))
+        F["volz"] = (lqv - _fl_mean_prior(lqv, 288)) / _fl_std_prior(lqv, 288)
+        vol3 = _fl_log(_fl_roll_sum(qv, 3))
+        F["volz3"] = (vol3 - _fl_mean_prior(vol3, 288)) / _fl_std_prior(vol3, 288)
+        ats = np.log(np.where(n > 0, qv / n, np.nan))
+        F["atsz"] = (ats - _fl_mean_prior(ats, 288)) / _fl_std_prior(ats, 288)
+        vw = _fl_roll_sum(qv, 288) / _fl_roll_sum(g["v"], 288)
+        F["vwap"] = vw
+        F["vwapd"] = (c / vw - 1) / atr
+        hh = _fl_rolling_max(np.nan_to_num(h, nan=-np.inf), 288)
+        ll = -_fl_rolling_max(-np.nan_to_num(l, nan=np.inf), 288)
+        F["hh288"], F["ll288"] = hh, ll
+        F["rpos"] = (c - ll) / (hh - ll)
+        F["absorb"] = F["volz"] - np.abs(F["rn1"])
+        rng = h - l
+        F["uwick"] = (h - np.maximum(g["o"], c)) / np.where(rng > 0, rng, np.nan)
+        F["lwick"] = (np.minimum(g["o"], c) - l) / np.where(rng > 0, rng, np.nan)
+    return F
+
+
+def flow_ext_features(t_close: np.ndarray, met: np.ndarray, dep: tuple[np.ndarray, ...] | None,
+                      fu: tuple[np.ndarray, np.ndarray] | None, delay_ms: int) -> dict[str, np.ndarray]:
+    """met rows: stamp, OI, OI value, top-trader account L/S, top-trader position L/S, global account L/S, taker L/S.
+    A row stamped T is used only from T + delay_ms (15 min: the archive's global account ratio still moves with
+    the price 5-9 minutes after its stamp, see tools/flow_research/leak1m.py)."""
+    F: dict[str, np.ndarray] = {}
+    with np.errstate(invalid="ignore", divide="ignore"):
+        if met.shape[0]:
+            kt = met[:, 0].astype(np.int64) + int(delay_ms)
+
+            def al(col: int, shift: int = 0) -> np.ndarray:
+                return align_known(t_close - shift, kt, met[:, col], max_age_ms=20 * MIN1)
+            oi = _fl_log(al(1))
+            for k, nm in ((3, "doi3"), (12, "doi12"), (48, "doi48")):
+                F[nm] = oi - _fl_log(al(1, k * MIN5))
+            sd = _fl_std_prior(F["doi3"], 864)
+            F["doiz3"] = F["doi3"] / sd
+            F["doiz12"] = F["doi12"] / (sd * 2)
+            for col, nm in ((3, "topacc"), (4, "toppos"), (5, "glacc")):
+                x = _fl_log(al(col))
+                F[nm + "_z"] = (x - _fl_mean_prior(x, 864)) / _fl_std_prior(x, 864)
+                F[nm + "_d12"] = x - _fl_log(al(col, 12 * MIN5))
+            F["smart"] = F["toppos_z"] - F["glacc_z"]
+        if dep is not None and dep[0].size:
+            imb1 = align_known(t_close, dep[0], dep[2], max_age_ms=3 * MIN1)
+            F["dimb"] = imb1
+            F["dimb_m12"] = _fl_roll_sum(imb1, 12) / 12
+            F["dimb_d12"] = imb1 - _fl_lag(imb1, 12)
+        if fu is not None and fu[0].size:
+            F["fund"] = align_known(t_close, fu[0], fu[1])
+    return F
+
+
+def flow_btc_features(F: dict[str, np.ndarray], g: dict[str, np.ndarray], bg: dict[str, np.ndarray]) -> None:
+    with np.errstate(invalid="ignore", divide="ignore"):
+        bl = np.log(bg["c"])
+        al_ = np.log(g["c"])
+        br1, ar1 = bl - _fl_lag(bl, 1), al_ - _fl_lag(al_, 1)
+        cov = _fl_mean_prior(br1 * ar1, 864) - _fl_mean_prior(br1, 864) * _fl_mean_prior(ar1, 864)
+        var = _fl_mean_prior(br1 * br1, 864) - _fl_mean_prior(br1, 864) ** 2
+        beta = cov / var
+        F["beta"] = beta
+        for k in (1, 3, 12):
+            br = bl - _fl_lag(bl, k)
+            F[f"btc_r{k}"] = br / (F["atr"] * math.sqrt(k))
+            F[f"resid{k}"] = (F[f"r{k}"] - beta * br) / (F["atr"] * math.sqrt(k))
+        bd = 2 * bg["tbq"] - bg["qv"]
+        F["btc_dl3"] = _fl_roll_sum(bd, 3) / _fl_roll_sum(bg["qv"], 3)
+
+
+def flow_features(g: dict[str, np.ndarray], met: np.ndarray, dep: tuple[np.ndarray, ...] | None,
+                  fu: tuple[np.ndarray, np.ndarray] | None, bg: dict[str, np.ndarray] | None,
+                  delay_ms: int = 15 * MIN1) -> dict[str, np.ndarray]:
+    """Every flow feature for every bar of the grid g (known at that bar's close)."""
+    F = flow_base_features(g)
+    F.update(flow_ext_features(g["t"] + MIN5, met, dep, fu, delay_ms))
+    if bg is not None:
+        flow_btc_features(F, g, bg)
+    return F
+
+
+def flow_design(F: dict[str, np.ndarray], names: list[str], i: int | slice = slice(None)) -> np.ndarray:
+    """Model inputs (same derived terms as tools/flow_research/flowlab.design). Missing inputs stay NaN."""
+    def g(k: str) -> np.ndarray:
+        v = F.get(k)
+        n = F["atr"][i].size if isinstance(i, slice) else 1
+        return np.full(n, np.nan) if v is None else np.atleast_1d(np.asarray(v[i], dtype=np.float64))
+    sgn = np.sign
+    cols = []
+    with np.errstate(invalid="ignore", divide="ignore"):
+        for k in names:
+            if k == "fund":
+                cols.append(g("fund") * 1e4)
+            elif k == "latr":
+                cols.append(np.log(g("atr")))
+            elif k == "fd3":
+                cols.append(g("rn3") * (sgn(g("rn3")) == sgn(g("dl3"))))
+            elif k == "liq3":
+                cols.append(g("rn3") * (g("doiz3") < -1))
+            elif k == "build3":
+                cols.append(g("rn3") * (g("doiz3") > 1))
+            elif k == "rn3v":
+                cols.append(g("rn3") * np.maximum(g("volz3"), 0))
+            elif k == "dimb_rn3":
+                cols.append(g("dimb") * np.abs(g("rn3")))
+            else:
+                cols.append(g(k))
+    return np.column_stack(cols)
+
+
+# >>> flow model: ridge fitted on the dev period 2026-03-01..2026-08-31 (tools/flow_research/devfinal.py);
+# the holdout result in FLOW_EVIDENCE was measured with exactly these numbers. Do not edit by hand.
+FLOW_MODEL: dict[str, Any] = json.loads((
+    '{"names":["rn1","rn3","rn12","rn48","dl1","dl3","dl12","cvdz12","volz","volz3","atsz","vwapd","rpos","ab'
+    'sorb","uwick","lwick","btc_r1","btc_r3","btc_r12","resid1","resid3","resid12","btc_dl3","beta","dimb","d'
+    'imb_m12","dimb_d12","doiz3","doiz12","topacc_z","toppos_z","glacc_z","topacc_d12","toppos_d12","glacc_d1'
+    '2","smart","fund","latr","fd3","liq3","build3","rn3v","dimb_rn3"],"lo":[-2.248376727104187,-2.1753335237'
+    '50305,-1.997305941581726,-1.6766506671905517,-0.6077202081680297,-0.4415077981352806,-0.2819335348904133'
+    ',-4.481279182434082,-2.538093203306198,-2.5460919511318205,-2.885359191894531,-14.69144296169281,0.00977'
+    '731608785689,-2.801821357011795,0.0,0.0,-1.4717626404762267,-1.4243075346946716,-1.339105451107025,-1.85'
+    '19309186935424,-1.7773639488220214,-1.6440655612945556,-0.46363890171051025,-1.1669056057929992,-0.49879'
+    '272148013115,-0.31650322079658505,-0.6207594731450081,-3.9420565605163573,-4.141666221618652,-3.53106567'
+    '85964967,-3.3551745295524595,-3.4776527106761934,-0.12121381312608719,-0.07797266207635403,-0.1166708845'
+    '6451893,-4.922766699790954,-101.89389809966087,-7.4030671056012824,-2.150243711471558,-1.254458916187286'
+    '3,-1.0288353323936463,-4.846926967347424,-0.4237805020584491],"hi":[2.308051347732543,2.2720762014388964'
+    ',2.113250422477717,1.7903927206993089,0.599865420162677,0.42429867431521345,0.259349808245897,4.86154308'
+    '3190903,3.120528525114056,3.1545156097412077,2.9142970621585804,14.379245977401748,0.9830447745323196,2.'
+    '0428925037384005,0.8888888955116272,0.8921568393707275,1.50945823192597,1.5314837622642516,1.46312976837'
+    '15834,1.8899190664291394,1.8561845755577122,1.771091771125795,0.45443207025527954,2.542616839408876,0.48'
+    '75965747237197,0.3469147086143483,0.6209032329916967,3.7880613803863574,4.363294124603299,3.425024933815'
+    '001,3.3209802472591394,3.439044911861429,0.136360147744417,0.07994018204510212,0.13232082918286442,4.789'
+    '16825294494,13.619799865409732,-2.865390457723259,2.2383735179900963,1.131114268302913,1.147457909584032'
+    '3,5.117367945382797,0.4730246331840859],"mu":[-0.0015967405048677693,-0.0027300581703926376,-0.006626478'
+    '186183591,-0.01942880696466346,-0.00250099309397505,-0.005278884232433104,-0.0075462779471581354,-0.0444'
+    '4664093363618,-0.16294138782571366,-0.18023560695527646,-0.10595179695716951,-0.7457259324943464,0.45490'
+    '977282507816,-0.631921626569759,0.2711547430140631,0.2773353719193898,0.00011420925109149614,0.000852996'
+    '2661360616,0.0019140802369072318,-0.0019890509896573383,-0.0037438968486638723,-0.008493464530335651,0.0'
+    '012030883781206359,0.9773139514224608,0.046508565396506184,0.04609342095788596,0.00024877858105552787,-0'
+    '.016375304625375283,-0.03179939803413019,0.017896057188825927,-0.023426407954956912,0.01802107014439507,'
+    '0.0007415939994799679,0.0004884604534656041,0.00045456174835807297,-0.04058194555682137,-2.1403029240329'
+    '29,-5.217263662679394,-0.005343558023898147,-0.0036775907212178776,0.0020902232449657395,0.0040970116097'
+    '13745,0.020892481022500502],"sd":[0.6299177686172505,0.6285746501137197,0.6136285166424473,0.58533616392'
+    '62554,0.21950493732131482,0.15167568653418534,0.09226702523281397,1.1130002977309794,1.0581377112995571,'
+    '1.0764894634556506,1.0548430466405547,5.671746524044468,0.27895544448289555,0.9162792212766929,0.2181367'
+    '0182707265,0.2193162588284827,0.33347627499324073,0.3341153259246939,0.3287319994282053,0.51008460931515'
+    '44,0.5046405940172012,0.49289636015040067,0.1776025036028631,0.6065211534089094,0.1463991493792097,0.100'
+    '13953012631928,0.17068408396301715,0.8486239731658071,1.0308688721071557,1.3540234725252203,1.3454558040'
+    '68166,1.3683566310931388,0.027997538416374902,0.018725754138779444,0.02844242268647687,1.810722339491482'
+    '6,11.555437335257544,1.049249781903502,0.5928964664186407,0.18199453769007082,0.16273250647665852,0.8282'
+    '432705581051,0.09301538235941743],"w":[0.00013131211580282267,-0.006558205906867951,-0.00510433381828001'
+    '06,-0.03990462146775777,0.0016968550741064295,-0.011478825675360255,-0.01674166395132941,0.0153321782737'
+    '66437,0.0037654817366162617,0.012438584065758308,0.003778077985023757,-0.03242674610167238,0.07850893211'
+    '400636,-0.0007557230392173343,0.009135706922227338,-0.01352482040471121,0.0032836224650686354,0.00565522'
+    '4681697446,-0.011197373507558471,-0.006290319085214492,-0.004112802449855184,-0.005310275609790127,-0.00'
+    '1711488400818875,-0.0024962661992463855,0.013663754776409477,0.01259348730059281,-0.0014859274865764386,'
+    '-0.0066330591639163815,-0.011629785361443205,0.008940034989405871,-0.07931576298434535,0.086826587880311'
+    '22,0.0276852156868945,-0.01748428188800904,-0.04543413632643072,0.10933308857285326,0.0293009939335598,-'
+    '0.013531574216549824,-0.013764725890269329,0.0028855028955152365,0.0048014181308939086,0.001233523346499'
+    '5734,-0.006355276849577059],"b":-0.021590455051323718,"rows_per_day":3519.4285714285716,"q_levels":[0.9,'
+    '0.901,0.902,0.903,0.904,0.905,0.906,0.907,0.908,0.909,0.91,0.911,0.912,0.913,0.914,0.915,0.916,0.917,0.9'
+    '18,0.919,0.92,0.921,0.922,0.923,0.924,0.925,0.926,0.927,0.928,0.929,0.93,0.931,0.932,0.933,0.934,0.935,0'
+    '.936,0.937,0.938,0.939,0.94,0.941,0.942,0.943,0.944,0.945,0.946,0.947,0.948,0.949,0.95,0.951,0.952,0.953'
+    ',0.954,0.955,0.956,0.957,0.958,0.959,0.96,0.961,0.962,0.963,0.964,0.965,0.966,0.967,0.968,0.969,0.97,0.9'
+    '71,0.972,0.973,0.974,0.975,0.976,0.977,0.978,0.979,0.98,0.981,0.982,0.983,0.984,0.985,0.986,0.987,0.988,'
+    '0.989,0.99,0.991,0.992,0.993,0.994,0.995,0.996,0.997,0.998,0.999],"q_values":[0.1386283527314461,0.13901'
+    '015904636124,0.1395340495299248,0.13997347285417364,0.14027151385869907,0.14089760540011187,0.1413732248'
+    '6205947,0.1419094201069781,0.14232539077519923,0.1426565891313159,0.1430470864743456,0.1435270494511793,'
+    '0.14389657055132252,0.14435799299255916,0.1448633251741575,0.14529916026801437,0.14573309007694343,0.146'
+    '1180353624443,0.14677623689555594,0.14724390101614537,0.14780688623346608,0.14824153771569284,0.14878399'
+    '804757836,0.14921007925583657,0.14997244610866906,0.15062357834465173,0.15104360863646282,0.151582555927'
+    '811,0.1522817789927096,0.1527755303428554,0.15319782792806103,0.1536328007980442,0.15414540002722849,0.1'
+    '5464946282189862,0.1551544955717448,0.15561527566906663,0.15623963545473693,0.15687056841950592,0.157428'
+    '80397615405,0.15789384974084072,0.15877307340577834,0.15951462154819943,0.16009450921703314,0.1607102929'
+    '7500822,0.16139650016823984,0.16182344447599825,0.16226421100567207,0.1633088596771307,0.164299057649707'
+    '1,0.16506054389048438,0.16569280493266314,0.16675258887092648,0.16742519973814074,0.16804114301939987,0.'
+    '16902656071135694,0.1702463163782591,0.1713453534088159,0.17240378056314346,0.1733499442319895,0.1741384'
+    '142077259,0.1749785321990235,0.17587031427807795,0.17674806797911805,0.17803581861390022,0.1795679673364'
+    '1833,0.1804606273784081,0.1820030539131736,0.18321051987952255,0.1842470087951357,0.1856090023835283,0.1'
+    '8672961890810594,0.18798564260776449,0.1893111539447482,0.19121471092023787,0.19296086911292712,0.194596'
+    '61202780498,0.19669112932534175,0.19849776308513203,0.20021126531494504,0.2021803113657966,0.20380287637'
+    '393024,0.20571270814610482,0.2081720995637484,0.21181559596965413,0.21572699807141021,0.2191123640283341'
+    '2,0.22311939451466697,0.2299377435609105,0.23395592558275777,0.23886551068959322,0.24599842780804582,0.2'
+    '512477121014839,0.25942209668078486,0.26914749738469296,0.27972935532425536,0.29450512601476525,0.312289'
+    '25067914637,0.3344750418956856,0.36916836849932494,0.4169873145411631]}'))
+FLOW_EVIDENCE: dict[str, Any] = {
+    "positive": False,
+    "period": "2025-07-01..2025-12-31 + 2026-09-01..2026-11-30 (model fitted on 2026-03..08 only)",
+    # as recorded on the pre-registered run (results.json). Its holdout panels had the log(0) bug: volz3 broken on 39%
+    # of the 2025-H2 rows, doiz3/doiz12 on 49% (2025-H2) and 33% (2026) of the rows.
+    "preregistered": {"per_day_raw": 120, "trades": 7255, "signals_per_day": 26.4, "win": 0.475, "avg_r": -0.028,
+                      "ci": [-0.050, -0.006], "h1_avg_r": -0.023, "h2_avg_r": -0.038},
+    # same model and rules on the rebuilt (fixed) panels: results_fixed.json. A post-hoc correction.
+    "corrected_rule": {"per_day_raw": 120, "trades": 7247, "signals_per_day": 26.4, "win": 0.473, "avg_r": -0.032,
+                       "ci": [-0.057, -0.008], "h1_avg_r": -0.030, "h2_avg_r": -0.038},
+    "live_rate": {"per_day_raw": 160, "trades": 9389, "signals_per_day": 34.1, "win": 0.476, "avg_r": -0.022,
+                  "ci": [-0.044, -0.001], "h1_avg_r": -0.017, "h2_avg_r": -0.033},
+    "gross_avg_r": {"h1": 0.030, "h2": 0.014, "pooled": 0.025, "ci": [0.002, 0.047]},   # live rate, all costs = 0
+    "fails": ["pooled mean -0.022R <= 0 (after costs)", "95% CI entirely below zero", "2025-H2 mean -0.017R",
+              "2026-09..11 mean -0.033R"],
+}
+# <<< flow model
+
+
+def flow_predict(x: np.ndarray, model: dict[str, Any] | None = None) -> np.ndarray:
+    """Expected move over the next hour in ATR units (positive = up). x: rows of flow_design."""
+    m = model or FLOW_MODEL
+    lo, hi, mu, sd, w = (np.asarray(m[k], dtype=np.float64) for k in ("lo", "hi", "mu", "sd", "w"))
+    with np.errstate(invalid="ignore"):
+        z = np.nan_to_num((np.clip(np.atleast_2d(x), lo, hi) - mu) / sd)
+    return z @ w + float(m["b"])
+
+
+FLOW_LABELS: dict[str, tuple[str, str]] = {
+    "rn1": ("Son 5 dk fiyat hareketi", "sig"), "rn3": ("Son 15 dk fiyat hareketi", "sig"),
+    "rn12": ("Son 1 saat fiyat hareketi", "sig"), "rn48": ("Son 4 saat fiyat hareketi", "sig"),
+    "dl1": ("Taker alış-satış farkı (5 dk)", "pct"), "dl3": ("Taker alış-satış farkı (15 dk)", "pct"),
+    "dl12": ("Taker alış-satış farkı (1 saat)", "pct"), "cvdz12": ("CVD 1 saat (z)", "z"),
+    "volz": ("Hacim (5 dk, z)", "z"), "volz3": ("Hacim (15 dk, z)", "z"),
+    "atsz": ("Ortalama işlem büyüklüğü (z, büyük oyuncu)", "z"), "vwapd": ("24s VWAP'tan uzaklık", "atr"),
+    "rpos": ("24s aralıktaki konum", "pos"), "absorb": ("Emilim (hacim yüksek, hareket küçük)", "z"),
+    "uwick": ("Üst fitil payı", "pos"), "lwick": ("Alt fitil payı", "pos"),
+    "doiz3": ("Açık pozisyon değişimi 15 dk (z)", "z"), "doiz12": ("Açık pozisyon değişimi 1 saat (z)", "z"),
+    "topacc_z": ("Top trader hesap L/S (z)", "z"), "toppos_z": ("Top trader pozisyon L/S (z)", "z"),
+    "glacc_z": ("Perakende (tüm hesaplar) L/S (z)", "z"), "topacc_d12": ("Top trader hesap L/S 1s değişim", "lg"),
+    "toppos_d12": ("Top trader pozisyon L/S 1s değişim", "lg"), "glacc_d12": ("Perakende L/S 1s değişim", "lg"),
+    "smart": ("Top trader − perakende pozisyonlanma farkı", "z"), "dimb": ("Emir defteri ±%1 dengesizliği", "pct"),
+    "dimb_m12": ("Emir defteri dengesizliği 1s ort.", "pct"), "dimb_d12": ("Emir defteri dengesizliği 1s değişim", "pct"),
+    "fund": ("Funding", "bp"), "latr": ("Volatilite (log ATR)", "num"),
+    "fd3": ("Akışla aynı yönlü 15 dk hareket", "sig"), "liq3": ("Likidasyon izi (fiyat + OI düşüşü)", "sig"),
+    "build3": ("OI birikimiyle 15 dk hareket", "sig"), "rn3v": ("Hacimli 15 dk hareket", "sig"),
+    "dimb_rn3": ("Derinlik × hareket", "num"), "btc_r1": ("BTC 5 dk hareketi", "sig"),
+    "btc_r3": ("BTC 15 dk hareketi", "sig"), "btc_r12": ("BTC 1 saat hareketi", "sig"),
+    "resid1": ("BTC'den arındırılmış 5 dk hareket", "sig"), "resid3": ("BTC'den arındırılmış 15 dk hareket", "sig"),
+    "resid12": ("BTC'den arındırılmış 1 saat hareket", "sig"), "btc_dl3": ("BTC taker alış-satış farkı (15 dk)", "pct"),
+    "beta": ("BTC betası", "num"),
+}
+
+
+def _flow_fmt(kind: str, v: float) -> str:
+    if v is None or not math.isfinite(v):
+        return "veri yok"
+    return {"sig": f"{v:+.1f}σ", "pct": f"%{v * 100:+.0f}", "z": f"z {v:+.1f}", "atr": f"{v:+.1f} ATR",
+            "pos": f"%{v * 100:.0f}", "bp": f"{v:+.2f} bp", "lg": f"%{v * 100:+.1f}"}.get(kind, f"{v:+.2f}")
+
+
+def flow_explain(x: np.ndarray, pred: float, k: int = 4, model: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    """The k inputs that pushed the prediction most in its own direction (weight x standardized value)."""
+    m = model or FLOW_MODEL
+    lo, hi, mu, sd, w = (np.asarray(m[q], dtype=np.float64) for q in ("lo", "hi", "mu", "sd", "w"))
+    xr = np.asarray(x, dtype=np.float64).ravel()
+    with np.errstate(invalid="ignore"):
+        z = np.nan_to_num((np.clip(xr, lo, hi) - mu) / sd)
+    c = z * w
+    order = [j for j in np.argsort(-np.abs(c)) if np.sign(c[j]) == np.sign(pred) and c[j] != 0][:k]
+    out = []
+    for j in order:
+        nm = m["names"][j]
+        lab, kind = FLOW_LABELS.get(nm, (nm, "num"))
+        out.append({"name": nm, "label": lab, "text": _flow_fmt(kind, float(xr[j])), "c": round(float(c[j]), 3)})
+    return out
+
+
+def flow_thr0(per_day_raw: float, model: dict[str, Any] | None = None) -> float:
+    """Starting threshold (until the live engine has 2 days of its own predictions): the |prediction| quantile of
+    the last dev week that gives `per_day_raw` candidates per day."""
+    m = model or FLOW_MODEL
+    q = 1 - per_day_raw / float(m["rows_per_day"])
+    return float(np.interp(q, m["q_levels"], m["q_values"]))
+
+
+def flow_threshold_from(preds: list[tuple[int, float]], per_day_raw: float, thr0: float) -> tuple[float, int, int]:
+    """Research rule (flowlab.select_and_simulate): the (1 - per_day x days / rows) quantile of |prediction| over the
+    eligible rows of the previous days; the start value when there are < 1000 rows or < 2 days."""
+    if not preds:
+        return thr0, 0, 0
+    days = {int(t) // DAY for t, _ in preds}
+    if len(preds) < 1000 or len(days) < 2:
+        return thr0, len(preds), len(days)
+    q = 1 - per_day_raw * len(days) / len(preds)
+    ap = np.array([a for _, a in preds], dtype=np.float64)
+    return float(np.quantile(ap, min(max(q, 0.0), 1.0))), len(preds), len(days)
+
+
+@dataclass
+class FlowTrade:
+    """One flow signal: market entry at the open of the 1m bar that starts at the 5m close (t), stop k x ATR,
+    target x times the stop distance, exit at market after hold_bars 5m bars. Same arithmetic as the research
+    simulator (tools/flow_research/sim.py)."""
+    id: str
+    symbol: str
+    d: int
+    t: int
+    atr: float
+    ref: float
+    pred: float
+    thr: float
+    tick: float = 0.0
+    seq: int = 0
+    drivers: list[dict[str, Any]] = field(default_factory=list)
+    levels: dict[str, float] = field(default_factory=dict)
+    spread_bps: float | None = None
+    state: str = "OPEN"                  # OPEN -> CLOSED | CANCELLED
+    entry_ref: float | None = None       # open of the entry minute
+    entry: float | None = None           # entry_ref with half spread + market slippage
+    D: float | None = None               # stop distance (price)
+    stop: float | None = None
+    target: float | None = None
+    entry_t: int | None = None
+    exit_t: int | None = None
+    exit_price: float | None = None
+    reason: str = ""
+    r: float | None = None
+    bps: float | None = None
+    fees: float = 0.0
+    funding: float = 0.0
+    mfe: float = 0.0
+    mae: float = 0.0
+    last_bar_t: int | None = None
+    msg_id: int | None = None
+
+    @property
+    def side(self) -> str:
+        return "LONG" if self.d > 0 else "SHORT"
+
+
+def flow_trade_id(symbol: str, t: int, d: int) -> str:
+    return f"FL-{symbol}-{utc(t, '%Y%m%d%H%M')}-{'L' if d > 0 else 'S'}"
+
+
+def flow_on_bar(tr: FlowTrade, t: int, o: float, h: float, l: float, c: float, C: "CostSettings", FS: "FlowSettings",
+                funding: Callable[[str, int, int], list[tuple[int, float]]] | None = None) -> bool:
+    """Advance one closed 1m bar (t = open time). Returns True when the trade ends on this bar."""
+    if tr.state != "OPEN" or t < tr.t:
+        return False
+    hs = C.backtest_spread_bps / 2 / 1e4
+    sm, ss, th = C.market_slippage_bps / 1e4, C.stop_slippage_bps / 1e4, C.trade_through_bps / 1e4
+    d = tr.d
+    if tr.entry is None:
+        if t != tr.t:                                   # the entry minute is missing: the research skips these too
+            tr.state, tr.reason, tr.exit_t = "CANCELLED", "giriş dakikasının verisi yok", t
+            return True
+        tr.entry_ref = o
+        tr.entry = o * (1 + d * (hs + sm))
+        tr.D = FS.stop_atr * tr.atr * o
+        tr.stop = tr.entry - d * tr.D
+        tr.target = tr.entry + d * FS.target_x * tr.D if FS.target_x > 0 else None
+        tr.entry_t = t
+    e, D, stop, tgt = tr.entry, tr.D, tr.stop, tr.target
+    exit_p, why = None, ""
+    if d > 0:
+        tr.mae = min(tr.mae, (l - e) / D)
+        tr.mfe = max(tr.mfe, (h - e) / D)
+        if l <= stop:
+            exit_p, why = min(stop, o) * (1 - ss), "stop"
+        elif tgt is not None and h >= tgt * (1 + th):
+            exit_p, why = (o if o > tgt else tgt), "target"
+    else:
+        tr.mae = min(tr.mae, (e - h) / D)
+        tr.mfe = max(tr.mfe, (e - l) / D)
+        if h >= stop:
+            exit_p, why = max(stop, o) * (1 + ss), "stop"
+        elif tgt is not None and l <= tgt * (1 - th):
+            exit_p, why = (o if o < tgt else tgt), "target"
+    if exit_p is None and t >= tr.entry_t + (FS.hold_bars * 5 - 1) * MIN1:
+        exit_p, why = c * (1 - d * (sm + hs)), "time"
+    tr.last_bar_t = t
+    if exit_p is None:
+        return False
+    fee = e * C.taker_fee + exit_p * (C.maker_fee if why == "target" else C.taker_fee)
+    fund = 0.0
+    if funding is not None:
+        for _, rate in funding(tr.symbol, tr.entry_t, t + MIN1):
+            fund -= d * rate * e
+    pnl = d * (exit_p - e) - fee + fund
+    risk = D + e * C.taker_fee + (e - d * D) * C.taker_fee + e * ss
+    tr.state, tr.exit_t, tr.exit_price = "CLOSED", t + MIN1, exit_p
+    tr.reason = {"stop": "stop", "target": "hedef", "time": "süre doldu"}[why]
+    tr.r, tr.bps, tr.fees, tr.funding = pnl / risk, pnl / e * 1e4, fee / risk, fund / risk
+    return True
+
+
+def flow_trade_to_dict(tr: FlowTrade) -> dict[str, Any]:
+    return _jsonable(dataclasses.asdict(tr))
+
+
+def flow_trade_from_dict(d: dict[str, Any]) -> FlowTrade:
+    names = {f.name for f in dataclasses.fields(FlowTrade)}
+    return FlowTrade(**{k: v for k, v in d.items() if k in names})
+
+
+def flow_evidence_line() -> str:
+    E = FLOW_EVIDENCE["live_rate"]
+    return (f"Saklı test (2025-07→12 ve 2026-09→11; ücret, kayma, funding dahil): {E['signals_per_day']:.0f} sinyal/gün · "
+            f"%{E['win'] * 100:.0f} kazanma · ort. {E['avg_r']:+.3f}R/işlem → "
+            + ("<b>kanıtlı</b>" if FLOW_EVIDENCE.get("positive") else "<b>kâr kanıtı yok</b>"))
+
+
+def format_flow_signal(tr: FlowTrade, FS: "FlowSettings") -> str:
+    e = html.escape
+    p, tick, d = tr.ref, tr.tick, tr.d
+    D = FS.stop_atr * tr.atr * p
+    stop, tgt = p - d * D, p + d * FS.target_x * D
+    band = 0.3 * tr.atr * p
+    head = "🧪 <b>DENEYSEL · AKIŞ</b>" if not FLOW_EVIDENCE.get("positive") else "✅ <b>AKIŞ</b>"
+    L = [f"{head} · bugün #{tr.seq}",
+         f"{'🟢' if d > 0 else '🔴'} <b>{e(tr.symbol)} {tr.side}</b> · 5m · {utc(tr.t, '%H:%M')} UTC",
+         f"Giriş: <b>piyasa</b> ≈ <code>{pfmt(p, tick)}</code> (fiyat <code>{pfmt(p - band, tick)}</code>–"
+         f"<code>{pfmt(p + band, tick)}</code> dışına çıktıysa girme)",
+         f"Stop: <code>{pfmt(stop, tick)}</code> ({FS.stop_atr:.1f} ATR · %{D / p * 100:.2f})",
+         f"Hedef: <code>{pfmt(tgt, tick)}</code> ({FS.target_x:.1f}× stop · %{FS.target_x * D / p * 100:.2f})",
+         f"Süre: hedef/stop olmazsa {utc(tr.t + FS.hold_bars * MIN5, '%H:%M')} UTC'de piyasadan çık "
+         f"({FS.hold_bars * 5} dk)",
+         f"Model: 1 saatte beklenen hareket {tr.pred:+.2f} ATR (%{tr.pred * tr.atr * 100:+.2f}) · eşik {tr.thr:.2f} ATR "
+         f"(×{abs(tr.pred) / tr.thr:.1f})" if tr.thr > 0 else f"Model: 1 saatte beklenen hareket {tr.pred:+.2f} ATR"]
+    if tr.drivers:
+        L += ["", "<b>Alıcı/satıcı akışı ve pozisyonlanma</b> (bu yöne en çok iten):"]
+        for x in tr.drivers:
+            L.append(f"• {e(x['label'])}: {e(x['text'])}")
+    lv = tr.levels
+    if lv:
+        parts = [f"{lab} <code>{pfmt(lv[k], tick)}</code>" for k, lab in (("hh", "24s tepe"), ("ll", "24s dip"), ("vwap", "VWAP"))
+                 if k in lv and lv[k] is not None and math.isfinite(lv[k])]
+        if parts:
+            L.append("Seviyeler: " + " · ".join(parts))
+    if tr.spread_bps is not None:
+        L.append(f"Spread {tr.spread_bps:.1f} bp · ATR(5m) %{tr.atr * 100:.2f}")
+    L += ["", f"<i>{flow_evidence_line()}</i>",
+          "<i>Analiz amaçlıdır; sistem emir göndermez. Risk: işlem başına sabit küçük oran.</i>"]
+    return "\n".join(L)
+
+
+def format_flow_close(tr: FlowTrade) -> str:
+    sym = html.escape(tr.symbol)
+    if tr.state == "CANCELLED":
+        return f"✖️ {sym} {tr.side} akış sinyali iptal: {html.escape(tr.reason)}"
+    icon = {"hedef": "✅", "stop": "❌", "süre doldu": "⏱"}.get(tr.reason, "🏁")
+    return (f"{icon} {sym} {tr.side} kapandı ({html.escape(tr.reason)}): net {tr.r:+.2f}R (%{(tr.bps or 0) / 100:+.2f}) · "
+            f"giriş <code>{pfmt(tr.entry_ref or 0, tr.tick)}</code> → çıkış <code>{pfmt(tr.exit_price or 0, tr.tick)}</code> "
+            f"(ücret + kayma + funding dahil)")
+
+
+def flow_summary_line(rows: list[dict[str, Any]], a: int, b: int) -> str:
+    rs = [float(x["r"]) for x in rows if x["state"] == "CLOSED" and x["r"] is not None and x["exit_t"] is not None
+          and a <= x["exit_t"] < b]
+    n = sum(1 for x in rows if a <= x["t"] < b)
+    if not rs:
+        return f"{n} sinyal · kapanan işlem yok"
+    return (f"{n} sinyal · {len(rs)} kapanan · kazanma %{np.mean(np.array(rs) > 0) * 100:.0f} · ort. {np.mean(rs):+.2f}R · "
+            f"toplam {np.sum(rs):+.1f}R")
 
 
 # =================================================================================================
@@ -7582,6 +8160,14 @@ class RestClient:
     async def open_interest_hist(self, symbol: str, limit: int = 500) -> list[dict[str, Any]]:
         return await self.get("/futures/data/openInterestHist", {"symbol": symbol, "period": "5m", "limit": limit})
 
+    async def futures_data(self, path: str, symbol: str, limit: int = 30, end: int | None = None) -> list[dict[str, Any]]:
+        """5m statistics: openInterestHist, topLongShortAccountRatio, topLongShortPositionRatio,
+        globalLongShortAccountRatio (Binance keeps the last 30 days)."""
+        p: dict[str, Any] = {"symbol": symbol, "period": "5m", "limit": limit}
+        if end is not None:
+            p["endTime"] = int(end)
+        return await self.get(f"/futures/data/{path}", p)
+
     async def funding_history(self, symbol: str, limit: int = 100) -> list[dict[str, Any]]:
         return await self.get("/fapi/v1/fundingRate", {"symbol": symbol, "limit": limit})
 
@@ -8021,6 +8607,11 @@ class Storage:
     CREATE TABLE IF NOT EXISTS sent (
         key TEXT PRIMARY KEY, signal_id TEXT, t INTEGER, status TEXT, msg_id INTEGER);
     CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE IF NOT EXISTS flow_signals (
+        id TEXT PRIMARY KEY, symbol TEXT, direction INTEGER, t INTEGER, state TEXT, entry_t INTEGER, exit_t INTEGER,
+        r REAL, bps REAL, reason TEXT, last_bar_t INTEGER, body TEXT, updated_t INTEGER);
+    CREATE INDEX IF NOT EXISTS ix_flow_state ON flow_signals(state);
+    CREATE TABLE IF NOT EXISTS flow_pred (t INTEGER, symbol TEXT, apred REAL, PRIMARY KEY (t, symbol));
     """
 
     def __init__(self, path: str):
@@ -8107,6 +8698,51 @@ class Storage:
                                " FROM signals WHERE publish_t >= ? OR exit_t >= ?", (t, t))
         cols = ["id", "symbol", "strategy", "dir", "shadow", "state", "publish_t", "fill_t", "exit_t", "r"]
         return [dict(zip(cols, r)) for r in rows.fetchall()]
+
+    # ---------------------------------------------------------------- flow engine
+    def save_flow(self, tr: "FlowTrade") -> None:
+        body = json.dumps(flow_trade_to_dict(tr), separators=(",", ":"))
+        with self.db:
+            self.db.execute(
+                "INSERT INTO flow_signals(id, symbol, direction, t, state, entry_t, exit_t, r, bps, reason, last_bar_t,"
+                " body, updated_t) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET state=excluded.state,"
+                " entry_t=excluded.entry_t, exit_t=excluded.exit_t, r=excluded.r, bps=excluded.bps,"
+                " reason=excluded.reason, last_bar_t=excluded.last_bar_t, body=excluded.body, updated_t=excluded.updated_t",
+                (tr.id, tr.symbol, tr.d, tr.t, tr.state, tr.entry_t, tr.exit_t, tr.r, tr.bps, tr.reason, tr.last_bar_t,
+                 body, now_ms()))
+
+    def load_open_flow(self) -> list["FlowTrade"]:
+        out = []
+        for (body,) in self.db.execute("SELECT body FROM flow_signals WHERE state='OPEN' ORDER BY t").fetchall():
+            try:
+                out.append(flow_trade_from_dict(json.loads(body)))
+            except (ValueError, TypeError, KeyError) as e:
+                log.error("cannot restore a flow signal from the database: %r", e)
+        return out
+
+    def flow_since(self, t: int) -> list[dict[str, Any]]:
+        rows = self.db.execute("SELECT id, symbol, direction, t, state, entry_t, exit_t, r, bps, reason FROM flow_signals"
+                               " WHERE t >= ? OR exit_t >= ?", (t, t))
+        cols = ["id", "symbol", "dir", "t", "state", "entry_t", "exit_t", "r", "bps", "reason"]
+        return [dict(zip(cols, r)) for r in rows.fetchall()]
+
+    def flow_exists(self, sid: str) -> bool:
+        return self.db.execute("SELECT 1 FROM flow_signals WHERE id=?", (sid,)).fetchone() is not None
+
+    def flow_count_since(self, t: int) -> int:
+        return int(self.db.execute("SELECT COUNT(*) FROM flow_signals WHERE t >= ?", (t,)).fetchone()[0])
+
+    def flow_pred_add(self, t: int, symbol: str, apred: float) -> None:
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO flow_pred(t, symbol, apred) VALUES (?,?,?)", (t, symbol, apred))
+
+    def flow_preds(self, a: int, b: int) -> list[tuple[int, float]]:
+        return [(int(t), float(x)) for t, x in
+                self.db.execute("SELECT t, apred FROM flow_pred WHERE t >= ? AND t < ?", (a, b)).fetchall()]
+
+    def flow_pred_prune(self, before: int) -> None:
+        with self.db:
+            self.db.execute("DELETE FROM flow_pred WHERE t < ?", (before,))
 
 
 # =================================================================================================
@@ -8379,7 +9015,8 @@ def quality_lines(s: Signal) -> list[str]:
     return L
 
 
-def daily_report_text(rows: list[dict[str, Any]], day0: int, gate: QualityGate) -> str:
+def daily_report_text(rows: list[dict[str, Any]], day0: int, gate: QualityGate,
+                      flow_rows: list[dict[str, Any]] | None = None) -> str:
     """Telegram summary of the previous UTC day and the last 30 days: sent signals, their closed results, every
     tracked setup (shadow) and the gate's state."""
     def closed(a: int, b: int, shadow: bool) -> list[float]:
@@ -8402,8 +9039,14 @@ def daily_report_text(rows: list[dict[str, Any]], day0: int, gate: QualityGate) 
          f"Son 30 gün (gönderilenler, {len(pub30)} sinyal): {line(closed(m0, day0, False))}",
          f"Son 30 gün (tüm kurulumlar, gölge): {line(closed(m0, day0, True))}",
          f"Kalite kapısı: eşik {thr:+.2f}R · fren " + ("yok" if not step else f"seviye {step}")
-         + (f" (son {len(gate.recent)} gönderilen işlemin ort. {m:+.2f}R)" if m is not None else ""),
-         "<i>Net R: komisyon, kayma ve funding dahil; tam stop = −1R. Sistem emir göndermez.</i>"]
+         + (f" (son {len(gate.recent)} gönderilen işlemin ort. {m:+.2f}R)" if m is not None else "")]
+    if flow_rows is not None:
+        E = FLOW_EVIDENCE["live_rate"]
+        L[1:1] = [f"<b>Akış motoru</b> dün: {flow_summary_line(flow_rows, y0, day0)}",
+                  f"<b>Akış motoru</b> son 30 gün: {flow_summary_line(flow_rows, m0, day0)}",
+                  f"(saklı test beklentisi: {E['signals_per_day']:.0f} sinyal/gün, ort. {E['avg_r']:+.3f}R/işlem)",
+                  "<b>Formasyon dedektörleri</b>:"]
+    L.append("<i>Net R: komisyon, kayma ve funding dahil; tam stop = −1R. Sistem emir göndermez.</i>")
     return "\n".join(L)
 
 
@@ -8519,6 +9162,7 @@ class SymState:
         self.m15 = Bars(MIN15)
         self.h1 = Bars(HOUR)
         self.oi: dict[int, float] = {}
+        self.met: dict[int, list[float]] = {}         # stamp -> [OI, OI value, top acc L/S, top pos L/S, global L/S, nan]
         self.depth: deque[tuple[int, float, float]] = deque(maxlen=int(S.engine.history_5m * 10 + 100))
         self.funding: dict[int, float] = {}
         self.next_funding: tuple[int, float] | None = None
@@ -8563,10 +9207,53 @@ class SymState:
             fu = (np.array(ks, np.int64), np.array([self.funding[k] for k in ks]))
         return ExtSeries(oi, dep, fu)
 
+    def met_array(self) -> np.ndarray:
+        """Flow-engine metrics rows: stamp, OI, OI value, top-trader account L/S, top-trader position L/S, global
+        account L/S, (taker L/S: not used, NaN). The same column order as the research panel."""
+        if not self.met:
+            return np.zeros((0, 7))
+        ks = sorted(self.met)
+        return np.array([[k] + self.met[k] for k in ks], dtype=np.float64)
+
+
+FLOW_METRICS = (("openInterestHist", (("sumOpenInterest", 0), ("sumOpenInterestValue", 1))),
+                ("topLongShortAccountRatio", (("longShortRatio", 2),)),
+                ("topLongShortPositionRatio", (("longShortRatio", 3),)),
+                ("globalLongShortAccountRatio", (("longShortRatio", 4),)))
+FLOW_HIST_BARS = 1300                       # >= 864 (3-day z-scores) + 288 + margin
+
+
+def flow_live_row(m5: Bars, met: np.ndarray, dep: tuple[np.ndarray, ...] | None, fu: tuple[np.ndarray, np.ndarray] | None,
+                  bm5: Bars | None, t5: int, delay_ms: int, n_bars: int = FLOW_HIST_BARS) -> dict[str, Any] | None:
+    """Model inputs of the 5m bar that closed at t5 (None when that bar is missing)."""
+    a = t5 - n_bars * MIN5
+    g = flow_grid(m5, a, t5)
+    if g["t"].size == 0 or not np.isfinite(g["c"][-1]):
+        return None
+    bg = flow_grid(bm5, a, t5) if bm5 is not None and len(bm5) else None
+    F = flow_features(g, met, dep, fu, bg, delay_ms)
+    x = flow_design(F, FLOW_MODEL["names"], slice(-1, None))[0]
+    return {"x": x, "atr": float(F["atr"][-1]), "c": float(g["c"][-1]), "hh": float(F["hh288"][-1]),
+            "ll": float(F["ll288"][-1]), "vwap": float(F["vwap"][-1]),
+            "n_met": int(np.isfinite(F["toppos_z"][-1])) if "toppos_z" in F else 0}
+
+
+def flow_startup_text(FS: FlowSettings, thr: float, basis: str) -> str:
+    if not FS.enabled:
+        return " · akış motoru: kapalı"
+    E = FLOW_EVIDENCE["live_rate"]
+    return (f" · AKIŞ motoru {'Telegram' if FS.publish else 'yalnızca kayıt'}: hedef ≈ {E['signals_per_day']:.0f} sinyal/gün "
+            f"(eşik {thr:.3f} ATR, {basis}) · stop {FS.stop_atr:.1f} ATR, hedef {FS.target_x:.1f}× stop, {FS.hold_bars * 5} dk"
+            + ("" if FLOW_EVIDENCE.get("positive") else
+               f" · DENEYSEL: saklı testte ort. {E['avg_r']:+.3f}R/işlem, %{E['win'] * 100:.0f} kazanma (kâr kanıtı yok)"))
+
 
 def startup_message(n_members: int, n_approved: int, send_unapproved: bool, policy: str = "approved",
                     level: tuple[float, int, float | None] | None = None) -> str:
     msg = f"STP5M {VERSION} başladı · evren {n_members} sembol · onaylı strateji/yön: {n_approved}"
+    if policy == "shadow":
+        return msg + (" · formasyon dedektörleri: yalnızca gölge kayıt (Telegram'a gitmez; açmak için "
+                      "quality.policy=adaptive)")
     if policy == "adaptive":
         thr, step = (level[0], level[1]) if level else (0.05, 0)
         msg += f" · yayın: öğrenen kalite kapısı (tahmini beklenti ≥ {thr:+.2f}R" + (f", fren seviyesi {step}" if step else "") + ")"
@@ -8614,6 +9301,9 @@ class LiveEngine:
         self.tasks: set[asyncio.Task] = set()
         self.pub_futs: dict[str, asyncio.Future] = {}
         self.stats: dict[str, int] = defaultdict(int)
+        self.flow_open: dict[str, FlowTrade] = {}
+        self.flow_thr: dict[int, tuple[float, int, int]] = {}
+        self.flow_round: dict[int, list[tuple[str, float, str]]] = {}
         self.fatal: str | None = None
         self.stopping = False
         bs = S.binance
@@ -8687,6 +9377,7 @@ class LiveEngine:
     def watch_set(self) -> list[str]:
         ctx = self.S.universe.context_symbol
         need = set(self.members) | {s.symbol for s in self.active.values()} | {ctx}
+        need |= {x.symbol for x in self.flow_open.values()}
         return sorted(need)
 
     def update_streams(self) -> None:
@@ -8777,9 +9468,11 @@ class LiveEngine:
                 for r in await self.rest.funding_history(sym, 100):
                     t = int(r["fundingTime"]) // MIN1 * MIN1
                     st.funding[t] = float(r["fundingRate"])
+            if self.S.flow.enabled:
+                await self.load_flow_metrics(st)
             st.ready = True
-            log.info("%s history loaded: 1m %d, 5m %d, 15m %d, 1h %d, OI %d, funding %d", sym, len(st.m1), len(st.m5),
-                     len(st.m15), len(st.h1), len(st.oi), len(st.funding))
+            log.info("%s history loaded: 1m %d, 5m %d, 15m %d, 1h %d, OI %d, funding %d, flow metrics %d", sym, len(st.m1),
+                     len(st.m5), len(st.m15), len(st.h1), len(st.oi), len(st.funding), len(st.met))
         finally:
             st.loading = False
 
@@ -8826,6 +9519,8 @@ class LiveEngine:
         for s in [x for x in self.active.values() if x.symbol == st.symbol]:
             evs = self.machine.on_bar(s, t, o, h, l, c, dr, trades_covered=covered)
             self.handle_events(s, evs, t)
+        for tr in [x for x in self.flow_open.values() if x.symbol == st.symbol]:
+            self.flow_bar(tr, t, o, h, l, c)
         if (t + MIN1) % MIN5 == 0:
             self.analysis_q.put_nowait((st.symbol, t + MIN1))
 
@@ -8858,6 +9553,8 @@ class LiveEngine:
                 st.last_analyzed = t5
                 if sym in self.members:
                     self.analyze(st, F, t5)
+                if self.S.flow.enabled and sym in self.members:
+                    await self.flow_eval(st, t5)
             except Exception:  # noqa: BLE001
                 log.exception("analysis failed for %s", sym)
 
@@ -8893,11 +9590,14 @@ class LiveEngine:
             q = self.gate.evaluate(x.strategy, x.direction, REGIMES.get(plan.regime, "RANGE"), x.symbol, t5)
             x.meta["gate"] = gate_meta(q)
             cands.append((plan, ok, q))
-            log.info("kalite kapısı: %s %s %s (%s) · tahmini beklenti %+.2fR %s eşik %+.2fR → %s", x.symbol, x.strategy,
-                     "LONG" if x.direction > 0 else "SHORT", REGIMES.get(plan.regime, "RANGE"), q["ev"],
-                     "≥" if q["ok"] else "<", q["thr"],
-                     f"GEÇTİ (kalite {q['grade']}): fiyat giriş bölgesine yaklaşınca Telegram'a gider" if q["ok"] or ok
-                     else "gönderilmez, gölge kayıt olarak izlenir")
+            pol = self.S.quality.policy
+            log.log(logging.DEBUG if pol == "shadow" else logging.INFO,
+                    "kalite kapısı: %s %s %s (%s) · tahmini beklenti %+.2fR %s eşik %+.2fR → %s", x.symbol, x.strategy,
+                    "LONG" if x.direction > 0 else "SHORT", REGIMES.get(plan.regime, "RANGE"), q["ev"],
+                    "≥" if q["ok"] else "<", q["thr"],
+                    "yalnızca gölge kayıt (quality.policy=shadow)" if pol == "shadow" else
+                    f"GEÇTİ (kalite {q['grade']}): fiyat giriş bölgesine yaklaşınca Telegram'a gider"
+                    if (q["ok"] or ok or pol == "all") else "gönderilmez, gölge kayıt olarak izlenir")
         # shadow book: every strategy/direction alone, exactly like the research replay (the gate learns from it)
         for plan, ok, _ in cands:
             key = (st.symbol, plan.setup.strategy, plan.d)
@@ -8980,7 +9680,8 @@ class LiveEngine:
         key = f"daily:{utc(day0, '%Y-%m-%d')}"
         if not self.store.claim(key, "daily"):
             return
-        text = daily_report_text(self.store.signals_since(day0 - 31 * DAY), day0, self.gate)
+        text = daily_report_text(self.store.signals_since(day0 - 31 * DAY), day0, self.gate,
+                                 self.store.flow_since(day0 - 31 * DAY) if self.S.flow.enabled else None)
         fut = self.tg.send(text)
         self.spawn(self._after_daily(key, fut), "tg-daily")
 
@@ -9032,6 +9733,230 @@ class LiveEngine:
         fut = self.tg.send(text, reply_to=mid)
         res = await fut
         self.store.mark_sent(key, res, res is not None)
+
+
+    # ------------------------------------------------------------------ flow engine
+    async def load_flow_metrics(self, st: SymState) -> None:
+        """5m OI / long-short statistics history (>= 3 days: the flow z-scores use 864 bars)."""
+        for path, cols in FLOW_METRICS:
+            end = None
+            for _ in range(max(1, self.S.flow.metrics_pages)):
+                try:
+                    rows = await self.rest.futures_data(path, st.symbol, 500, end)
+                except BinanceError as e:
+                    log.warning("%s %s: %s (flow features that need it stay missing)", st.symbol, path, e)
+                    break
+                if not rows:
+                    break
+                self._met_merge(st, cols, rows)
+                end = min(int(r["timestamp"]) for r in rows) - 1
+
+    @staticmethod
+    def _met_merge(st: SymState, cols: tuple[tuple[str, int], ...], rows: list[dict[str, Any]]) -> None:
+        for r in rows:
+            try:
+                ts = int(r["timestamp"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            row = st.met.setdefault(ts, [math.nan] * 6)
+            for key, col in cols:
+                with contextlib.suppress(KeyError, TypeError, ValueError):
+                    row[col] = float(r[key])
+
+    async def poll_flow_metrics(self) -> None:
+        cut = self.clock() - 4 * DAY
+        for sym in self.watch_set():
+            st = self.syms.get(sym)
+            if st is None or not st.ready:
+                continue
+            for path, cols in FLOW_METRICS:
+                with contextlib.suppress(BinanceError):
+                    self._met_merge(st, cols, await self.rest.futures_data(path, sym, 3))
+            for k in [k for k in st.met if k < cut]:
+                st.met.pop(k, None)
+
+    def flow_funding(self, sym: str, a: int, b: int) -> list[tuple[int, float]]:
+        """Funding settlements in (a, b] (real settled rates; the next one from premiumIndex)."""
+        st = self.syms.get(sym)
+        if st is None:
+            return []
+        ks = {k for k in st.funding if a < k <= b}
+        if st.next_funding and a < st.next_funding[0] <= b:
+            ks.add(st.next_funding[0])
+        return [(k, self.funding_rate(sym, k)) for k in sorted(ks)]
+
+    def flow_threshold(self, day0: int) -> tuple[float, int, int]:
+        """Threshold of a UTC day from the previous `window_days` days of this engine's own predictions (research
+        rule); the research start value until there are 2 days / 1000 rows."""
+        if day0 not in self.flow_thr:
+            FS = self.S.flow
+            preds = self.store.flow_preds(day0 - FS.window_days * DAY, day0)
+            self.flow_thr[day0] = flow_threshold_from(preds, FS.per_day_raw, flow_thr0(FS.per_day_raw))
+            self.store.flow_pred_prune(day0 - (FS.window_days + 1) * DAY)
+            for k in [k for k in self.flow_thr if k < day0 - DAY]:
+                self.flow_thr.pop(k, None)
+            thr, n, nd = self.flow_thr[day0]
+            log.info("akış eşiği %s: %.4f ATR (%s)", utc(day0, "%Y-%m-%d"), thr,
+                     f"son {nd} günün {n} tahmini" if nd >= 2 and n >= 1000 else "başlangıç: araştırma eşiği")
+        return self.flow_thr[day0]
+
+    async def flow_eval(self, st: SymState, t5: int) -> None:
+        FS = self.S.flow
+        ctx = self.S.universe.context_symbol
+        if len(st.m5) < 300:
+            return
+        sym = st.symbol
+        met = st.met_array()
+        dep = None
+        if st.depth:
+            arr = np.array(st.depth)
+            dep = (arr[:, 0].astype(np.int64), arr[:, 1], arr[:, 2])
+        fu = None
+        if st.funding:
+            ks = sorted(st.funding)
+            fu = (np.array(ks, np.int64), np.array([st.funding[k] for k in ks]))
+        bst = self.syms.get(ctx)
+        bm5 = bst.m5 if (sym != ctx and bst is not None) else None
+        row = await asyncio.to_thread(flow_live_row, st.m5, met, dep, fu, bm5, t5, FS.metrics_delay_min * MIN1)
+        self.stats["flow_eval"] += 1
+        if row is None:
+            self._flow_log(t5, sym, math.nan, "5m bar yok")
+            return
+        pred = float(flow_predict(row["x"])[0])
+        tb = t5 - MIN5                                       # research rows are stamped with the bar open time
+        thr, _, _ = self.flow_threshold(tb // DAY * DAY)
+        atr = row["atr"]
+        if not (math.isfinite(atr) and atr >= FS.atr_min_bps / 1e4):
+            self._flow_log(t5, sym, pred, "ATR düşük")
+            return
+        self.stats["flow_elig"] += 1
+        self.store.flow_pred_add(tb, sym, abs(pred))
+        if abs(pred) < thr:
+            self._flow_log(t5, sym, pred, "eşik altı")
+            return
+        self.stats["flow_pass"] += 1
+        if any(x.symbol == sym for x in self.flow_open.values()):
+            self.stats["flow_blocked"] += 1
+            self._flow_log(t5, sym, pred, "bu coinde açık akış sinyali var")
+            return
+        why = self.data_ok(st, t5)
+        if why:
+            self.stats["flow_skipped_data"] += 1
+            self._flow_log(t5, sym, pred, f"veri: {why}")
+            return
+        d = 1 if pred > 0 else -1
+        tr = FlowTrade(id=flow_trade_id(sym, t5, d), symbol=sym, d=d, t=t5, atr=atr, ref=row["c"], pred=pred, thr=thr,
+                       tick=st.tick, seq=self.store.flow_count_since(t5 // DAY * DAY) + 1,
+                       drivers=flow_explain(row["x"], pred),
+                       levels={"hh": row["hh"], "ll": row["ll"], "vwap": row["vwap"]}, spread_bps=st.book.spread_bps())
+        if self.store.flow_exists(tr.id):
+            return                                            # already made before a restart
+        self.flow_open[tr.id] = tr
+        self.store.save_flow(tr)
+        self.stats["flow_signals"] += 1
+        self._flow_log(t5, sym, pred, f"GÖNDERİLDİ #{tr.seq}" if FS.publish else f"kaydedildi #{tr.seq}")
+        log.info("AKIŞ SİNYALİ #%d: %s %s · beklenen %+.2f ATR (eşik %.2f) · giriş ≈ %s · stop %.1f ATR · hedef %.1f× stop",
+                 tr.seq, sym, tr.side, pred, thr, pfmt(tr.ref, tr.tick), FS.stop_atr, FS.target_x)
+        self.flow_publish(tr)
+        self.update_streams()
+        if st.last_1m_t >= t5:                                # 1m bars processed while the analysis ran
+            k0 = int(np.searchsorted(st.m1.t, t5, side="left"))
+            for k in range(k0, len(st.m1)):
+                if tr.state != "OPEN":
+                    break
+                self.flow_bar(tr, int(st.m1.t[k]), float(st.m1.o[k]), float(st.m1.h[k]), float(st.m1.l[k]),
+                              float(st.m1.c[k]))
+
+    def flow_bar(self, tr: FlowTrade, t: int, o: float, h: float, l: float, c: float) -> None:
+        if tr.state != "OPEN" or (tr.last_bar_t is not None and t <= tr.last_bar_t):
+            return
+        if flow_on_bar(tr, t, o, h, l, c, self.S.costs, self.S.flow, self.flow_funding):
+            self.flow_closed(tr)
+        else:
+            self.store.save_flow(tr)
+
+    def _flow_log(self, t5: int, sym: str, pred: float, decision: str) -> None:
+        self.flow_round.setdefault(t5, []).append((sym, pred, decision))
+        for k in [k for k in self.flow_round if k < t5 - 2 * MIN5]:
+            self._flow_log_flush(k)
+        if len(self.flow_round[t5]) >= len(self.members):
+            self._flow_log_flush(t5)
+
+    def _flow_log_flush(self, t5: int) -> None:
+        rows = self.flow_round.pop(t5, [])
+        if not rows or not self.S.flow.log_round:
+            return
+        thr = self.flow_thr.get((t5 - MIN5) // DAY * DAY, (math.nan, 0, 0))[0]
+        sent = [f"{s} {'LONG' if p > 0 else 'SHORT'} {p:+.2f} → {dec}" for s, p, dec in rows
+                if dec.startswith(("GÖNDER", "kaydedildi", "bu coinde", "veri:"))]
+        top = sorted((r for r in rows if math.isfinite(r[1]) and not r[2].startswith(("GÖNDER", "kaydedildi"))),
+                     key=lambda r: -abs(r[1]))[:3]
+        log.info("akış %s UTC · eşik %.3f ATR · %d coin · %s · en güçlü diğerleri: %s", utc(t5, "%H:%M"), thr, len(rows),
+                 "; ".join(sent) if sent else "geçen yok",
+                 ", ".join(f"{s} {p:+.3f} ({dec})" for s, p, dec in top) or "-")
+
+    def flow_publish(self, tr: FlowTrade) -> None:
+        if not self.S.flow.publish:
+            return
+        key = f"{tr.id}:publish"
+        if not self.store.claim(key, tr.id):
+            return
+        text = format_flow_signal(tr, self.S.flow)
+        self.stats["published"] += 1
+        if not self.tg.configured:
+            log.info("FLOW SIGNAL (Telegram is not configured, shown here only):\n%s", html.unescape(re_strip_tags(text)))
+        fut = self.tg.send(text)
+        self.pub_futs[tr.id] = fut
+        self.spawn(self._after_flow_send(tr, key, fut), f"tg-{tr.id}")
+
+    async def _after_flow_send(self, tr: FlowTrade, key: str, fut: asyncio.Future) -> None:
+        mid = await fut
+        self.store.mark_sent(key, mid, mid is not None)
+        if mid is not None:
+            tr.msg_id = mid
+            self.store.save_flow(tr)
+
+    def flow_closed(self, tr: FlowTrade) -> None:
+        self.flow_open.pop(tr.id, None)
+        self.store.save_flow(tr)
+        self.stats["flow_" + tr.state.lower()] += 1
+        if tr.state == "CLOSED":
+            log.info("akış sinyali kapandı: %s %s (%s) net %+.2fR", tr.symbol, tr.side, tr.reason, tr.r)
+        if self.S.flow.publish and self.S.telegram.send_updates and self.store.sent_status(f"{tr.id}:publish") is not None:
+            key = f"{tr.id}:close"
+            if self.store.claim(key, tr.id):
+                self.spawn(self._send_flow_reply(tr, key, format_flow_close(tr)), f"tg-{tr.id}-close")
+        self.update_streams()
+
+    async def _send_flow_reply(self, tr: FlowTrade, key: str, text: str) -> None:
+        mid = tr.msg_id
+        if mid is None and tr.id in self.pub_futs:
+            mid = await self.pub_futs[tr.id]
+        res = await self.tg.send(text, reply_to=mid)
+        self.store.mark_sent(key, res, res is not None)
+        self.pub_futs.pop(tr.id, None)
+
+    async def restore_flow(self) -> None:
+        """Open flow signals survive a restart: the 1m bars that were missed are replayed from Binance."""
+        trs = self.store.load_open_flow()
+        if not trs:
+            return
+        for tr in trs:
+            self.flow_open[tr.id] = tr
+        log.info("restored %d open flow signal(s) from SQLite", len(trs))
+        for sym in sorted({tr.symbol for tr in trs}):
+            await self.bootstrap(sym)
+            st = self.syms[sym]
+            mine = [tr for tr in trs if tr.symbol == sym]
+            start = min((tr.last_bar_t + MIN1) if tr.last_bar_t is not None else tr.t for tr in mine)
+            if st.last_1m_t < start:
+                continue
+            for r in await self.rest.klines_range(sym, "1m", start, st.last_1m_t):
+                t = int(r[0])
+                o, h, l, c = (float(r[k]) for k in (1, 2, 3, 4))
+                for tr in mine:
+                    if tr.id in self.flow_open:
+                        self.flow_bar(tr, t, o, h, l, c)
 
     # ------------------------------------------------------------------ periodic jobs
     async def refresh_universe(self) -> None:
@@ -9128,9 +10053,9 @@ class LiveEngine:
     def health(self) -> None:
         synced = sum(1 for s in self.members if s in self.syms and self.syms[s].book.synced)
         real = [s for s in self.active.values() if not s.shadow]
-        log.info("health: universe %d (books in sync %d) · active signals %d (+%d shadow) · bars %d · "
+        log.info("health: universe %d (books in sync %d) · active signals %d (+%d shadow) · open flow signals %d · bars %d · "
                  "ws msgs %d/%d · REST weight %d/min · telegram sent %d failed %d · %s",
-                 len(self.members), synced, len(real), len(self.active) - len(real), self.stats["bars"],
+                 len(self.members), synced, len(real), len(self.active) - len(real), len(self.flow_open), self.stats["bars"],
                  self.market.messages, self.public.messages, self.rest.used, self.tg.sent, self.tg.failed,
                  dict((k, v) for k, v in self.stats.items() if k not in ("bars",)))
 
@@ -9171,9 +10096,15 @@ class LiveEngine:
                     return 3
                 raise
             await self.restore()
+            if self.S.flow.enabled:
+                await self.restore_flow()
             self.update_streams()
             msg = startup_message(len(self.members), len(APPROVED) + len(V2_APPROVED), self.S.telegram.send_unapproved,
                                   self.S.quality.policy, self.gate.level())
+            now = self.clock()
+            fthr, fn, fnd = self.flow_threshold(now // DAY * DAY)
+            msg += flow_startup_text(self.S.flow, fthr, f"son {fnd} günün tahminleri" if fnd >= 2 and fn >= 1000
+                                     else "araştırma başlangıç eşiği")
             log.info(msg)
             self.tg.admin(msg)
             jobs = [
@@ -9188,6 +10119,9 @@ class LiveEngine:
                 self.spawn(self.every(E.health_log_s, self.health, "health", E.health_log_s), "health"),
                 self.spawn(self.every(60, self.daily_report_tick, "daily-report", 30), "daily-report"),
             ]
+            if self.S.flow.enabled:
+                jobs.append(self.spawn(self.every(self.S.flow.poll_s, self.poll_flow_metrics, "flow-metrics", 45),
+                                       "flow-metrics"))
             t0 = time.time()
             while self.fatal is None and not self.stopping:
                 await asyncio.sleep(0.2)
@@ -9327,7 +10261,19 @@ def cmd_live(args: argparse.Namespace) -> int:
     if S.quality.policy not in POLICIES:
         log.error("quality.policy must be one of %s (got %r)", ", ".join(POLICIES), S.quality.policy)
         return 2
-    log.info("publishing policy: %s", S.quality.policy)
+    log.info("publishing policy (pattern detectors): %s", S.quality.policy)
+    FS = S.flow
+    if FS.enabled:
+        E = FLOW_EVIDENCE["live_rate"]
+        log.info("flow engine: %s · rate %.0f raw candidates/day (holdout: %.1f signals/day) · ATR >= %.0f bps · stop %.1f "
+                 "ATR · target %.1fx stop · exit after %d min", "Telegram" if FS.publish else "SQLite only",
+                 FS.per_day_raw, E["signals_per_day"], FS.atr_min_bps, FS.stop_atr, FS.target_x, FS.hold_bars * 5)
+        if not FLOW_EVIDENCE.get("positive"):
+            log.warning("flow engine is EXPERIMENTAL: its pre-registered holdout (%s) measured %+.3fR per trade "
+                        "(95%% CI %s, win %.0f%%) - not positive evidence", FLOW_EVIDENCE["period"], E["avg_r"], E["ci"],
+                        E["win"] * 100)
+    if S.quality.policy == "shadow":
+        log.info("pattern detectors: shadow only (tracked in SQLite, nothing sent); quality.policy=adaptive sends them")
     if S.quality.policy == "adaptive":
         if S.telegram.send_unapproved:
             log.info("telegram.send_unapproved is not used by the adaptive policy (the quality gate decides)")

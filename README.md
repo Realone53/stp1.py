@@ -47,9 +47,97 @@ analiz platformu.
 
 > **Emir yok.** Dosyada Binance'e emir gönderen, kaldıraç değiştiren veya hesap okuyan **hiçbir kod yoktur**. Testte bu kontrol edilir: `test_no_order_placing_code`. Yalnızca halka açık piyasa verisi kullanılır. API anahtarı gerekmez ve hiçbir isteğe eklenmez.
 
-### En güncel: yayın politikası = öğrenen kalite kapısı (Telegram'a sinyal gönderir) — ölçülmüş sonuç
+### En güncel: AKIŞ motoru — alıcı/satıcı akışı ve pozisyonlanmadan günde ~34 sinyal (varsayılan yayıncı)
 
-Varsayılan ayarla `stp5m.py` artık sinyal gönderir. Hangi kurulumun gideceğine, geçmiş sonuçlardan öğrenen deterministik bir kalite kapısı karar verir. Kurallar, değerlendirme çalıştırılmadan önce commit edildi (`c103f3f`): [`preregistration.md`](reports/adaptive_research/preregistration.md). Rapor [`report.md`](reports/adaptive_research/report.md) dosyasındadır.
+İstek: 5m grafikte günde 30–40 deterministik sinyal, alıcı/satıcı yoğunluğu ve likiditeye dayalı. Formasyon
+dedektörleri bu sayıya ancak çok kötü sonuçla (−0.18R/işlem) ulaşabildiği için yeni bir motor kuruldu ve
+saklı dönemde ölçüldü. Ön kayıt: [`preregistration.md`](reports/flow_research/preregistration.md) (commit `906150d`).
+Rapor: [`report.md`](reports/flow_research/report.md).
+
+**Araştırma.** GitHub ve makaleler tarandı: order-flow imbalance, CVD, taker delta, OI değişimi, büyük hesap
+L/S oranları ve emir defteri dengesizliği. 5m'de maliyet sonrası kâr gösteren kanıt bulunamadı. Bulunanların çoğu
+brüt kenar 1–2 bp, maliyet 5 bp+ düzeyinde.
+
+**Motor** (`stp5m.py`, `FlowSettings`)
+1. **43 model girdisi**, hepsi gerçek Binance verisinden:
+   - 1m kline: taker alış hacmi, işlem sayısı, CVD, hacim z-skoru, emilim, fitil, VWAP uzaklığı, 24s aralık konumu.
+   - BTC'ye göre artık getiri ve beta.
+   - `/futures/data`: OI değişimi; büyük hesap ve genel hesap L/S oranları.
+   - Emir defteri: ±%1 bant dengesizliği.
+   - Funding.
+2. **Model:** ridge regresyon. Hedef, sonraki 1 saatlik hareketin ATR cinsinden değeri. Yalnızca 2026-03 → 2026-08
+   verisiyle eğitildi; katsayılar dosyaya gömülü (`FLOW_MODEL`).
+3. **Eşik (nedensel):** her gün, önceki 7 günün tahmin dağılımından, günde ~160 ham aday verecek şekilde hesaplanır.
+   - ATR ≥ 40 bp şartı.
+   - Coin başına tek açık sinyal.
+   - Sonuç: günde ~34 sinyal.
+4. **İşlem:** 5m kapanışında piyasa girişi; stop 3 ATR; hedef 1.5× stop (limit); 2 saat dolunca çıkış.
+5. **Takip:** sinyal canlıda 1m barlarla takip edilir. Kapanınca net R (ücret, kayma, spread, funding dahil) yanıt
+   olarak gönderilir. Günlük raporda toplanır. Yeniden başlatmada kaçan barlar REST'ten işlenir.
+
+**Ölçülen sonuç** (saklı dönem: 2025-07 → 2025-12 ve 2026-09 → 2026-11; ücret, kayma, spread, funding dahil; gün kümeli %95 GA)
+
+| | İşlem | Sinyal/gün | Kazanma | Ort. R | %95 GA |
+|---|---|---|---|---|---|
+| Ön kayıtlı kural (oran 120), kaydedildiği haliyle | 7,255 | 26.4 | %47.5 | −0.028 | [−0.050, −0.006] |
+| Aynı kural, özellik hatası düzeltilmiş | 7,247 | 26.4 | %47.3 | −0.032 | [−0.057, −0.008] |
+| **Canlı ayar (oran 160), düzeltilmiş** | **9,389** | **34.1** | **%47.6** | **−0.022** | **[−0.044, −0.001]** |
+| Canlı ayar, maliyetsiz (yalnızca teşhis) | 9,371 | 34.1 | %49.8 | +0.025 | [+0.002, +0.047] |
+| Karşılaştırma: eski dedektörler, kapısız | 30,514 | 118.6 | %28 | −0.175 | [−0.192, −0.157] |
+
+- **Karar: pozitif kanıt yok.** Net ortalama sıfırın altında, iki saklı dönem de eksi.
+- Maliyetsiz sonuç artıda: akışta küçük bir yön bilgisi var. Ama maliyet (~0.047R/işlem) bunun yaklaşık 2 katı.
+- Eski dedektörlerden çok daha az kötü (−0.02R'ye karşı −0.18R), ama yine de zarar. Günde 34 × −0.022R ≈ günde −0.75R.
+- **Bulunan iki hata:**
+  - **Zamanlama sızıntısı.** Arşivdeki L/S satırları damgalarından 5–9 dk sonrasını biliyordu. Dev'de sahte +78 bp
+    kenar üretti. Bütün metrics satırları damga + 15 dk'da biliniyor sayıldı.
+  - **log(0) hatası.** Veri boşluğu veya 0 OI, sonraki bütün kayan değerleri bozuyordu (2025-H2 satırlarının
+    %39–49'u). Panelde ve canlı kodda düzeltildi, saklı test yeniden çalıştırıldı. Ön kayıtlı sonuç da tabloda.
+
+**Telegram mesajı (biçim örneği, değerler örnektir)**
+
+```
+🧪 DENEYSEL · AKIŞ · bugün #7
+🔴 SOLUSDT SHORT · 5m · 14:35 UTC
+Giriş: piyasa ≈ 142.31 (fiyat 142.13–142.49 dışına çıktıysa girme)
+Stop: 144.10 (3.0 ATR · %1.26)
+Hedef: 139.62 (1.5× stop · %1.89)
+Süre: hedef/stop olmazsa 16:35 UTC'de piyasadan çık (120 dk)
+Model: 1 saatte beklenen hareket -0.31 ATR (%-0.13) · eşik 0.17 ATR (×1.8)
+Alıcı/satıcı akışı ve pozisyonlanma (bu yöne en çok iten):
+• Taker alış-satış farkı (15 dk): %-21
+• Büyük hesap - genel hesap L/S farkı: -1.4σ
+Seviyeler: 24s tepe 145.00 · 24s dip 139.50 · VWAP 141.20
+Saklı test (...): 34 sinyal/gün · %48 kazanma · ort. -0.022R/işlem → kâr kanıtı yok
+```
+
+Kapanış yanıtı: `✅ SOLUSDT SHORT kapandı (hedef): net +1.43R ...`
+
+**Ayarlar** (`stp5m_config.json`; token, chat ID ve diğer ayarlar korunur)
+- `{"flow": {"per_day_raw": 160}}`: ham aday oranı. 120 → ~26/gün, 160 → ~34/gün.
+- `{"flow": {"publish": false}}`: sinyaller yalnızca SQLite'a yazılır, Telegram'a gitmez.
+- `{"flow": {"enabled": false}}`: akış motoru kapalı.
+- Diğerleri: `atr_min_bps` (40), `stop_atr` (3.0), `target_x` (1.5), `hold_bars` (24 × 5m), `metrics_delay_min` (15).
+- Formasyon dedektörleri artık varsayılan olarak **gölgede**: kayıt tutulur, Telegram'a gitmez
+  (`quality.policy = "shadow"`). Eski davranış için `{"quality": {"policy": "adaptive"}}`. Config dosyanızda
+  `policy` açıkça yazılıysa o değer geçerli kalır.
+
+**Yeniden üretmek**
+
+```
+METRICS_DELAY_MIN=10 python tools/flow_research/panel.py reports/adaptive_research/y2026/universe.json 2026-03-01 2026-09-01 dev_d10.npz
+python tools/flow_research/devfinal.py          # dev modeli -> model_dev.json
+METRICS_DELAY_MIN=10 python tools/flow_research/panel.py reports/adaptive_research/y2025h2/universe.json 2025-07-01 2026-01-01 h1.npz
+METRICS_DELAY_MIN=10 python tools/flow_research/panel.py reports/adaptive_research/y2026/universe.json 2026-09-01 2026-12-01 h2.npz
+python tools/flow_research/rerun_fixed.py reports/flow_research/model_dev.json h1.npz h2.npz reports/flow_research/results_fixed.json
+```
+
+Veri `data_cache/` içindeki Binance arşivinden gelir (`STP_CACHE` ile değiştirilebilir). Her panel ~20 sn sürer.
+
+### Önceki: yayın politikası = öğrenen kalite kapısı — ölçülmüş sonuç (artık varsayılan değil)
+
+
+Bu politika `{"quality": {"policy": "adaptive"}}` ile açılır. Hangi kurulumun gideceğine, geçmiş sonuçlardan öğrenen deterministik bir kalite kapısı karar verir. Kurallar, değerlendirme çalıştırılmadan önce commit edildi (`c103f3f`): [`preregistration.md`](reports/adaptive_research/preregistration.md). Rapor [`report.md`](reports/adaptive_research/report.md) dosyasındadır.
 
 **Zincir**
 1. **18 dedektör** her 5m kapanışında çalışır: BOS/CHoCH/MSS, likidite süpürme + reclaim, kırılım + retest, başarısız kırılım, arz/talep, FVG, bayrak/flama, ikili tepe/dip, OBO, harmonikler, likidasyon süpürmesi, 1h trend geri çekilmesi ve v2'nin 3 motoru.
@@ -66,7 +154,7 @@ Varsayılan ayarla `stp5m.py` artık sinyal gönderir. Hangi kurulumun gideceği
 
 | | Sinyal/gün | Dolum | Kazanma | Ort. R | %95 GA | Toplam R |
 |---|---|---|---|---|---|---|
-| Kalite kapısı (canlı varsayılan) | 3.6 | 890 | %26 | −0.199 | [−0.305, −0.099] | −177.5 |
+| Kalite kapısı | 3.6 | 890 | %26 | −0.199 | [−0.305, −0.099] | −177.5 |
 | Kapı yok (her kurulum) | 118.6 | 30,514 | %28 | −0.175 | [−0.192, −0.157] | −5,338 |
 
 - **Kapı sinyal sayısını 33 kat azaltıyor, ama işlem başına sonucu iyileştirmiyor.**
@@ -76,7 +164,8 @@ Varsayılan ayarla `stp5m.py` artık sinyal gönderir. Hangi kurulumun gideceği
 - **Canlı başlangıç:** gömülü puan kartıyla (2026-12-01 itibarıyla) yalnızca birkaç strateji/rejim hücresi eşiği geçiyor. Bunlar lq_sweep_mss SHORT (aralık ve zayıf yükseliş), failed_break SHORT (güçlü düşüş) ve head_shoulders SHORT (zayıf yükseliş). Günde az sinyal beklenir.
 
 **Ayar** (`stp5m_config.json`; token, chat ID ve diğer ayarlar korunur)
-- `{"quality": {"policy": "adaptive"}}`: varsayılan, kalite kapısı.
+- `{"quality": {"policy": "shadow"}}`: varsayılan; dedektörler yalnızca gölge kayıt, sinyalleri akış motoru gönderir.
+- `{"quality": {"policy": "adaptive"}}`: kalite kapısı.
 - `{"quality": {"policy": "approved"}}`: yalnızca araştırma onayı alan stratejiler. Şu an hiçbiri yok, yani Telegram'a işlem sinyali gitmez.
 - `{"quality": {"policy": "all"}}`: planlayıcıyı geçen her kurulum, günde yaklaşık 120 sinyal.
 - Adaptif politikada `telegram.send_unapproved` kullanılmaz.
@@ -343,14 +432,15 @@ python stp5m.py selftest        # 12 yerleşik kontrol, ağ gerekmez
 python stp5m.py research --start 2026-03-01 --split 2026-08-01 --end 2026-11-30 [--write-approvals]
 python stp5m.py backtest --start 2026-10-01 --end 2026-11-30 [--strategy fvg_retest,sweep_reclaim]
 python stp5m.py confluence --cache data_cache --workers 4 [--write-approvals]   # v2 motorları: dev walk-forward + 2025-H2 saklı test
-python stp5m.py adaptive --cache data_cache --workers 4 [--write-scorecard]     # canlı yayın politikasının (kalite kapısı) ileri testi
+python stp5m.py adaptive --cache data_cache --workers 4 [--write-scorecard]     # kalite kapısının ileri testi
+# akış motoru araştırması: tools/flow_research/ (yukarıdaki "Yeniden üretmek")
 ```
 
 Gereksinim: Python ≥ 3.10 ve `numpy`. `certifi` isteğe bağlıdır; Android'de TLS sertifikaları için önerilir.
 
 ### Testler (bu ortamda çalıştırıldı)
 
-`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 31/31 GEÇTİ. `pytest tests/test_stp5m_v2.py`: 18/18 GEÇTİ. `pytest tests/test_stp5m_adaptive.py`: 14/14 GEÇTİ. Depodaki diğer testler: 86/86 GEÇTİ (toplam 149).
+`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 31/31 GEÇTİ. `pytest tests/test_stp5m_v2.py`: 18/18 GEÇTİ. `pytest tests/test_stp5m_adaptive.py`: 14/14 GEÇTİ. `pytest tests/test_stp5m_flow.py`: 13/13 GEÇTİ. Depodaki diğer testler: 86/86 GEÇTİ (toplam 162).
 
 | Kontrol | Ne doğrular |
 |---|---|
@@ -370,6 +460,7 @@ Gereksinim: Python ≥ 3.10 ve `numpy`. `certifi` isteğe bağlıdır; Android'd
 | Boşluk doldurma + gölge (pytest) | WS'de kaybolan 1m bar REST'ten alınır. Onaysız kurulum yalnızca gölge kayıt olur, Telegram'a gitmez. |
 | v2 motorları (pytest) | A/B/C dedektörleri toplu ve bar-bar modda aynı sonucu verir; verinin önekinde aynı kurulumlar çıkar (gelecek verisi yok); likidite havuzları süpürülmemiş ve sıralıdır; TP1 sınırı, skor bileşenleri, puan kartı büzülmesi, walk-forward'un yalnızca geçmişi kullanması, kabul kuralı, kanıt bloğunun yeniden yazılması ve mesaj satırları. |
 | Kalite kapısı (pytest) | Unutma (yarı ömür) ve büzülme matematiği; kapı ve fren seviyeleri; ileri test tekrarında her kararın yalnızca o andan önce kapanmış işlemleri kullanması; fren sonrası daha az gönderim; kanıt bloğunun yazılıp geri okunması; canlı motorda kapıdan geçen kurulumun "DENEYSEL · KALİTE" başlığıyla gönderilmesi; kapanan gölge işlemden öğrenme, gönderilen işlemden fren; günlük raporun günde bir kez gitmesi; SQLite'tan yeniden başlatma. |
+| Akış motoru (pytest) | Canlı özellikler, model girdileri ve tahminler araştırma koduyla (`tools/flow_research`) sayısal olarak aynı; veri boşluğu ve 0 OI sonraki satırları bozmaz; günlük eşik kuralı araştırmayla aynı; 1m takip ile araştırma simülatörü 4 rastgele senaryoda 300+ işlemde aynı çıkış nedeni, süre ve net R'yi verir; giriş dakikası yoksa iptal; mesajlar ve günlük rapor; canlı motor uçtan uca: sahte Binance (OI/L-S istatistikleri dahil) → sinyal → coin başına tek açık sinyal → yeniden başlatmada kapalıyken vurulan stop → tek kapanış yanıtı, yayın tekrar edilmez. |
 | Güvenlik (pytest) | Emir/hesap kodu yoktur; `.env` diğer satırları ve değişken adlarını korur; kimlik bilgileri işçi süreçlere ve raporlara girmez. |
 | secrets.json (pytest) | Okuma sırası ortam > secrets.json > .env; `BINANCE_API_SECRET` gibi bilinmeyen anahtarlar yüklenmez; `setup` diğer anahtarları ve isimleri korur; `check` değerleri yalnızca maskeli gösterir, sahte Telegram API'sine karşı yalnızca okuma çağrıları yapar, `--send-test` tek mesaj gönderir. |
 

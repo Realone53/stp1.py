@@ -356,6 +356,10 @@ class FakeRest:
     async def premium_index(self):
         return []
 
+    async def futures_data(self, path, symbol, limit=30, end=None):
+        self.calls["futures_data"] += 1
+        return []
+
     async def klines(self, symbol, interval, limit=500, start=None, end=None):
         self.calls["klines"] += 1
         tf = {"1m": m.MIN1, "5m": m.MIN5, "15m": m.MIN15, "1h": m.HOUR}[interval]
@@ -482,6 +486,8 @@ def _settings(db: Path) -> m.Settings:
     S.engine.history_5m, S.engine.history_15m, S.engine.history_1h, S.engine.history_1m = 600, 200, 60, 300
     S.engine.db_path = str(db)
     S.quality.daily_report = False                           # tested on its own (test_stp5m_adaptive.py)
+    S.quality.policy = "adaptive"                            # these tests drive the pattern detectors
+    S.flow.enabled = False                                   # the flow engine is tested in test_stp5m_flow.py
     return S
 
 
