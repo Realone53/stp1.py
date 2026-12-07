@@ -97,7 +97,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 import zlib
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -5631,6 +5631,39 @@ def flow_summary_line(rows: list[dict[str, Any]], a: int, b: int) -> str:
             f"toplam {np.sum(rs):+.1f}R")
 
 
+def flow_report_lines(rows: list[dict[str, Any]], recent_days: int = 14) -> list[str]:
+    """`python stp5m.py report`: live results of the flow signals (rows from Storage.flow_since)."""
+    E = FLOW_EVIDENCE["live_rate"]
+    closed = [x for x in rows if x["state"] == "CLOSED" and x["r"] is not None and x["exit_t"] is not None]
+    n_open = sum(1 for x in rows if x["state"] == "OPEN")
+    n_cancel = sum(1 for x in rows if x["state"] == "CANCELLED")
+    out = [f"AKIŞ motoru (Telegram'a giden sinyaller): {len(rows)} sinyal · {len(closed)} kapanan · {n_open} açık · "
+           f"{n_cancel} iptal (giriş dakikasının verisi yok)"]
+    if closed:
+        r = np.array([float(x["r"]) for x in closed])
+        days = np.array([int(x["exit_t"]) // DAY for x in closed])
+        out.append(f"  canlı: kazanma %{np.mean(r > 0) * 100:.0f} · ort. {r.mean():+.3f}R · toplam {r.sum():+.1f}R · "
+                   f"%95 GA (gün kümeli) {_ci(day_cluster_ci(days, r))}")
+        for d, name in ((1, "LONG"), (-1, "SHORT")):
+            rd = np.array([float(x["r"]) for x in closed if x["dir"] == d])
+            if rd.size:
+                out.append(f"  {name:5s}: {rd.size} kapanan · kazanma %{np.mean(rd > 0) * 100:.0f} · ort. {rd.mean():+.3f}R")
+        why = Counter(str(x["reason"]) for x in closed)
+        out.append("  çıkış: " + " · ".join(f"{k} {v} (%{v / len(closed) * 100:.0f})" for k, v in why.most_common()))
+        out.append(f"  son {recent_days} gün (UTC, kapanış gününe göre):")
+        last = int(days.max())
+        for d in range(last - recent_days + 1, last + 1):
+            k = days == d
+            if k.any():
+                out.append(f"    {utc(d * DAY, '%Y-%m-%d')}: {int(k.sum()):3d} kapanan · ort. {r[k].mean():+.3f}R · "
+                           f"toplam {r[k].sum():+.1f}R")
+    out.append(f"  saklı test beklentisi: {E['signals_per_day']:.0f} sinyal/gün · %{E['win'] * 100:.0f} kazanma · "
+               f"ort. {E['avg_r']:+.3f}R · %95 GA [{E['ci'][0]:+.3f}, {E['ci'][1]:+.3f}]")
+    out.append("  İşlem başı R'nin dağılımı geniş (std ≈ 0.87R): 500 işlemde GA ±0.08R, 5000 işlemde ±0.02R olur. "
+               "−0.02R ile 0'ı ayırmak için ~5000 işlem gerekir; 500 işlem yalnızca büyük farkları gösterir.")
+    return out
+
+
 # =================================================================================================
 # Signal state machine — the SAME rules drive the live engine and the backtest
 # =================================================================================================
@@ -10362,6 +10395,8 @@ def cmd_report(args: argparse.Namespace) -> int:
         return 1
     st = Storage(str(db))
     try:
+        print("\n".join(flow_report_lines(st.flow_since(0))))
+        print("\nFormasyon dedektörleri (varsayılan: gölge kayıt, Telegram'a gitmez):")
         rows = st.closed_trades()
         print(f"signals by state: {st.counts()}")
         if not rows:

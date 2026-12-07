@@ -332,7 +332,8 @@ def test_live_flow_signal_publish_restart_and_close(tmp_path, monkeypatch):
         await T._until(lambda: tr.entry is not None)
         assert tr.entry_t == tr.t and tr.entry_ref == pytest.approx(float(alt.o[k0 + 5]))
         await T._until(lambda: sum("DENEYSEL · AKIŞ" in x["text"] for x in tg_http.messages) >= 2)
-        assert eng.stats["flow_blocked"] >= 1                     # the next 5m close: one open signal per coin
+        # the next 5m close: one open signal per coin (the flow worker may still be on that close here)
+        await T._until(lambda: eng.stats["flow_blocked"] >= 1, timeout=10)
         # 2 coins x 2 closes recorded for the threshold
         await T._until(lambda: len(eng.store.flow_preds(0, 1 << 62)) >= 4, timeout=10)
         eng.request_stop()
@@ -437,3 +438,26 @@ def test_btc_arriving_last_does_not_stall_the_round(tmp_path, monkeypatch):
 
     took = asyncio.run(main())
     assert len(took) == 2 and max(took) < 5.0, took
+
+
+def test_report_command_shows_the_flow_signals(tmp_path, capsys):
+    """`python stp5m.py report` lists the flow engine's live results (it showed only the pattern detectors before)."""
+    db = tmp_path / "rep.sqlite3"
+    st = m.Storage(str(db))
+    day0 = START + 3 * m.DAY
+    rs = [0.9, -1.05, 0.2, -0.3, 1.4, -1.05, 0.1, 0.05, -0.2, 0.6, -1.05, 0.3]
+    for i, r in enumerate(rs):
+        t = day0 + i * 2 * m.HOUR
+        tr = m.FlowTrade(id=f"FL-X{i}", symbol=f"C{i}USDT", d=1 if i % 3 else -1, t=t, atr=0.005, ref=1.0, pred=0.2,
+                         thr=0.17)
+        tr.state, tr.r, tr.reason, tr.entry_t, tr.exit_t = "CLOSED", r, ("stop" if r < -1 else "süre doldu"), t, t + m.HOUR
+        st.save_flow(tr)
+    st.save_flow(m.FlowTrade(id="FL-OPEN", symbol="OPENUSDT", d=-1, t=day0 + 30 * m.HOUR, atr=0.005, ref=1.0,
+                             pred=-0.2, thr=0.17))
+    st.close()
+    assert m.main(["report", "--db", str(db)]) == 0
+    out = capsys.readouterr().out
+    assert "AKIŞ motoru (Telegram'a giden sinyaller): 13 sinyal · 12 kapanan · 1 açık · 0 iptal" in out
+    assert f"ort. {np.mean(rs):+.3f}R" in out and f"toplam {np.sum(rs):+.1f}R" in out
+    assert "LONG" in out and "SHORT" in out and "stop 3" in out and "süre doldu 9" in out
+    assert "saklı test beklentisi" in out and "Formasyon dedektörleri" in out

@@ -429,7 +429,7 @@ python stp5m.py                 # menü (Android / Pydroid 3)
 python stp5m.py live            # canlı motor
 python stp5m.py setup           # Telegram ayarı (secrets.json varsa oraya, yoksa .env'e)
 python stp5m.py check           # ayar kontrolü: kaynaklar (maskeli), bot, sohbet, Binance erişimi; --send-test
-python stp5m.py report          # canlı (gölge + gönderilen) sinyallerin sonuçları, gün-kümeli GA ile
+python stp5m.py report          # canlı sonuçlar: önce akış sinyalleri (yön, çıkış nedeni, son 14 gün), sonra dedektörler; gün-kümeli GA ile
 python stp5m.py selftest        # 12 yerleşik kontrol, ağ gerekmez
 python stp5m.py research --start 2026-03-01 --split 2026-08-01 --end 2026-11-30 [--write-approvals]
 python stp5m.py backtest --start 2026-10-01 --end 2026-11-30 [--strategy fvg_retest,sweep_reclaim]
@@ -442,7 +442,7 @@ Gereksinim: Python ≥ 3.10 ve `numpy`. `certifi` isteğe bağlıdır; Android'd
 
 ### Testler (bu ortamda çalıştırıldı)
 
-`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 31/31 GEÇTİ. `pytest tests/test_stp5m_v2.py`: 18/18 GEÇTİ. `pytest tests/test_stp5m_adaptive.py`: 14/14 GEÇTİ. `pytest tests/test_stp5m_flow.py`: 15/15 GEÇTİ. Depodaki diğer testler: 86/86 GEÇTİ (toplam 164).
+`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 31/31 GEÇTİ. `pytest tests/test_stp5m_v2.py`: 18/18 GEÇTİ. `pytest tests/test_stp5m_adaptive.py`: 14/14 GEÇTİ. `pytest tests/test_stp5m_flow.py`: 16/16 GEÇTİ. Depodaki diğer testler: 86/86 GEÇTİ (toplam 165).
 
 | Kontrol | Ne doğrular |
 |---|---|
