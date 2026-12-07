@@ -5,7 +5,7 @@ __pycache__/
 /data_cache/
 /logs/
 models/*.tmp
-reports/*/records*.jsonl.gz
+reports/**/records*.jsonl.gz
 .pytest_cache/
 *.sqlite3*
 /stp5m_data/

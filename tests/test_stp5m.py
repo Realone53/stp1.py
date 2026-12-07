@@ -497,7 +497,7 @@ def test_live_engine_end_to_end(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "APPROVED", {"fake_test:LONG": {"regimes": list(m.REGIMES.values()), "min_score": 0.0}})
     monkeypatch.setattr(m, "STRATEGY_EVIDENCE", {"fake_test:LONG": {"n": 150, "win": 0.5, "avg_r": 0.1,
                                                                      "ci": [0.01, 0.2], "approved": True}})
-    monkeypatch.setattr(m, "target_levels", lambda F, i, d, entry, hints: list(hints))
+    monkeypatch.setattr(m, "target_levels", lambda F, i, d, entry, hints, only_hints=False: list(hints))
     tg_http = FakeTelegramHTTP()
 
     async def phase_a():
@@ -609,7 +609,7 @@ def test_live_engine_gap_backfill_and_shadow(tmp_path, monkeypatch):
     t_det = hist_end + 2 * m.MIN5
     monkeypatch.setattr(m, "DETECTORS", {"fake_test": FakeDetector(t_det)})
     monkeypatch.setattr(m, "APPROVED", {})
-    monkeypatch.setattr(m, "target_levels", lambda F, i, d, entry, hints: list(hints))
+    monkeypatch.setattr(m, "target_levels", lambda F, i, d, entry, hints, only_hints=False: list(hints))
     tg_http = FakeTelegramHTTP()
 
     async def go():

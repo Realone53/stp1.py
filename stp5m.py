@@ -10,6 +10,10 @@ Commands (no argument opens a menu, handy on Android / Pydroid 3):
     python stp5m.py research --start 2026-03-01 --split 2026-08-01 --end 2026-11-30
                                               downloads Binance archive data, tests every strategy alone,
                                               dev/holdout + walk-forward, writes the report and the approvals
+    python stp5m.py confluence [--write-approvals]
+                                              pre-registered study of the v2 confluence engines (15m liquidity
+                                              sweep + micro BOS, 15m trend breakout/retest, 15m Bat/AB=CD PRZ):
+                                              dev walk-forward 2026-03..11, untouched holdout 2025-07..12
     python stp5m.py backtest --start ... --end ... [--strategy NAME]
     python stp5m.py report                    shadow / published signal outcomes stored in SQLite
     python stp5m.py setup                     change Telegram token / chat id (secrets.json or .env)
@@ -216,6 +220,7 @@ class ResearchSettings:
     min_dev_regime_n: int = 30
     min_dev_n: int = 60
     min_holdout_n: int = 100
+    strategies: list[str] = field(default_factory=list)   # detectors used by a research run (empty = all)
     # perpetuals on non-crypto underlyings (stocks, ETFs, metals, oil) seen in the archive's volume
     # ranking; the archive does not record the underlying type, so they are listed here explicitly.
     tradfi: list[str] = field(default_factory=lambda: [
@@ -1880,10 +1885,688 @@ class HTFPullback(Detector):
         return out
 
 
+# =================================================================================================
+# Confluence engines (v2): 15m liquidity map -> 5m trigger -> order-flow confirmation
+# =================================================================================================
+# Every rule and number below was fixed in reports/confluence_research/preregistration.md BEFORE any
+# result was computed.
+#   A  lq_sweep_mss     a 15m / 1h / prior-day / prior-week / Asia liquidity pool (equal highs / lows weigh
+#                       more) is swept on 5m, the close comes back inside, then a 5m micro BOS confirms
+#   B  tr_break_retest  15m trend + 5m base breakout with volume, taker-delta and OI confirmation and
+#                       fake-breakout controls; the limit waits for the retest of the broken edge
+#   C  h15_prz          15m Bat or AB=CD potential reversal zone reached on 5m, then a 5m micro BOS
+# All three: LIMIT entry on the retracement (never chasing), structural stop beyond the swept / reversal
+# extreme, targets at the next liquidity, TP1 capped at a realistic distance, net R after costs.
+
+V2_NAMES = ("lq_sweep_mss", "tr_break_retest", "h15_prz")
+V2_POOL_W = {"1h": 1.5, "15m": 1.0, "5m": 0.5, "pd": 1.5, "pw": 2.0, "asia": 1.0}
+V2_PIVOT_SRC = ("1h", "15m", "5m")
+V2_SRC_NAME = {
+    ("1h", 1): "1h tepe", ("1h", -1): "1h dip", ("15m", 1): "15m tepe", ("15m", -1): "15m dip",
+    ("5m", 1): "5m tepe", ("5m", -1): "5m dip", ("pd", 1): "önceki gün tepesi", ("pd", -1): "önceki gün dibi",
+    ("pw", 1): "önceki hafta tepesi", ("pw", -1): "önceki hafta dibi",
+    ("asia", 1): "Asya seansı tepesi", ("asia", -1): "Asya seansı dibi"}
+V2_MIN_POOL_W = 1.5          # at least a 1h pivot, a prior-day level or 15m equal highs / lows
+V2_TP1_CAP_R = 2.0           # first liquidity farther than this (net R): a fixed partial TP1 is inserted
+V2_TP1_FIXED_R = 1.2
+V2_WEIGHTS = {"level": 0.20, "pattern": 0.20, "orderflow": 0.25, "context": 0.15, "geometry": 0.12, "btc": 0.08}
+
+
+@dataclass
+class Pool:
+    """Resting liquidity: nearby levels clustered together (stops sit just beyond the cluster's extreme)."""
+    price: float
+    weight: float
+    kind: int                  # +1 highs (buy stops above), -1 lows (sell stops below)
+    parts: dict[str, int]      # source -> number of levels from that source
+
+    @property
+    def touches(self) -> int:
+        return sum(n for s, n in self.parts.items() if s in V2_PIVOT_SRC)
+
+    @property
+    def label(self) -> str:
+        bits = []
+        if self.touches >= 2:
+            piv = [f"{s}×{self.parts[s]}" if self.parts[s] > 1 else s for s in V2_PIVOT_SRC if self.parts.get(s)]
+            bits.append(("eşit tepeler" if self.kind == 1 else "eşit dipler") + f" ({', '.join(piv)})")
+        for src in ("pw", "pd", "asia", "1h", "15m", "5m"):
+            n = self.parts.get(src, 0)
+            if n and not (self.touches >= 2 and src in V2_PIVOT_SRC):
+                bits.append(V2_SRC_NAME[(src, self.kind)] + (f" ×{n}" if n > 1 else ""))
+        return " + ".join(bits)
+
+
+def _v2(F: Features) -> dict[Any, Any]:
+    """Per-Features cache for the v2 engines (Features never change after construction)."""
+    c = F.__dict__.get("_v2cache")
+    if c is None:
+        c = F.__dict__["_v2cache"] = {}
+    return c
+
+
+def v2_h15(F: Features) -> dict[str, np.ndarray]:
+    """15m direction / efficiency / ATR / EMA20 and the 24 h (96 x 15m) dealing range on the 5m grid,
+    always from the last CLOSED 15m bar."""
+    c = _v2(F)
+    if "h15" in c:
+        return c["h15"]
+    n = F.n
+    out = {k: np.full(n, np.nan) for k in ("er", "atr", "e20", "rhi", "rlo")}
+    out["dir"] = np.zeros(n, np.int8)
+    H = F.h15
+    if H is not None and len(H.bars):
+        idx = map_htf_index(F.tc, H.bars.t + MIN15)
+        ok = idx >= 0
+        for k, arr in (("er", H.er), ("atr", H.atr), ("e20", H.e20),
+                       ("rhi", rolling_max(H.bars.h, 96)), ("rlo", rolling_min(H.bars.l, 96))):
+            out[k][ok] = arr[idx[ok]]
+        out["dir"][ok] = H.dir[idx[ok]]
+    c["h15"] = out
+    return out
+
+
+def v2_a15(F: Features, i: int) -> float:
+    a = v2_h15(F)["atr"][i]
+    return float(a) if np.isfinite(a) and a > 0 else 2.0 * float(F.atr[i])
+
+
+def v2_week(F: Features) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Prior ISO-week high / low (from complete 1h weeks) and the week-to-date high / low on the 5m grid."""
+    c = _v2(F)
+    if "pw" in c:
+        return c["pw"]
+    n = F.n
+    pwh, pwl = np.full(n, np.nan), np.full(n, np.nan)
+    w5 = (F.t // DAY + 3) // 7                      # Monday-based week number (1970-01-01 was a Thursday)
+    H = F.h1
+    if H is not None and len(H.bars):
+        b = H.bars
+        wk = (b.t // DAY + 3) // 7
+        uw, st_ = np.unique(wk, return_index=True)
+        en_ = np.concatenate([st_[1:], [len(b)]])
+        weeks = {int(w): (float(b.h[s:e].max()), float(b.l[s:e].min()), int(e - s)) for w, s, e in zip(uw, st_, en_)}
+        for w in np.unique(w5):
+            prev = weeks.get(int(w) - 1)
+            if prev is not None and prev[2] >= 160:  # the previous week is (almost) complete: >= 160 of 168 h
+                m = w5 == w
+                pwh[m], pwl[m] = prev[0], prev[1]
+    wtdh, wtdl = F.h.copy(), F.l.copy()
+    starts = np.flatnonzero(np.concatenate([[True], np.diff(w5) != 0]))
+    for a_, b_ in zip(starts, np.concatenate([starts[1:], [n]])):
+        wtdh[a_:b_] = np.maximum.accumulate(F.h[a_:b_])
+        wtdl[a_:b_] = np.minimum.accumulate(F.l[a_:b_])
+    c["pw"] = (pwh, pwl, wtdh, wtdl)
+    return c["pw"]
+
+
+def v2_htf_pivots(F: Features, htf: HTF | None, tf_ms: int, i: int, kind: int, max_n: int = 16,
+                  max_age_ms: int = 3 * DAY) -> list[float]:
+    """Unswept pivots of a higher timeframe known at the close of 5m bar i, newest first."""
+    if htf is None or len(htf.swings) == 0:
+        return []
+    sw, b = htf.swings, htf.bars
+    known = _v2(F).get(("known", tf_ms))
+    if known is None:
+        known = _v2(F)[("known", tf_ms)] = b.t[sw.conf] + tf_ms   # a pivot is known when its confirming bar closed
+    tci = int(F.tc[i])
+    out: list[float] = []
+    for s in range(int(np.searchsorted(known, tci, side="right")) - 1, -1, -1):
+        if tci - int(b.t[sw.idx[s]]) > max_age_ms:
+            break
+        if sw.kind[s] != kind:
+            continue
+        p = float(sw.price[s])
+        j = int(sw.swept[s])                      # first higher-timeframe bar beyond the pivot
+        if j < len(b):
+            jo = int(b.t[j])
+            if jo + tf_ms <= tci:
+                continue                          # swept by a bar that has closed
+            if jo < tci:                          # the sweeping bar is still forming at bar i: use 5m data only
+                a = int(np.searchsorted(F.t, jo, side="left"))
+                seg = F.h[a:i + 1] if kind == 1 else F.l[a:i + 1]
+                if seg.size and ((kind == 1 and seg.max() > p) or (kind == -1 and seg.min() < p)):
+                    continue
+        out.append(p)
+        if len(out) >= max_n:
+            break
+    return out
+
+
+def _mk_pool(grp: list[tuple[float, str]], kind: int) -> Pool:
+    parts: dict[str, int] = defaultdict(int)
+    for _, src in grp:
+        parts[src] += 1
+    price = max(p for p, _ in grp) if kind == 1 else min(p for p, _ in grp)
+    return Pool(float(price), float(sum(V2_POOL_W[s] for _, s in grp)), kind, dict(parts))
+
+
+def v2_pools(F: Features, i: int, kind: int, min_w: float = 0.0) -> list[Pool]:
+    """Liquidity pools on one side (kind +1: highs, -1: lows) still untouched at the close of bar i, strongest
+    first. Sources: unswept 1h / 15m pivots (3 days), unswept 5m pivots (8 h), prior day, Asia session and prior
+    week high / low. Levels within 0.2 x ATR(15m) are one pool; two or more pivots = equal highs / lows."""
+    key = ("pools", i, kind)
+    c = _v2(F)
+    if key not in c:
+        cands: list[tuple[float, str]] = []
+        if np.isfinite(F.atr[i]) and F.atr[i] > 0:
+            for htf, tf, src in ((F.h1, HOUR, "1h"), (F.h15, MIN15, "15m")):
+                cands += [(p, src) for p in v2_htf_pivots(F, htf, tf, i, kind)]
+            cands += [(p, "5m") for _, p in F.swings_known(i, kind, lookback=96, unswept=True)[:8]]
+            pwh, pwl, wtdh, wtdl = v2_week(F)
+            run_d = F.day_high[i] if kind == 1 else F.day_low[i]
+            run_w = wtdh[i] if kind == 1 else wtdl[i]
+            for arr, src, run in (((F.pdh, "pd", run_d), (F.asia_high, "asia", run_d), (pwh, "pw", run_w)) if kind == 1
+                                  else ((F.pdl, "pd", run_d), (F.asia_low, "asia", run_d), (pwl, "pw", run_w))):
+                v = arr[i]
+                if np.isfinite(v) and kind * (run - v) <= 0:       # not traded through yet today / this week
+                    cands.append((float(v), src))
+        tol = 0.2 * v2_a15(F, i)
+        cands.sort(key=lambda x: x[0])
+        pools: list[Pool] = []
+        grp: list[tuple[float, str]] = []
+        for p, src in cands:
+            if grp and p - grp[0][0] > tol:
+                pools.append(_mk_pool(grp, kind))
+                grp = []
+            grp.append((p, src))
+        if grp:
+            pools.append(_mk_pool(grp, kind))
+        pools.sort(key=lambda x: (-x.weight, kind * x.price))
+        c[key] = pools
+    return [p for p in c[key] if p.weight >= min_w]
+
+
+def v2_micro(F: Features) -> Swings:
+    """5m micro pivots (2 bars left, 1 bar right): the internal structure a micro BOS breaks."""
+    c = _v2(F)
+    if "micro" not in c:
+        c["micro"] = find_swings(F.h, F.l, 2, 1)
+    return c["micro"]
+
+
+def v2_micro_level(F: Features, d: int, lo_idx: int, ext_idx: int) -> float:
+    """The level a 5m close must clear for a micro BOS after an extreme at ext_idx: for a long the last micro
+    lower-high printed before the extreme (for a short the last micro higher-low). Fallback: the extreme of the
+    6 bars before ext_idx. Every pivot used is confirmed by bar ext_idx."""
+    ms = v2_micro(F)
+    kind = 1 if d > 0 else -1
+    for s in range(int(np.searchsorted(ms.idx, ext_idx, side="left")) - 1, -1, -1):
+        if ms.idx[s] < lo_idx:
+            break
+        if ms.kind[s] == kind and ms.conf[s] <= ext_idx:
+            return float(ms.price[s])
+    a = max(0, ext_idx - 6)
+    seg = F.h[a:ext_idx] if d > 0 else F.l[a:ext_idx]
+    return float(seg.max() if d > 0 else seg.min()) if seg.size else math.nan
+
+
+def v2_range_pos(F: Features, i: int, price: float) -> float:
+    """Position of a price inside the 24 h 15m dealing range (0 = low, 1 = high); NaN while unknown."""
+    h = v2_h15(F)
+    hi, lo = h["rhi"][i], h["rlo"][i]
+    if not (np.isfinite(hi) and np.isfinite(lo) and hi > lo):
+        return math.nan
+    return float((price - lo) / (hi - lo))
+
+
+def v2_of_reversal(F: Features, d: int, e: int, r: int, k: int, ext_idx: int) -> tuple[list[str], list[str]]:
+    """Order-flow confirmations of a reversal (sweep bars e..r, extreme bar ext_idx, BOS bar k). Real data only:
+    kline taker volume (delta / CVD), Binance 5m open interest, order-book depth. Unknown inputs never count."""
+    conf: list[str] = []
+    missing: list[str] = []
+    if F.vz[e:r + 1].max() >= 1.0:
+        conf.append("hacim anomalisi")
+    if d * F.dr[e] <= -0.05 and (F.clv[e] if d > 0 else 1 - F.clv[e]) >= 0.5:
+        conf.append("absorpsiyon (agresif " + ("satış" if d > 0 else "alım") + " karşılandı)")
+    prev = [x for x in F.swings_known(ext_idx, -1 if d > 0 else 1, lookback=96) if x[0] < ext_idx - 2]
+    if prev:
+        si, sp = prev[0]
+        ext = F.l[ext_idx] if d > 0 else F.h[ext_idx]
+        if d * (sp - ext) > 0 and d * (F.cvd[ext_idx] - F.cvd[si]) > 0:
+            conf.append("CVD uyumsuzluğu")
+    if d * F.dr[k] >= 0.05:
+        conf.append("BOS mumunda agresif " + ("alım" if d > 0 else "satış"))
+    o0, o1 = F.oi[max(e - 1, 0)], F.oi[k]
+    if np.isfinite(o0) and np.isfinite(o1):
+        if o1 < o0 * 0.999:
+            conf.append("OI düştü (stop / likidasyon boşalması)")
+    else:
+        missing.append("open interest")
+    im = F.imb1[k]                                  # ±1 % depth: present in every archive year and live
+    if np.isfinite(im):
+        if d * im >= 0.05:
+            conf.append("defter dengesizliği (±%1) " + ("alış" if d > 0 else "satış") + " yönünde")
+    else:
+        missing.append("order book depth")
+    return conf, missing
+
+
+def v2_of_continuation(F: Features, d: int, i: int, base0: int) -> tuple[list[str], list[str]]:
+    """Order-flow confirmations of a breakout (besides the required volume and taker delta of bar i)."""
+    conf: list[str] = []
+    missing: list[str] = []
+    if d * (F.cvd[i - 1] - F.cvd[base0]) > 0:
+        conf.append("CVD tabanda " + ("yükseliyor" if d > 0 else "düşüyor") + " (birikim)")
+    oc = F.oi_chg3[i]
+    if np.isfinite(oc):
+        if oc >= 0.001:
+            conf.append("OI artıyor (yeni pozisyon)")
+    else:
+        missing.append("open interest")
+    im = F.imb1[i]
+    if np.isfinite(im):
+        if d * im >= 0.05:
+            conf.append("defter dengesizliği (±%1) " + ("alış" if d > 0 else "satış") + " yönünde")
+    else:
+        missing.append("order book depth")
+    return conf, missing
+
+
+class LiqSweepMSS(Detector):
+    """Engine A. A liquidity pool (>= 1.5 weight) is swept on 5m by 0.05-1.5 ATR, a 5m close comes back inside
+    within 2 bars (at most one close outside), then within 9 bars of the sweep a 5m close breaks the last micro
+    lower-high (micro BOS) without losing the reclaimed level. >= 2 order-flow confirmations. Longs only when
+    the swept level is in the lower half of the 24 h 15m range (shorts: upper half). LIMIT at the 50 % retrace
+    of the reversal leg, never beyond the reclaimed level; stop beyond the sweep extreme."""
+    name, family, v2 = "lq_sweep_mss", "reversal", True
+    expiry_bars = 12
+    RECLAIM_BARS = 2
+    BOS_BARS = 9
+    MIN_OF = 2
+
+    def detect(self, F: Features, idxs: np.ndarray) -> list[Setup]:
+        out: list[Setup] = []
+        idxs = _valid_idx(F, idxs)
+        if idxs.size == 0:
+            return out
+        want = set(idxs.tolist())
+        c = _v2(F)
+        if "lo12" not in c:
+            c["lo12"] = shift(rolling_min(F.l, 12), 1)
+            c["hi12"] = shift(rolling_max(F.h, 12), 1)
+        lo12, hi12 = c["lo12"], c["hi12"]
+        last = int(idxs.max())
+        for e in range(max(110, int(idxs.min()) - self.BOS_BARS), last + 1):
+            if not F.complete[e]:
+                continue
+            for d in (1, -1):
+                if (d > 0 and not F.l[e] < lo12[e]) or (d < 0 and not F.h[e] > hi12[e]):
+                    continue
+                s = self.follow(F, d, e, last, want)
+                if s is not None:
+                    out.append(s)
+        return out
+
+    def follow(self, F: Features, d: int, e: int, last: int, want: set[int]) -> Setup | None:
+        a = float(F.atr[e])
+        if not (np.isfinite(a) and a > 0):
+            return None
+        kind = -1 if d > 0 else 1
+        ext0 = F.l[e] if d > 0 else F.h[e]
+        pool = None
+        for p in v2_pools(F, e - 1, kind, V2_MIN_POOL_W):      # known BEFORE the sweep bar, strongest first
+            if 0.05 * a <= d * (p.price - ext0) <= 1.5 * a and d * (F.c[e - 1] - p.price) > 0:
+                pool = p
+                break
+        if pool is None:
+            return None
+        P = pool.price
+        r, outside = -1, 0
+        for k in range(e, min(e + self.RECLAIM_BARS, last) + 1):
+            if d * (F.c[k] - P) > 0.02 * a:
+                r = k
+                break
+            outside += 1
+        if r < 0 or outside > 1:
+            return None
+        seg = F.l[e:r + 1] if d > 0 else F.h[e:r + 1]
+        ext_idx = e + int(np.argmin(seg) if d > 0 else np.argmax(seg))
+        E = float(seg.min() if d > 0 else seg.max())
+        if d * (P - E) > 1.5 * a:
+            return None
+        lvl = v2_micro_level(F, d, e - 12, e)
+        if not np.isfinite(lvl) or d * (lvl - P) <= 0 or d * (lvl - E) > 4.0 * a:
+            return None
+        for k in range(r, min(e + self.BOS_BARS, last) + 1):
+            if k > r and d * (F.c[k] - P) <= 0:
+                return None                                  # the reclaim was lost before the BOS
+            ek = F.l[k] if d > 0 else F.h[k]
+            if d * (E - ek) > 0:
+                E, ext_idx = float(ek), k
+                if d * (P - E) > 1.5 * a:
+                    return None
+            if d * (F.c[k] - lvl) > 0:
+                if k not in want:
+                    return None                              # BOS outside the requested bars (seen elsewhere)
+                return self.build(F, d, e, r, k, ext_idx, E, P, lvl, pool)
+        return None
+
+    def build(self, F: Features, d: int, e: int, r: int, k: int, ext_idx: int, E: float, P: float, lvl: float,
+              pool: Pool) -> Setup | None:
+        a = float(F.atr[k])
+        pos = v2_range_pos(F, k, P)
+        if np.isfinite(pos) and (pos > 0.5 if d > 0 else pos < 0.5):
+            return None                                      # longs only in the discount, shorts in the premium
+        conf, missing = v2_of_reversal(F, d, e, r, k, ext_idx)
+        if len(conf) < self.MIN_OF:
+            return None
+        seg = F.h[e:k + 1] if d > 0 else F.l[e:k + 1]
+        H = float(seg.max() if d > 0 else seg.min())
+        leg = d * (H - E)
+        if leg <= 0:
+            return None
+        ideal = E + d * 0.5 * leg
+        if d * (ideal - P) < 0.02 * a:
+            ideal = P + d * 0.02 * a                         # never deeper than the reclaimed level
+        z = (E + d * 0.382 * leg, E + d * 0.618 * leg, ideal)
+        depth = d * (P - E) / a
+        q = 0.4 * clamp(1 - abs(depth - 0.5), 0, 1) + 0.3 * {0: 1.0, 1: 0.7}.get(r - e, 0.4) \
+            + 0.3 * clamp(F.body[k] / a, 0, 1)
+        hints = [(p.price, "karşı likidite: " + p.label) for p in v2_pools(F, k, -pool.kind, 1.0)[:6]]
+        rng_far = v2_h15(F)["rhi" if d > 0 else "rlo"][k]
+        if np.isfinite(rng_far):
+            hints.append((float(rng_far), "15m 24s range " + ("tepesi" if d > 0 else "dibi")))
+        return self.make(F, d, k, (min(z), max(z)), ideal, E, P - d * 0.5 * a, hints, q,
+                         f"LİKİDİTE SÜPÜRME + RECLAIM + MİKRO BOS ({pool.label})",
+                         [f"{pool.label} {depth:.2f} ATR süpürüldü, {r - e} bar sonra geri alındı",
+                          f"mikro BOS: 5m kapanış son mikro {'alçalan tepenin üstünde' if d > 0 else 'yükselen dibin altında'}",
+                          "order flow: " + ", ".join(conf)],
+                         pool=pool.label, pool_w=round(pool.weight, 2), touches=pool.touches, n_of=len(conf),
+                         of=conf, of_max=6, of_missing=missing, level=P, ext=E, bos=lvl,
+                         ctx=(1 - pos if d > 0 else pos) if np.isfinite(pos) else None,
+                         tp1_cap_r=V2_TP1_CAP_R, tp1_fixed_r=V2_TP1_FIXED_R, v2_targets=True)
+
+
+class TrendBreakRetest(Detector):
+    """Engine B. 15m trend (EMA20/50 direction + 15m structure + efficiency >= 0.20, 1h not opposite, price within
+    2.5 ATR15 of the 15m EMA20). A quiet 24-bar 5m base (1-4 ATR high, ATR6/ATR48 <= 1 before the break) is broken
+    by a displacement close (>= 0.1 ATR beyond, body >= 0.5 ATR, close in the outer 35 %, range <= 3.5 ATR,
+    volume z 1-5, taker delta >= 8 % in the trade direction). Fake-breakout controls: rejection wick <= 35 %,
+    BTC not impulsing against, open interest not falling, no >= 1.5 weight opposing pool within 1 ATR15 ahead.
+    >= 1 extra order-flow confirmation. LIMIT on the retest of the broken edge."""
+    name, family, v2 = "tr_break_retest", "continuation", True
+    expiry_bars = 8
+    BASE = 24
+    MIN_OF = 1
+
+    def detect(self, F: Features, idxs: np.ndarray) -> list[Setup]:
+        out: list[Setup] = []
+        idxs = _valid_idx(F, idxs, warm=150)
+        if idxs.size == 0:
+            return out
+        c = _v2(F)
+        if "bh24" not in c:
+            c["bh24"] = shift(rolling_max(F.h, self.BASE), 1)
+            c["bl24"] = shift(rolling_min(F.l, self.BASE), 1)
+        bh_all, bl_all = c["bh24"], c["bl24"]
+        h15 = v2_h15(F)
+        for i in idxs:
+            i = int(i)
+            a = float(F.atr[i])
+            bh, bl = bh_all[i], bl_all[i]
+            if not (np.isfinite(bh) and np.isfinite(bl)) or not (1.0 * a <= bh - bl <= 4.0 * a):
+                continue
+            for d in (1, -1):
+                s = self.check(F, d, i, a, float(bh), float(bl), h15)
+                if s is not None:
+                    out.append(s)
+        return out
+
+    def check(self, F: Features, d: int, i: int, a: float, bh: float, bl: float, h15: dict[str, np.ndarray]) -> Setup | None:
+        edge = bh if d > 0 else bl
+        if d * (F.c[i] - edge) < 0.10 * a or F.body[i] < 0.5 * a or d * (F.c[i] - F.o[i]) <= 0:
+            return None
+        if (F.clv[i] if d > 0 else 1 - F.clv[i]) < 0.65 or F.rng[i] > 3.5 * a:
+            return None
+        if not (1.0 <= F.vz[i] <= 5.0) or d * F.dr[i] < 0.08:
+            return None
+        if not (h15["dir"][i] == d and F.h15_trend[i] == d and h15["er"][i] >= 0.20) or F.h1_dir[i] == -d:
+            return None
+        a15 = v2_a15(F, i)
+        if np.isfinite(h15["e20"][i]) and d * (F.c[i] - h15["e20"][i]) > 2.5 * a15:
+            return None
+        wick = (F.h[i] - max(F.o[i], F.c[i])) if d > 0 else (min(F.o[i], F.c[i]) - F.l[i])
+        if wick > 0.35 * F.rng[i]:
+            return None
+        if F.symbol != "BTCUSDT" and np.isfinite(F.btc_ret3[i]) and d * F.btc_ret3[i] < -1.0:
+            return None
+        if np.isfinite(F.oi_chg3[i]) and F.oi_chg3[i] < 0:
+            return None
+        if np.isfinite(F.exp_ratio[i - 1]) and F.exp_ratio[i - 1] > 1.0:
+            return None
+        ahead = [p for p in v2_pools(F, i, 1 if d > 0 else -1, V2_MIN_POOL_W) if d * (p.price - F.c[i]) > 0]
+        room = min((d * (p.price - F.c[i]) for p in ahead), default=math.inf)
+        if room < 1.0 * a15:
+            return None
+        conf, missing = v2_of_continuation(F, d, i, i - self.BASE)
+        if len(conf) < self.MIN_OF:
+            return None
+        height = bh - bl
+        seg = F.l[i - 6:i + 1] if d > 0 else F.h[i - 6:i + 1]
+        anchor = float(seg.min() if d > 0 else seg.max())
+        q = 0.35 + 0.25 * clamp(F.body[i] / a / 1.5, 0, 1) + 0.2 * clamp((F.vz[i] - 1) / 2, 0, 1) \
+            + 0.2 * clamp(d * F.dr[i] / 0.3, 0, 1)
+        hints = [(edge + d * height, "ölçülen hareket (taban yüksekliği)")]
+        hints += [(p.price, "likidite: " + p.label)
+                  for p in sorted(v2_pools(F, i, 1 if d > 0 else -1, 1.0), key=lambda p: d * (p.price - F.c[i]))[:6]
+                  if d * (p.price - F.c[i]) > 0]
+        req = [f"hacim z {F.vz[i]:+.1f}", f"taker delta %{d * F.dr[i] * 100:.0f} " + ("alım" if d > 0 else "satış")]
+        return self.make(F, d, i, (edge - d * 0.15 * a, edge + d * 0.25 * a), edge + d * 0.05 * a, anchor,
+                         edge - d * 0.3 * a, hints, q,
+                         "15m TREND + 5m " + ("KIRILIM + RETEST" if d > 0 else "AŞAĞI KIRILIM + RETEST"),
+                         [f"15m trend {'yukarı' if d > 0 else 'aşağı'} (verimlilik {h15['er'][i]:.2f}), "
+                          f"24 barlık taban {height / a:.1f} ATR",
+                          f"kırılım: {abs(F.c[i] - edge) / a:.2f} ATR ötede kapanış, {', '.join(req)}",
+                          "order flow: " + ", ".join(conf),
+                          f"önündeki ilk güçlü likidite {room / a15:.1f} ATR(15m) uzakta" if math.isfinite(room)
+                          else "önünde güçlü likidite yok"],
+                         n_of=len(conf) + 2, of=req + conf, of_max=5, of_missing=missing,
+                         room=(room / a15) if math.isfinite(room) else 3.0, edge=edge, height=height,
+                         ctx=clamp(float(h15["er"][i]) / 0.5, 0, 1),
+                         tp1_cap_r=V2_TP1_CAP_R, tp1_fixed_r=V2_TP1_FIXED_R, v2_targets=True)
+
+
+def v2_zigzag(sw: Swings, s: int, depth: int = 40) -> list[tuple[int, float, int]]:
+    """Alternating pivots up to and including pivot s (same-kind runs keep the extreme). Oldest first."""
+    pts: list[tuple[int, float, int]] = []
+    for q in range(max(0, s - depth), s + 1):
+        ix, p, kd = int(sw.idx[q]), float(sw.price[q]), int(sw.kind[q])
+        if pts and pts[-1][2] == kd:
+            if (kd == 1 and p >= pts[-1][1]) or (kd == -1 and p <= pts[-1][1]):
+                pts[-1] = (ix, p, kd)
+            continue
+        pts.append((ix, p, kd))
+    return pts
+
+
+class HarmonicPRZ15(Detector):
+    """Engine C (helper engine). When a 15m pivot C is confirmed, the 15m zigzag is tested for a Bat
+    (B 0.382-0.50 XA, C 0.382-0.886 AB, PRZ = 0.86-0.91 XA ∩ 1.618-2.618 BC) or an AB=CD (C 0.382-0.886 AB,
+    PRZ = 1.0-1.272 AB ∩ 1.13-2.24 BC). Price must reach the PRZ on 5m within 8 h without breaking C, must not
+    run more than 0.5 ATR15 through it (Bat: never beyond X); a 5m micro BOS within 12 bars of the extreme
+    confirms the turn (>= 1 order-flow confirmation). LIMIT at the 50 % retrace of the turn, stop beyond D."""
+    name, family, v2 = "h15_prz", "reversal", True
+    expiry_bars = 12
+    ARRIVE_BARS = 96
+    BOS_BARS = 12
+    MIN_OF = 1
+
+    def detect(self, F: Features, idxs: np.ndarray) -> list[Setup]:
+        out: list[Setup] = []
+        idxs = _valid_idx(F, idxs, warm=150)
+        H = F.h15
+        if idxs.size == 0 or H is None or len(H.swings) < 5:
+            return out
+        want = set(idxs.tolist())
+        known5 = _v2(F).get("known5_15")
+        if known5 is None:
+            known5 = _v2(F)["known5_15"] = F.htf_swing_conf5(H, MIN15)
+        last = int(idxs.max())
+        lo_k = int(idxs.min()) - self.ARRIVE_BARS - 2 * self.BOS_BARS
+        for s in np.flatnonzero((known5 >= lo_k) & (known5 <= last)):
+            for pat in self.patterns(F, H, int(s)):
+                st = self.follow(F, pat, int(known5[s]), last, want)
+                if st is not None:
+                    out.append(st)
+                    break
+        return out
+
+    def patterns(self, F: Features, H: HTF, s: int) -> list[dict[str, Any]]:
+        sw = H.swings
+        pts = v2_zigzag(sw, s)
+        if not pts or pts[-1][0] != int(sw.idx[s]) or pts[-1][2] != int(sw.kind[s]):
+            return []                                        # pivot s did not become a new zigzag point
+        a15 = float(H.atr[int(sw.idx[s])])
+        if not (np.isfinite(a15) and a15 > 0):
+            return []
+        C = pts[-1]
+        d = C[2]                                             # C is a high -> D will be a low -> long
+        out: list[dict[str, Any]] = []
+        if len(pts) >= 4:                                     # Bat: X A B C
+            X, A, B, _ = pts[-4:]
+            xa = d * (A[1] - X[1])
+            ab = d * (A[1] - B[1])
+            bc = d * (C[1] - B[1])
+            if xa >= 3 * a15 and ab > 0 and bc > 0 and C[0] - X[0] <= 200:
+                rb, rc = ab / xa, bc / ab
+                if 0.362 <= rb <= 0.52 and 0.382 <= rc <= 0.886:
+                    p1 = sorted((A[1] - d * 0.91 * xa, A[1] - d * 0.86 * xa))
+                    p2 = sorted((C[1] - d * 2.618 * bc, C[1] - d * 1.618 * bc))
+                    lo, hi = max(p1[0], p2[0]), min(p1[1], p2[1])
+                    if lo < hi and hi - lo <= 2.5 * a15:
+                        out.append({"name": "bat", "d": d, "X": X[1], "A": A[1], "B": B[1], "C": C[1], "c_idx": C[0],
+                                    "near": hi if d > 0 else lo, "far": lo if d > 0 else hi, "a15": a15,
+                                    "ratios": {"B/XA": round(rb, 3), "C/AB": round(rc, 3)}})
+        if len(pts) >= 3:                                     # AB=CD: A B C
+            A, B, _ = pts[-3:]
+            ab = d * (A[1] - B[1])
+            bc = d * (C[1] - B[1])
+            if ab >= 2 * a15 and bc > 0 and C[0] - A[0] <= 120:
+                rc = bc / ab
+                if 0.382 <= rc <= 0.886:
+                    p1 = sorted((C[1] - d * 1.272 * ab, C[1] - d * 1.0 * ab))
+                    p2 = sorted((C[1] - d * 2.24 * bc, C[1] - d * 1.13 * bc))
+                    lo, hi = max(p1[0], p2[0]), min(p1[1], p2[1])
+                    if lo < hi and hi - lo <= 2.5 * a15:
+                        out.append({"name": "abcd", "d": d, "X": math.nan, "A": A[1], "B": B[1], "C": C[1],
+                                    "c_idx": C[0], "near": hi if d > 0 else lo, "far": lo if d > 0 else hi,
+                                    "a15": a15, "ratios": {"C/AB": round(rc, 3)}})
+        return out
+
+    def follow(self, F: Features, pat: dict[str, Any], k_known: int, last: int, want: set[int]) -> Setup | None:
+        d, near, far, Cp, a15 = pat["d"], pat["near"], pat["far"], pat["C"], pat["a15"]
+        c5 = int(np.searchsorted(F.t, int(F.h15.bars.t[pat["c_idx"]]) + MIN15, side="left"))   # first 5m bar after C
+        stop_k = min(k_known + self.ARRIVE_BARS + self.BOS_BARS, last)
+        arrived = -1
+        E, ext_idx, lvl = math.nan, -1, math.nan
+        for k in range(c5, stop_k + 1):
+            fav, adv = (F.h[k], F.l[k]) if d > 0 else (F.l[k], F.h[k])
+            if arrived < 0:
+                if d * (fav - Cp) > 0:
+                    return None                              # C was exceeded: not the pattern's C
+                if d * (adv - near) > 0:
+                    if k >= k_known + self.ARRIVE_BARS:
+                        return None                          # the PRZ was not reached in time
+                    continue
+                arrived = k
+            if np.isnan(E) or d * (E - adv) > 0:
+                E, ext_idx = float(adv), k
+                if d * (far - E) > 0.5 * a15 or (np.isfinite(pat["X"]) and d * (pat["X"] - E) >= 0):
+                    return None                              # ran through the PRZ (or beyond X): failed
+                lvl = v2_micro_level(F, d, max(c5, arrived - 24), ext_idx)
+            if k - ext_idx > self.BOS_BARS:
+                continue                                     # no turn yet; a new extreme restarts the clock
+            if np.isfinite(lvl) and d * (F.c[k] - lvl) > 0:
+                if k < k_known or k not in want:
+                    return None
+                return self.build(F, pat, k, ext_idx, E, lvl, arrived)
+        return None
+
+    def build(self, F: Features, pat: dict[str, Any], k: int, ext_idx: int, E: float, lvl: float,
+              arrived: int) -> Setup | None:
+        d = pat["d"]
+        a = float(F.atr[k])
+        conf, missing = v2_of_reversal(F, d, ext_idx, ext_idx, k, ext_idx)
+        if len(conf) < self.MIN_OF:
+            return None
+        seg = F.h[ext_idx:k + 1] if d > 0 else F.l[ext_idx:k + 1]
+        Hx = float(seg.max() if d > 0 else seg.min())
+        leg = d * (Hx - E)
+        if leg <= 0:
+            return None
+        ideal = E + d * min(0.5 * leg, d * (pat["near"] - E))   # limit inside the PRZ, never above its near edge
+        if d * (ideal - E) < 0.1 * a:
+            return None
+        z = (E + 0.5 * (ideal - E), ideal + d * 0.1 * a, ideal)
+        ad = d * (pat["A"] - E)
+        hints = [(E + d * 0.382 * ad, "0.382 AD"), (E + d * 0.618 * ad, "0.618 AD"), (pat["C"], "C noktası")]
+        hints += [(p.price, "karşı likidite: " + p.label) for p in v2_pools(F, k, d, 1.0)[:4]]
+        lo, hi = sorted((pat["near"], pat["far"]))
+        pools = [p for p in v2_pools(F, max(arrived - 1, 0), -d, 1.0) if lo - 0.2 * pat["a15"] <= p.price <= hi + 0.2 * pat["a15"]]
+        pw = max((p.weight for p in pools), default=0.0)
+        pos = v2_range_pos(F, k, E)
+        width = (hi - lo) / pat["a15"]
+        q = 0.5 + 0.3 * clamp(1 - width / 2.5, 0, 1) + 0.2 * clamp(F.body[k] / a, 0, 1)
+        nm = "BAT" if pat["name"] == "bat" else "AB=CD"
+        return self.make(F, d, k, (min(z), max(z)), ideal, E, E, hints, q, f"15m {nm} PRZ + 5m MİKRO BOS",
+                         [f"15m {nm}: " + ", ".join(f"{kk} {vv:.3f}" for kk, vv in pat["ratios"].items())
+                          + f"; PRZ {lo:.6g} – {hi:.6g}",
+                          "PRZ içinde likidite: " + (pools[0].label if pools else "yok"),
+                          "5m mikro BOS ile dönüş teyidi", "order flow: " + ", ".join(conf)],
+                         pattern=pat["name"], prz=[lo, hi], pool_w=round(2.0 + pw, 2), n_of=len(conf), of=conf,
+                         of_max=6, of_missing=missing, bos=lvl,
+                         ctx=(1 - pos if d > 0 else pos) if np.isfinite(pos) else None,
+                         tp1_cap_r=V2_TP1_CAP_R, tp1_fixed_r=V2_TP1_FIXED_R, v2_targets=True)
+
+
+def _btc_component(F: Features, i: int, d: int) -> float | None:
+    """BTC context score in 0..1 (None when BTC data is missing)."""
+    if F.symbol == "BTCUSDT":
+        return REGIME_FIT["continuation"].get(int(F.regime[i]) * d, 0.5) * 0.5 + 0.5
+    if np.isfinite(F.btc_ret3[i]):
+        b = {2: 1.0, 1: 0.9, 0: 0.7, -1: 0.45, -2: 0.25}.get(int(F.btc_regime[i]) * d, 0.6)
+        if d * F.btc_ret3[i] < -1.5:
+            b = min(b, 0.2)   # BTC is impulsing against the trade right now
+        return b
+    return None
+
+
+def score_v2(F: Features, plan: Plan, max_cost_r: float) -> Plan:
+    """Confluence score of a v2 setup, 0-100, fixed weights (pre-registered): liquidity level, pattern,
+    order flow, 15m context, trade geometry (realistic TP1, low cost) and BTC."""
+    st, i, d = plan.setup, plan.setup.i, plan.setup.direction
+    m = st.meta
+    comp: dict[str, float] = {}
+    missing = list(m.get("of_missing", []))
+    if st.strategy == "tr_break_retest":
+        comp["level"] = clamp(float(m.get("room", 0.0)) / 3.0, 0, 1)
+    else:
+        comp["level"] = clamp(float(m.get("pool_w", 0.0)) / 4.0, 0, 1)
+    comp["pattern"] = st.quality
+    comp["orderflow"] = clamp(float(m.get("n_of", 0)) / max(float(m.get("of_max", 6)), 1.0), 0, 1)
+    ctx = m.get("ctx")
+    comp["context"] = MISSING_VALUE if ctx is None or not math.isfinite(ctx) else clamp(float(ctx), 0, 1)
+    t1 = plan.tp_net_r[0]
+    g = 1.0 if 1.0 <= t1 <= 2.0 else (clamp(t1, 0, 1) if t1 < 1.0 else clamp(1 - (t1 - 2.0) / 2.0, 0.2, 1))
+    comp["geometry"] = 0.6 * g + 0.4 * clamp(1 - plan.cost_r / max_cost_r, 0, 1)
+    b = _btc_component(F, i, d)
+    if b is None:
+        comp["btc"] = MISSING_VALUE
+        missing.append("BTC context")
+    else:
+        comp["btc"] = b
+    plan.components = comp
+    plan.missing = missing
+    plan.score = round(100.0 * sum(V2_WEIGHTS[k] * comp[k] for k in V2_WEIGHTS), 1)
+    plan.grade = "A" if plan.score >= 75 else "B" if plan.score >= 62 else "C" if plan.score >= 50 else "D"
+    return plan
+
+
 DETECTORS: dict[str, Detector] = {d.name: d for d in (
     SweepReclaim(), FailedBreak(), BreakoutRetest(), CompressionExpansion(), FlagPennant(), DoubleTopBottom(),
     HeadShoulders(), FVGRetest(), SupplyDemand(), HarmonicBat(), HarmonicABCD(), HarmonicGartley(),
-    HarmonicButterflyCrab(), LiquidationFlush(), HTFPullback())}
+    HarmonicButterflyCrab(), LiquidationFlush(), HTFPullback(), LiqSweepMSS(), TrendBreakRetest(), HarmonicPRZ15())}
 STRATEGY_NAMES = list(DETECTORS)
 
 
@@ -1943,8 +2626,12 @@ def _merge_levels(levels: list[tuple[float, str]], d: int, entry: float, merge: 
     return out
 
 
-def target_levels(F: Features, i: int, d: int, entry: float, hints: list[tuple[float, str]]) -> list[tuple[float, str]]:
-    """Resting liquidity in the trade direction, known at bar i."""
+def target_levels(F: Features, i: int, d: int, entry: float, hints: list[tuple[float, str]],
+                  only_hints: bool = False) -> list[tuple[float, str]]:
+    """Resting liquidity in the trade direction, known at bar i. v2 setups pass their own liquidity-map targets
+    (pools of weight >= 1 and pattern targets) and nothing else is added (no VWAP bands / minor 5m swings)."""
+    if only_hints:
+        return [(float(p), t) for p, t in hints]
     kind = 1 if d > 0 else -1
     lv: list[tuple[float, str]] = [(p, "5m swing " + ("high" if d > 0 else "low"))
                                    for _, p in F.swings_known(i, kind, lookback=288, unswept=True)]
@@ -1993,7 +2680,8 @@ class TradePlanner:
         if cost_r > P.max_cost_r:
             return None, "costs too high for this stop"
         front = max(P.target_front_atr * a, 2 * spread, tick)
-        levels = _merge_levels(target_levels(F, i, d, entry, st.hints), d, entry, P.level_merge_atr * a)
+        levels = _merge_levels(target_levels(F, i, d, entry, st.hints, bool(st.meta.get("v2_targets"))), d, entry,
+                               P.level_merge_atr * a)
         tps: list[tuple[float, str]] = []
         last = entry
         for p, lab in levels:
@@ -2012,6 +2700,14 @@ class TradePlanner:
         tp_net = [(d * (tp - entry) - entry * C.maker_fee - tp * C.maker_fee) / risk_net for tp, _ in tps]
         if tp_net[0] < P.min_tp1_net_r:
             return None, "TP1 too close for the stop (net R/R)"
+        cap = float(st.meta.get("tp1_cap_r") or 0.0)
+        if cap > 0 and tp_net[0] > cap:
+            # the first resting liquidity is far away: take a partial profit at a realistic fixed distance first
+            fx = float(st.meta.get("tp1_fixed_r", 1.2))
+            mk = C.maker_fee
+            tp_fx = round_tick((entry * (1 + d * mk) + d * fx * risk_net) / (1 - d * mk), tick, "down" if d > 0 else "up")
+            tps = [(tp_fx, f"kısmi kâr {fx:.1f}R (ilk likidite {tp_net[0]:.1f}R uzakta)")] + tps[:2]
+            tp_net = [(d * (tp - entry) - entry * C.maker_fee - tp * C.maker_fee) / risk_net for tp, _ in tps]
         alloc = {1: [1.0], 2: [0.6, 0.4], 3: [0.5, 0.3, 0.2]}[len(tps)]
         be = entry * (1 + d * (C.maker_fee + C.taker_fee + 2 * slip_stop))
         tp1 = tps[0][0]
@@ -2038,6 +2734,8 @@ MISSING_VALUE = 0.4   # an absent input is scored slightly below neutral, so mis
 
 def score_plan(F: Features, plan: Plan, max_cost_r: float) -> Plan:
     st, i, d = plan.setup, plan.setup.i, plan.setup.direction
+    if getattr(DETECTORS.get(st.strategy), "v2", False):
+        return score_v2(F, plan, max_cost_r)
     fam = DETECTORS[st.strategy].family if st.strategy in DETECTORS else "reversal"
     comp: dict[str, float] = {}
     missing: list[str] = []
@@ -2318,8 +3016,20 @@ STRATEGY_EVIDENCE: dict[str, dict[str, Any]] = {'breakout_retest:LONG': {'approv
                          'win': 0.2425}}
 
 
-def approval_for(strategy: str, d: int, regime: int, score: float) -> tuple[bool, str]:
+def approval_for(strategy: str, d: int, regime: int, score: float, symbol: str = "",
+                 sc: "Scorecard | None" = None) -> tuple[bool, str]:
     key = f"{strategy}:{'LONG' if d > 0 else 'SHORT'}"
+    if strategy in V2_NAMES:
+        a = V2_APPROVED.get(key)
+        if not a:
+            return False, "not approved (no out-of-sample evidence)"
+        if score < float(a.get("min_score", 0)):
+            return False, f"score {score:.0f} below the approved minimum {a['min_score']:.0f}"
+        if a.get("ev_min") is not None:
+            est = (sc or v2_scorecard()).estimate(strategy, d, REGIMES.get(regime, "RANGE"), symbol)
+            if est["ev"] < float(a["ev_min"]):
+                return False, f"estimated EV {est['ev']:+.2f}R below the approved minimum {a['ev_min']:+.2f}R"
+        return True, "approved"
     a = APPROVED.get(key)
     if not a:
         return False, "not approved (no out-of-sample evidence)"
@@ -2328,6 +3038,80 @@ def approval_for(strategy: str, d: int, regime: int, score: float) -> tuple[bool
     if score < float(a.get("min_score", 0)):
         return False, f"score {score:.0f} below the approved minimum {a['min_score']:.0f}"
     return True, "approved"
+
+
+# ------------------------------------------------------------------- v2 quality control (scorecard)
+SC_K = 30.0          # shrinkage strength (in trades) of every cell toward its parent cell
+
+
+class Scorecard:
+    """Measured history of a setup: its strategy/direction, the market regime and the coin itself.
+    Cells hold [filled trades, sum of net R, wins]. Each level is shrunk toward its parent (empirical Bayes,
+    k = 30 trades): all v2 trades -> strategy/direction -> + regime -> + coin. A coin with 3 trades therefore
+    moves the estimate only a little; the estimate is the expected net R per FILLED trade."""
+
+    def __init__(self, cells: dict[str, Any] | None = None):
+        self.cells: dict[str, list[float]] = {k: [float(x) for x in v] for k, v in (cells or {}).items()}
+
+    @staticmethod
+    def keys(strategy: str, d: int, regime: str, symbol: str) -> tuple[str, str, str, str]:
+        sd = f"{strategy}:{'LONG' if d > 0 else 'SHORT'}"
+        return "ALL", sd, f"{sd}|{regime}", f"{sd}|@{symbol}"
+
+    def add(self, strategy: str, d: int, regime: str, symbol: str, r: float) -> None:
+        for k in self.keys(strategy, d, regime, symbol):
+            c = self.cells.setdefault(k, [0.0, 0.0, 0.0])
+            c[0] += 1.0
+            c[1] += float(r)
+            c[2] += 1.0 if r > 0 else 0.0
+
+    @classmethod
+    def from_records(cls, recs: Iterable[dict[str, Any]], until: int | None = None) -> "Scorecard":
+        """Only trades that were filled AND closed before `until` (their outcome was known by then)."""
+        sc = cls()
+        for x in recs:
+            if not (x["filled"] and x["final_state"] == "CLOSED"):
+                continue
+            if until is not None and int(x["exit_t"] or 0) >= until:
+                continue
+            sc.add(x["strategy"], int(x["dir"]), x["regime"], x["symbol"], float(x["r"]))
+        return sc
+
+    def cell(self, k: str) -> tuple[float, float, float]:
+        c = self.cells.get(k)
+        return (0.0, 0.0, 0.0) if c is None else (c[0], c[1], c[2])
+
+    def estimate(self, strategy: str, d: int, regime: str, symbol: str, k: float = SC_K) -> dict[str, Any]:
+        kg, ks, kr, ky = self.keys(strategy, d, regime, symbol)
+        n0, s0, _ = self.cell(kg)
+        mu0 = s0 / n0 if n0 else 0.0
+        out: dict[str, Any] = {}
+        prior = mu0
+        for nm, key in (("setup", ks), ("regime", kr), ("coin", ky)):
+            n, sm, w = self.cell(key)
+            prior = (sm + k * prior) / (n + k)
+            out[nm] = {"n": int(n), "avg_r": sm / n if n else None, "win": w / n if n else None}
+        out["ev"] = prior
+        return out
+
+
+_V2_SC: list[Scorecard] = []
+
+
+def v2_scorecard() -> Scorecard:
+    """The scorecard written by the last confluence research run (embedded below)."""
+    if not _V2_SC:
+        _V2_SC.append(Scorecard(V2_SCORECARD))
+    return _V2_SC[0]
+
+
+# >>> v2 evidence: written by `python stp5m.py confluence --write-approvals`; do not edit by hand
+V2_PERIOD = ''
+V2_NOTE = 'confluence engines not tested yet'
+V2_APPROVED: dict[str, dict[str, Any]] = {}
+V2_EVIDENCE: dict[str, dict[str, Any]] = {}
+V2_SCORECARD: dict[str, list[float]] = {}
+# <<< v2 evidence
 
 
 # =================================================================================================
@@ -3196,9 +3980,11 @@ def reduce_book_depth(blob: bytes) -> np.ndarray:
     for t in sorted(snaps):
         s = snaps[t]
         b02, a02, b1, a1 = s.get(-0.2), s.get(0.2), s.get(-1.0), s.get(1.0)
-        if None in (b02, a02, b1, a1) or b02 + a02 <= 0 or b1 + a1 <= 0:
+        if None in (b1, a1) or b1 + a1 <= 0:
             continue
-        rows.append((t, (b02 - a02) / (b02 + a02), (b1 - a1) / (b1 + a1)))
+        # files before ~2026 have no ±0.2 % level (only ±1..±5 %): that imbalance stays NaN, never estimated
+        i02 = (b02 - a02) / (b02 + a02) if None not in (b02, a02) and b02 + a02 > 0 else math.nan
+        rows.append((t, i02, (b1 - a1) / (b1 + a1)))
     return np.array(rows, dtype=np.float64).reshape(-1, 3)
 
 
@@ -3350,7 +4136,8 @@ def run_symbol(job: SymbolJob) -> dict[str, Any]:
     fmap = dict(zip(ext.funding[0].tolist(), ext.funding[1].tolist())) if ext.funding is not None else {}
     recs: list[dict[str, Any]] = []
     rejects: dict[str, dict[str, int]] = {}
-    for name, det in DETECTORS.items():
+    names = S.research.strategies or list(DETECTORS)
+    for name, det in ((n, DETECTORS[n]) for n in names):
         rj = rejects.setdefault(name, defaultdict(int))
         for st in det.detect(F, idxs):
             plan, why = planner.plan(F, st)
@@ -3368,7 +4155,9 @@ def run_symbol(job: SymbolJob) -> dict[str, Any]:
                 "published": o.published, "publish_t": o.publish_t, "filled": o.filled, "fill_t": o.fill_t,
                 "final_state": o.final_state, "reason": o.reason, "exit_t": o.exit_t, "r": round(o.r, 5),
                 "tp_hits": o.tp_hits, "fees_r": round(o.fees_r, 5), "funding_r": round(o.funding_r, 5),
-                "mfe_r": round(o.mfe_r, 3), "mae_r": round(o.mae_r, 3)})
+                "mfe_r": round(o.mfe_r, 3), "mae_r": round(o.mae_r, 3),
+                **({"v2": {k: st.meta[k] for k in ("n_of", "pool_w", "touches", "pattern", "room") if k in st.meta},
+                    "tp1_fixed": str(plan.targets[0][1]).startswith("kısmi kâr")} if getattr(det, "v2", False) else {})})
     q = {"oi": bool(F.has_oi), "depth": bool(F.has_depth), "funding": ext.funding is not None,
          "gaps_1m": m1.gaps(), "bars_1m": len(m1)}
     return {"symbol": job.symbol, "records": recs, "rejects": {k: dict(v) for k, v in rejects.items()},
@@ -3934,6 +4723,367 @@ def cmd_research(args: argparse.Namespace) -> int:
         h = v["holdout"]
         tail = "" if h is None else f"n={h['filled']} avgR={fnum(h['avg_r'], 3)}"
         say(f"{k:34s} {'APPROVED' if v['approved'] else 'rejected':9s} {tail}")
+    return 0
+
+
+# =================================================================================================
+# Confluence (v2) research: pre-registered walk-forward selection on dev, frozen test on the holdout
+# =================================================================================================
+# reports/confluence_research/preregistration.md fixes all of this before the first full run:
+#   * per engine/direction, the score threshold and the scorecard EV threshold are chosen on the DEV
+#     walk-forward (each month scored with a scorecard built only from trades closed before that month):
+#     the pair with the highest total net R among those with >= 60 fills and a positive mean;
+#   * the HOLDOUT is scored with the scorecard of the whole dev period and tested once with that pair;
+#   * approval needs >= 100 holdout fills, mean > 0, day-clustered 95 % CI lower bound > 0, both holdout
+#     halves > 0.
+
+V2_SCORE_GRID = [0.0, 50.0, 55.0, 60.0, 65.0, 70.0]
+V2_EV_GRID: list[float | None] = [None, -0.10, -0.05, 0.0, 0.05]
+V2_MIN_DEV_N = 60
+V2_MIN_HOLD_N = 100
+
+
+def _next_month(t: int) -> int:
+    y, mo = map(int, utc(t, "%Y %m").split())
+    return parse_day(f"{y + (mo == 12)}-{1 if mo == 12 else mo + 1:02d}-01")
+
+
+def _sd_key(x: dict[str, Any]) -> str:
+    return f"{x['strategy']}:{'LONG' if x['dir'] > 0 else 'SHORT'}"
+
+
+def v2_pass(x: dict[str, Any], thr: float, ev_min: float | None) -> bool:
+    return x["score"] >= thr and (ev_min is None or x["ev"] >= ev_min)
+
+
+def v2_ev_walk_forward(recs: list[dict[str, Any]], start: int, wf_start: int, end: int) -> list[dict[str, Any]]:
+    """Records of [wf_start, end), each annotated with the EV the scorecard gave it at the start of its month,
+    the scorecard being built only from trades (t >= start) that had CLOSED before that month."""
+    base = [x for x in recs if x["t"] >= start]
+    out: list[dict[str, Any]] = []
+    m = wf_start
+    while m < end:
+        nxt = min(end, _next_month(m))
+        sc = Scorecard.from_records(base, until=m)
+        for x in base:
+            if m <= x["t"] < nxt:
+                y = dict(x)
+                y["ev"] = sc.estimate(x["strategy"], x["dir"], x["regime"], x["symbol"])["ev"]
+                out.append(y)
+        m = nxt
+    return out
+
+
+def v2_select(wf_recs: list[dict[str, Any]], days: float) -> dict[str, Any]:
+    grid = []
+    best = None
+    for thr in V2_SCORE_GRID:
+        for evm in V2_EV_GRID:
+            m = metrics(replay([x for x in wf_recs if v2_pass(x, thr, evm)]), days)
+            grid.append({"min_score": thr, "ev_min": evm, "signals_per_day": m["signals_per_day"],
+                         "filled": m["filled"], "win_rate": m["win_rate"], "avg_r": m["avg_r"], "net_r": m["net_r"]})
+            if m["filled"] >= V2_MIN_DEV_N and m["avg_r"] is not None and m["avg_r"] > 0 \
+                    and (best is None or m["net_r"] > best["dev"]["net_r"]):
+                best = {"min_score": thr, "ev_min": evm, "dev": m}
+    if best is None:
+        return {"eligible": False, "grid": grid,
+                "why": f"no score / EV threshold with >= {V2_MIN_DEV_N} walk-forward fills and a positive mean R"}
+    return {"eligible": True, "grid": grid, **best}
+
+
+def analyze_v2(dev_recs: list[dict[str, Any]], hold_recs: list[dict[str, Any]], S: Settings, dev_start: int,
+               dev_end: int, wf_start: int, hold_start: int, hold_end: int) -> dict[str, Any]:
+    E = S.engine
+    E_free = dataclasses.replace(E, max_active=10 ** 6, max_per_direction=10 ** 6)
+    dev_days, wf_days, hold_days = (dev_end - dev_start) / DAY, (dev_end - wf_start) / DAY, (hold_end - hold_start) / DAY
+    hold_mid = hold_start + int((hold_end - hold_start) // DAY // 2) * DAY
+    wf = v2_ev_walk_forward(dev_recs, dev_start, wf_start, dev_end)
+    sc_dev = Scorecard.from_records([x for x in dev_recs if dev_start <= x["t"] < dev_end], until=dev_end)
+    hold = []
+    for x in hold_recs:
+        if hold_start <= x["t"] < hold_end:
+            y = dict(x)
+            y["ev"] = sc_dev.estimate(x["strategy"], x["dir"], x["regime"], x["symbol"])["ev"]
+            hold.append(y)
+    out: dict[str, Any] = {"period": {"dev_start": utc(dev_start, "%Y-%m-%d"), "dev_end": utc(dev_end, "%Y-%m-%d"),
+                                      "wf_start": utc(wf_start, "%Y-%m-%d"), "hold_start": utc(hold_start, "%Y-%m-%d"),
+                                      "hold_mid": utc(hold_mid, "%Y-%m-%d"), "hold_end": utc(hold_end, "%Y-%m-%d")},
+                           "strategies": {}}
+    for name in V2_NAMES:
+        for d in (1, -1):
+            key = f"{name}:{'LONG' if d > 0 else 'SHORT'}"
+            dv = [x for x in dev_recs if x["strategy"] == name and x["dir"] == d]
+            wv = [x for x in wf if x["strategy"] == name and x["dir"] == d]
+            hv = [x for x in hold if x["strategy"] == name and x["dir"] == d]
+            by_reg = {}
+            for reg in REGIMES.values():
+                rd = metrics(replay([x for x in dv if x["regime"] == reg], 0.0, None, dev_start, dev_end), dev_days)
+                rh = metrics(replay([x for x in hv if x["regime"] == reg], 0.0, None, hold_start, hold_end), hold_days)
+                by_reg[reg] = {"dev_n": rd["filled"], "dev_avg_r": rd["avg_r"], "hold_n": rh["filled"], "hold_avg_r": rh["avg_r"]}
+            sel = v2_select(wv, wf_days)
+            res: dict[str, Any] = {
+                "setups_dev": len(dv), "setups_hold": len(hv), "by_regime": by_reg, "selection": sel,
+                "dev_all": metrics(replay(dv, 0.0, None, dev_start, dev_end), dev_days),
+                "wf_all": metrics(replay(wv), wf_days),
+                "holdout_all": metrics(replay(hv, 0.0, None, hold_start, hold_end), hold_days),
+                "tp1_fixed_share": (sum(1 for x in hv if x.get("tp1_fixed")) / len(hv)) if hv else None}
+            if sel["eligible"]:
+                keep = [x for x in hv if v2_pass(x, sel["min_score"], sel["ev_min"])]
+                h = metrics(replay(keep, 0.0, None, hold_start, hold_end), hold_days)
+                halves = (metrics(replay(keep, 0.0, None, hold_start, hold_mid), (hold_mid - hold_start) / DAY),
+                          metrics(replay(keep, 0.0, None, hold_mid, hold_end), (hold_end - hold_mid) / DAY))
+                fails = []
+                if h["filled"] < V2_MIN_HOLD_N:
+                    fails.append(f"only {h['filled']} holdout fills (< {V2_MIN_HOLD_N})")
+                if not (h["avg_r"] is not None and h["avg_r"] > 0):
+                    fails.append(f"holdout mean {fnum(h['avg_r'], 3)}R <= 0")
+                if not (h["ci95"] and h["ci95"][0] > 0):
+                    fails.append("95% CI includes zero" if h["ci95"] else "no CI (too few trades)")
+                for nm, hh in zip(("first", "second"), halves):
+                    if not (hh["avg_r"] is not None and hh["avg_r"] > 0):
+                        fails.append(f"{nm} half {fnum(hh['avg_r'], 3)}R")
+                res.update(holdout=h, halves=halves, approved=not fails, fails=fails)
+            else:
+                res.update(holdout=None, halves=None, approved=False, fails=[sel["why"]])
+            out["strategies"][key] = res
+
+    def allow(pool: dict[str, Any]) -> Callable[[dict[str, Any]], bool]:
+        def f(x: dict[str, Any]) -> bool:
+            v = pool.get(_sd_key(x))
+            return bool(v) and v2_pass(x, v["selection"]["min_score"], v["selection"]["ev_min"])
+        return f
+    approved = {k: v for k, v in out["strategies"].items() if v["approved"]}
+    selected = {k: v for k, v in out["strategies"].items() if v["selection"]["eligible"]}
+    out["portfolio"] = {}
+    for nm, fn in (("approved", allow(approved)), ("selected", allow(selected)), ("unfiltered", lambda x: True)):
+        out["portfolio"][nm] = metrics(portfolio_replay(hold, E, hold_start, hold_end, fn), hold_days)
+        out["portfolio"][nm + "_uncapped"] = metrics(portfolio_replay(hold, E_free, hold_start, hold_end, fn), hold_days)
+    # information only (no decision uses it): one common filter for all engines -> signals/day vs. result
+    out["tradeoff"] = {"dev_wf": [], "holdout": []}
+    for thr in V2_SCORE_GRID:
+        for evm in V2_EV_GRID:
+            fn = (lambda t, e: lambda x: v2_pass(x, t, e))(thr, evm)
+            for nm, recs, a, b, days in (("dev_wf", wf, wf_start, dev_end, wf_days),
+                                         ("holdout", hold, hold_start, hold_end, hold_days)):
+                m = metrics(portfolio_replay(recs, E_free, a, b, fn), days)
+                out["tradeoff"][nm].append({"min_score": thr, "ev_min": evm, "signals_per_day": m["signals_per_day"],
+                                            "fill_rate": m["fill_rate"], "filled": m["filled"], "win_rate": m["win_rate"],
+                                            "tp1": m["tp1"], "avg_r": m["avg_r"], "ci95": m["ci95"], "net_r": m["net_r"]})
+    # coins: the scorecard's coin cells with enough trades (dev), best and worst
+    coins = []
+    for k, (n, sm, w) in sc_dev.cells.items():
+        if "|@" in k and n >= 20:
+            sd, sym = k.split("|@")
+            coins.append({"key": sd, "symbol": sym, "n": int(n), "avg_r": sm / n, "win": w / n})
+    coins.sort(key=lambda c: c["avg_r"])
+    out["coins"] = {"worst": coins[:10], "best": coins[-10:][::-1], "n_cells": len(coins)}
+    # the scorecard the live engine starts from: every closed dev + holdout trade
+    out["scorecard"] = {k: [int(v[0]), round(v[1], 4), int(v[2])] for k, v in
+                        Scorecard.from_records([x for x in dev_recs if dev_start <= x["t"] < dev_end] + hold).cells.items()}
+    out["n_setups"] = {"dev": len(dev_recs), "holdout": len(hold_recs)}
+    return out
+
+
+def write_report_v2(res: dict[str, Any], path: Path, S: Settings, quality: dict[str, Any]) -> None:
+    P = res["period"]
+    L: list[str] = []
+    a = L.append
+    a("# Konfluens motorları (v2) araştırma raporu\n")
+    a("Motorlar: **A** `lq_sweep_mss` (15m/1h/gün/hafta likidite havuzu süpürme + reclaim + 5m mikro BOS), "
+      "**B** `tr_break_retest` (15m trend + 5m taban kırılımı + retest, hacim / taker / OI teyidi, sahte kırılım "
+      "kontrolleri), **C** `h15_prz` (15m Bat / AB=CD PRZ + 5m mikro BOS). Kurallar ön-kayıtta "
+      "(`preregistration.md`) sonuçlardan önce sabitlendi.\n")
+    a(f"- Geliştirme (dev): **{P['dev_start']} → {P['dev_end']}**; walk-forward test ayları {P['wf_start']} → {P['dev_end']}")
+    a(f"- Saklı (holdout, 5m'de daha önce hiç kullanılmadı): **{P['hold_start']} → {P['hold_end']}**; yarılar "
+      f"{P['hold_start']}→{P['hold_mid']} ve {P['hold_mid']}→{P['hold_end']}")
+    a(f"- Evren: her gün önceki günün hacmine göre ilk {S.research.top_n} kripto USDT-M perpetual. Maliyetler: maker "
+      f"{S.costs.maker_fee * 1e4:.1f} bps, taker {S.costs.taker_fee * 1e4:.1f} bps, stop kayması {S.costs.stop_slippage_bps:.0f} bps, "
+      f"spread {S.costs.backtest_spread_bps:.0f} bps (arşivde spread yok: VARSAYIM), funding gerçek. Sonuçlar net R "
+      "(tam stop = −1R).")
+    a(f"- Kurulum sayısı: dev {res['n_setups']['dev']:,}, saklı {res['n_setups']['holdout']:,}.\n")
+    a("## Karar (saklı dönem, dev'de seçilen skor + EV eşiğiyle)\n")
+    a("| Motor:yön | Min skor | Min EV | Dev WF dolum / ort. R | Saklı dolum | Kazanma | TP1 | Ort. R | %95 GA | 1. yarı | 2. yarı | Karar |")
+    a("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for k, v in res["strategies"].items():
+        sel, h = v["selection"], v["holdout"]
+        if h is None:
+            a(f"| {k} | – | – | – | – | – | – | – | – | – | – | ✗ {sel['why']} |")
+            continue
+        hv = v["halves"]
+        ev = "yok" if sel["ev_min"] is None else f"{sel['ev_min']:+.2f}"
+        verdict = "✓ ONAYLANDI" if v["approved"] else "✗ " + "; ".join(v["fails"])
+        a(f"| {k} | {sel['min_score']:.0f} | {ev} | {sel['dev']['filled']} / {fnum(sel['dev']['avg_r'], 3)} | {h['filled']} | "
+          f"{_pct(h['win_rate'])} | {_pct(h['tp1'])} | {fnum(h['avg_r'], 3)} | {_ci(h['ci95'])} | {fnum(hv[0]['avg_r'], 3)} | "
+          f"{fnum(hv[1]['avg_r'], 3)} | {verdict} |")
+    appr = [k for k, v in res["strategies"].items() if v["approved"]]
+    a("")
+    a(f"**Onaylanan motor/yön: {', '.join(appr)}.**\n" if appr else
+      "**Hiçbir motor/yön ön-kayıtlı kabul kuralını geçemedi.** Canlı motor bunları Telegram'a işlem sinyali olarak "
+      "göndermez (gölge kayıt olarak izler); `telegram.send_unapproved: true` ile uyarı etiketiyle gönderilebilir.\n")
+    a("## Filtresiz sonuçlar (her kurulum, filtre yok)\n")
+    a("| Motor:yön | Dev dolum | Dev kazanma | Dev ort. R | Saklı sinyal/gün | Saklı dolum oranı | Saklı dolum | Saklı kazanma | Saklı TP1 | Saklı ort. R | Saklı %95 GA | Sabit TP1 payı |")
+    a("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for k, v in res["strategies"].items():
+        d, h = v["dev_all"], v["holdout_all"]
+        a(f"| {k} | {d['filled']} | {_pct(d['win_rate'])} | {fnum(d['avg_r'], 3)} | {h['signals_per_day']:.2f} | "
+          f"{_pct(h['fill_rate'])} | {h['filled']} | {_pct(h['win_rate'])} | {_pct(h['tp1'])} | {fnum(h['avg_r'], 3)} | "
+          f"{_ci(h['ci95'])} | {_pct(v['tp1_fixed_share'])} |")
+    a("\n## Rejime göre (filtresiz; dolum / ort. R)\n")
+    regs = list(REGIMES.values())
+    a("| Motor:yön | " + " | ".join(f"{r} dev | {r} saklı" for r in regs) + " |")
+    a("|---|" + "---|" * (2 * len(regs)))
+    for k, v in res["strategies"].items():
+        cells = []
+        for r in regs:
+            b = v["by_regime"][r]
+            cells += [f"{b['dev_n']} / {fnum(b['dev_avg_r'], 2)}", f"{b['hold_n']} / {fnum(b['hold_avg_r'], 2)}"]
+        a(f"| {k} | " + " | ".join(cells) + " |")
+    E = S.engine
+    a("\n## Birleşik sistem (saklı dönem, canlı portföy kurallarıyla)\n")
+    a(f"Canlı kurallar: sembol başına tek sinyal, stop sonrası {E.cooldown_after_stop_min} dk bekleme, aynı anda en fazla "
+      f"{E.max_active} aktif sinyal ve yön başına {E.max_per_direction}. 'Limitsiz' satırlar bu iki sınırı kaldırır.\n")
+    a("| Küme | Sinyal/gün | Dolum oranı | Dolum | Kazanma | TP1 | Ort. R | %95 GA | Toplam R | Maks. DD (R) |")
+    a("|---|---|---|---|---|---|---|---|---|---|")
+    names = {"approved": "Onaylananlar", "selected": "Dev'de seçilen filtreler (onaysızlar dahil)", "unfiltered": "Filtresiz"}
+    for nm, lab in names.items():
+        for suf, extra in (("", ""), ("_uncapped", " · limitsiz")):
+            m = res["portfolio"][nm + suf]
+            a(f"| {lab}{extra} | {m['signals_per_day']:.1f} | {_pct(m['fill_rate'])} | {m['filled']} | {_pct(m['win_rate'])} | "
+              f"{_pct(m['tp1'])} | {fnum(m['avg_r'], 3)} | {_ci(m['ci95'])} | {m['net_r']:+.1f} | {m['max_dd_r']:.1f} |")
+    a("\n## Sinyal sayısı ↔ sonuç dengesi (bilgi amaçlı; hiçbir karar bu tablodan verilmedi)\n")
+    a("Bütün motorlara aynı filtre uygulanır, portföy sınırı yok. 'EV' = puan kartının tahmini (dolan işlem başına net R).\n")
+    a("| Min skor | Min EV | Dev WF sinyal/gün | Dev WF ort. R | Saklı sinyal/gün | Saklı dolum | Saklı kazanma | Saklı TP1 | Saklı ort. R | Saklı %95 GA | Saklı toplam R |")
+    a("|---|---|---|---|---|---|---|---|---|---|---|")
+    for dv, hv in zip(res["tradeoff"]["dev_wf"], res["tradeoff"]["holdout"]):
+        ev = "yok" if hv["ev_min"] is None else f"{hv['ev_min']:+.2f}"
+        a(f"| {hv['min_score']:.0f} | {ev} | {dv['signals_per_day']:.1f} | {fnum(dv['avg_r'], 3)} | {hv['signals_per_day']:.1f} | "
+          f"{hv['filled']} | {_pct(hv['win_rate'])} | {_pct(hv['tp1'])} | {fnum(hv['avg_r'], 3)} | {_ci(hv['ci95'])} | "
+          f"{hv['net_r']:+.1f} |")
+    a("\n## Coin bazında (dev, ≥ 20 dolum; puan kartının coin hücreleri)\n")
+    for lab, lst in (("En iyi", res["coins"]["best"]), ("En kötü", res["coins"]["worst"])):
+        a(f"**{lab}:** " + ("; ".join(f"{c['symbol']} {c['key']} n={c['n']} {c['avg_r']:+.2f}R" for c in lst) or "–"))
+        a("")
+    a(f"Toplam {res['coins']['n_cells']} coin hücresi ≥ 20 dolumlu. Küçük örnekte coin sonucu gürültülüdür; bu yüzden "
+      "puan kartı coin sonucunu rejim ve kurulum ortalamasına doğru büzer (k = 30 işlem).\n")
+    a("## Veri kalitesi\n")
+    for nm, q in quality.items():
+        a(f"- {nm}: {q['jobs']} iş; OI olan {q['with_oi']}, bookDepth olan {q['with_depth']}, funding olan {q['with_funding']}; "
+          f"1m bar {q['bars_1m']:,}, eksik 1m bar {q['gaps_1m']:,} (doldurulmadı; eksik barlı üst barlarda sinyal yok).")
+    a("- Order book teyidi arşivde ±%1 kümülatif derinlik dengesizliğidir (bookDepth, 30–60 sn). 2025 dosyalarında ±%0.2 "
+      "seviyesi yok; v2 motorları bu yüzden her iki dönemde de ±%1'i kullanır. Gerçek L2 / spread geçmişi arşivde yok.")
+    a("- Likidasyon akışı arşivde yok: 'OI düştü' teyidi pozisyon kapanmasını ölçer, likidasyonu tahmin etmez.\n")
+    path.write_text("\n".join(L) + "\n", encoding="utf-8")
+
+
+def write_v2_approvals(res: dict[str, Any], py_path: Path) -> int:
+    """Rewrite the v2 evidence block of this file (approvals, holdout evidence, scorecard)."""
+    import pprint
+    P = res["period"]
+    approved: dict[str, dict[str, Any]] = {}
+    evidence: dict[str, dict[str, Any]] = {}
+    for k, v in res["strategies"].items():
+        h = v["holdout"] or v["holdout_all"]
+        ev = {"n": h["filled"], "win": None if h["win_rate"] is None else round(h["win_rate"], 4),
+              "avg_r": None if h["avg_r"] is None else round(h["avg_r"], 4),
+              "ci": None if not h["ci95"] else [round(h["ci95"][0], 4), round(h["ci95"][1], 4)],
+              "filtered": v["holdout"] is not None, "approved": v["approved"], "fails": v["fails"]}
+        evidence[k] = ev
+        if v["approved"]:
+            sel, hv = v["selection"], v["halves"]
+            approved[k] = {"min_score": sel["min_score"], "ev_min": sel["ev_min"], "n": ev["n"], "win": ev["win"],
+                           "avg_r": ev["avg_r"], "ci": ev["ci"], "halves": [round(hv[0]["avg_r"], 4), round(hv[1]["avg_r"], 4)],
+                           "dev_wf_avg_r": round(sel["dev"]["avg_r"], 4)}
+    note = (f"pre-registered dev {P['dev_start']}..{P['dev_end']} (walk-forward from {P['wf_start']}) / holdout "
+            f"{P['hold_start']}..{P['hold_end']}; {len(approved)} engine/direction pair(s) passed")
+    block = ("# >>> v2 evidence: written by `python stp5m.py confluence --write-approvals`; do not edit by hand\n"
+             f"V2_PERIOD = {P['hold_start'] + ' .. ' + P['hold_end']!r}\n"
+             f"V2_NOTE = {note!r}\n"
+             f"V2_APPROVED: dict[str, dict[str, Any]] = {pprint.pformat(approved, width=110, sort_dicts=True)}\n"
+             f"V2_EVIDENCE: dict[str, dict[str, Any]] = {pprint.pformat(evidence, width=110, sort_dicts=True)}\n"
+             f"V2_SCORECARD: dict[str, list[float]] = {pprint.pformat(res['scorecard'], width=110, sort_dicts=True)}\n"
+             "# <<< v2 evidence")
+    src = py_path.read_text(encoding="utf-8")
+    a = src.index("\n# >>> v2 evidence:") + 1                  # markers at the start of a line (the block itself)
+    b = src.index("\n# <<< v2 evidence\n", a) + len("\n# <<< v2 evidence")
+    py_path.write_text(src[:a] + block + src[b:], encoding="utf-8")
+    return len(approved)
+
+
+def cmd_confluence(args: argparse.Namespace) -> int:
+    S = settings_from_args(args)
+    setup_logging(S.engine.log_level, None)
+    S.research.strategies = list(V2_NAMES)
+    rs = S.research
+    dev_start, dev_end = parse_day(args.dev_start), parse_day(args.dev_end) + DAY      # --*-end are inclusive
+    hold_start, hold_end = parse_day(args.hold_start), parse_day(args.hold_end) + DAY
+    wf_start = parse_day(args.wf_start)
+    if not (dev_start < wf_start < dev_end and hold_start < hold_end):
+        print("dates must satisfy dev-start < wf-start < dev-end and hold-start < hold-end")
+        return 2
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    store = ArchiveStore(args.cache or rs.cache_dir, rs.archive_url)
+    workers = args.workers or rs.workers or max(1, os.cpu_count() or 1)
+
+    def say(msg: str) -> None:
+        print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
+    windows = [("dev", dev_start, dev_end)] + ([] if args.smoke else [("holdout", hold_start, hold_end)])
+    results: dict[str, list[dict[str, Any]]] = {}
+    for nm, a, b in windows:
+        sub = out_dir / nm
+        u = research_universe(store, S, a, b, sub, say)
+        jobs = make_jobs(u, S, str(store.root), rs.use_book_depth and not args.no_depth)
+        if args.smoke:
+            jobs = jobs[:args.smoke]
+            sub = out_dir / "smoke"
+        say(f"{nm}: {len(jobs)} jobs over {len({j.symbol for j in jobs})} symbols")
+        if not args.no_download:
+            prefetch(store, jobs, S, say)
+        store.klines(S.universe.context_symbol, "1m", a - rs.warmup_days * DAY, b + DAY)
+        results[nm] = run_phase1(jobs, workers, sub / "records.jsonl.gz", say)
+    if args.smoke:
+        recs = [r for res in results["dev"] for r in res["records"]]
+        say(f"smoke run: {len(recs)} setups (dev only, no analysis)")
+        for name in V2_NAMES:
+            for d in (1, -1):
+                xs = [x for x in recs if x["strategy"] == name and x["dir"] == d]
+                say(f"  {name}:{'LONG' if d > 0 else 'SHORT'} setups={len(xs)} "
+                    f"published={sum(x['published'] for x in xs)} filled={sum(x['filled'] for x in xs)}")
+        rej: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+        for res in results["dev"]:
+            for det, cnt in (res.get("rejects") or {}).items():
+                for why, n in cnt.items():
+                    rej[det][why] += n
+        say("  planner: " + json.dumps({k: dict(v) for k, v in rej.items()}))
+        say("  seconds per job: " + ", ".join(str(res.get("seconds")) for res in results["dev"]))
+        return 0
+    say("analysing")
+    dev_recs = [r for res in results["dev"] for r in res["records"]]
+    hold_recs = [r for res in results["holdout"] for r in res["records"]]
+    res = analyze_v2(dev_recs, hold_recs, S, dev_start, dev_end, wf_start, hold_start, hold_end)
+    quality = {}
+    for nm in results:
+        q = {"jobs": len(results[nm]), "with_oi": 0, "with_depth": 0, "with_funding": 0, "gaps_1m": 0, "bars_1m": 0}
+        for r in results[nm]:
+            qq = r.get("quality") or {}
+            q["with_oi"] += bool(qq.get("oi"))
+            q["with_depth"] += bool(qq.get("depth"))
+            q["with_funding"] += bool(qq.get("funding"))
+            q["gaps_1m"] += int(qq.get("gaps_1m") or 0)
+            q["bars_1m"] += int(qq.get("bars_1m") or 0)
+        quality[nm] = q
+    res["quality"] = quality
+    res["settings"] = job_settings(S)
+    res["generated"] = utc(now_ms(), "%Y-%m-%d %H:%M UTC")
+    (out_dir / "results.json").write_text(json.dumps(_jsonable(res), indent=1))
+    write_report_v2(res, out_dir / "report.md", S, quality)
+    say(f"report: {out_dir / 'report.md'}")
+    if args.write_approvals:
+        n = write_v2_approvals(res, Path(__file__).resolve())
+        say(f"v2 evidence written into {Path(__file__).name}: {n} engine/direction pair(s) approved")
+    for k, v in res["strategies"].items():
+        h = v["holdout"] or v["holdout_all"]
+        say(f"{k:26s} {'APPROVED' if v['approved'] else 'rejected':9s} holdout n={h['filled']} avgR={fnum(h['avg_r'], 3)}")
     return 0
 
 
@@ -4745,6 +5895,15 @@ def pfmt(x: float, tick: float) -> str:
 
 def evidence_line(strategy: str, d: int) -> str:
     key = f"{strategy}:{'LONG' if d > 0 else 'SHORT'}"
+    if strategy in V2_NAMES:
+        ev = V2_EVIDENCE.get(key)
+        if not ev or not ev.get("n"):
+            return "Saklı dönem testi: bu motor/yön için ölçülmüş kayıt yok (KANITSIZ)"
+        ci = ev.get("ci")
+        ci_txt = f" [%95 GA {ci[0]:+.2f}, {ci[1]:+.2f}]" if ci else ""
+        win = f" · kazanma %{ev['win'] * 100:.0f}" if ev.get("win") is not None else ""
+        return (f"Saklı dönem testi ({V2_PERIOD or '–'}, ücretler dahil): {ev['n']} işlem{win} · "
+                f"ort. {ev['avg_r']:+.2f}R{ci_txt} → {'ONAYLI' if ev.get('approved') else 'ONAYSIZ'}")
     ev = STRATEGY_EVIDENCE.get(key)
     if not ev or not ev.get("n"):
         return "Geçmiş test: bu strateji/yön için ölçülmüş kayıt yok (KANITSIZ)"
@@ -4792,6 +5951,8 @@ def format_signal(s: Signal, live: dict[str, Any] | None = None) -> str:
                      f"<code>{pfmt(w['price'], tick)}</code> ({w['x_median']:.0f}× medyan)")
         if live.get("spoof"):
             L.append(f"Defter: son 5 dk'da {live['spoof']} kez kaybolan duvar (spoofing şüphesi, skora girmez)")
+    if st.strategy in V2_NAMES:
+        L.extend(v2_message_lines(s, (live or {}).get("quality")))
     if p.missing:
         L.append(f"Eksik veri (tahminle doldurulmadı): {', '.join(p.missing)}")
     L.append("")
@@ -4799,6 +5960,29 @@ def format_signal(s: Signal, live: dict[str, Any] | None = None) -> str:
     L.append(f"Yayın: {tstr(s.publish_t)} · ID <code>{e(s.id)}</code>")
     L.append("<i>Bu bir işlem önerisi değil, analiz çıktısıdır. Sistem emir göndermez.</i>")
     return "\n".join(L)
+
+
+def v2_message_lines(s: Signal, quality: dict[str, Any] | None) -> list[str]:
+    """Confluence evidence and the quality-control (scorecard) lines of a v2 signal."""
+    st, e = s.plan.setup, html.escape
+    m = st.meta
+    L = ["", "<b>Konfluens</b>"]
+    for x in st.evidence:
+        L.append("• " + e(x))
+    of = m.get("of") or []
+    L.append(f"Order flow teyidi: {len(of)}/{m.get('of_max', 6)}" + (f" ({e(', '.join(of))})" if of else ""))
+    if quality:
+        def part(nm: str, lab: str) -> str:
+            c = quality.get(nm) or {}
+            if not c.get("n"):
+                return f"{lab}: kayıt yok"
+            return f"{lab}: {c['n']} işlem, %{(c['win'] or 0) * 100:.0f} kazanma, ort. {c['avg_r']:+.2f}R"
+        L.append("<b>Kalite kontrol</b> (geçmiş + ileri test, ücretler dahil, dolan işlem başına)")
+        L.append("• " + part("setup", "Bu kurulum"))
+        L.append("• " + part("regime", f"Bu rejimde ({REGIMES.get(s.plan.regime, 'RANGE')})"))
+        L.append("• " + part("coin", f"Bu coinde ({e(s.symbol)})"))
+        L.append(f"• Tahmini beklenti (küçük örnekler büzülerek): <b>{quality['ev']:+.2f}R</b>")
+    return L
 
 
 def format_update(s: Signal, ev: Event) -> str | None:
@@ -4970,6 +6154,7 @@ class LiveEngine:
         self.store = store or Storage(S.engine.db_path)
         self.planner = TradePlanner(S)
         self.machine = SignalMachine(S.engine.micro_confirm_max_1m, self.funding_rate)
+        self.scorecard = self.load_scorecard()
         self.syms: dict[str, SymState] = {}
         self.members: list[str] = []
         self.universe_info: dict[str, dict[str, float]] = {}
@@ -4992,6 +6177,19 @@ class LiveEngine:
                                  bs.proactive_reconnect_h * 3600, connect, bs.max_streams_per_conn)
 
     # ------------------------------------------------------------------ helpers
+    def load_scorecard(self) -> Scorecard:
+        """Research scorecard + every v2 shadow trade this engine has closed since (forward results)."""
+        sc = Scorecard(V2_SCORECARD)
+        n = 0
+        with contextlib.suppress(sqlite3.Error):
+            for x in self.store.closed_trades():
+                if x["shadow"] and x["strategy"] in V2_NAMES and x["r"] is not None:
+                    sc.add(x["strategy"], int(x["dir"]), x["regime"] or "RANGE", x["symbol"], float(x["r"]))
+                    n += 1
+        if n:
+            log.info("scorecard: %d forward (live shadow) v2 trades added to the research history", n)
+        return sc
+
     def spawn(self, coro: Any, name: str = "") -> asyncio.Task:
         t = asyncio.create_task(coro, name=name or None)
         self.tasks.add(t)
@@ -5221,7 +6419,7 @@ class LiveEngine:
                 self.stats["rejected_plan"] += 1
                 continue
             score_plan(F, plan, self.S.plan.max_cost_r)
-            ok, _ = approval_for(x.strategy, x.direction, plan.regime, plan.score)
+            ok, _ = approval_for(x.strategy, x.direction, plan.regime, plan.score, x.symbol, self.scorecard)
             cands.append((plan, ok))
         # shadow book: every strategy/direction alone, exactly like the research replay
         for plan, ok in cands:
@@ -5280,6 +6478,8 @@ class LiveEngine:
         if s.state is SState.CLOSED and s.close_reason.startswith("stop loss") and not s.shadow:
             self.cool[s.symbol] = int(s.exit_t or 0) + self.S.engine.cooldown_after_stop_min * MIN1
         if s.is_terminal:
+            if s.shadow and s.state is SState.CLOSED and s.fill_t and s.plan.setup.strategy in V2_NAMES:
+                self.scorecard.add(s.plan.setup.strategy, s.d, REGIMES.get(s.plan.regime, "RANGE"), s.symbol, s.r)
             self.active.pop(s.id, None)
             self.stats["closed_" + s.state.value.lower()] += 1
             if not s.shadow:
@@ -5295,6 +6495,9 @@ class LiveEngine:
             if st is not None:
                 live["walls"] = st.book.walls(now_ms=self.clock())
                 live["spoof"] = sum(1 for x in st.book.spoof_events if self.clock() - x["t"] <= 5 * MIN1)
+            if s.plan.setup.strategy in V2_NAMES:
+                live["quality"] = self.scorecard.estimate(s.plan.setup.strategy, s.d, REGIMES.get(s.plan.regime, "RANGE"),
+                                                          s.symbol)
             text = format_signal(s, live)
             self.stats["published"] += 1
             if not self.tg.configured:
@@ -5469,7 +6672,7 @@ class LiveEngine:
                 raise
             await self.restore()
             self.update_streams()
-            msg = startup_message(len(self.members), len(APPROVED), self.S.telegram.send_unapproved)
+            msg = startup_message(len(self.members), len(APPROVED) + len(V2_APPROVED), self.S.telegram.send_unapproved)
             log.info(msg)
             self.tg.admin(msg)
             jobs = [
@@ -5583,6 +6786,9 @@ def cmd_backtest(args: argparse.Namespace) -> int:
     def ok(x: dict[str, Any]) -> bool:
         if x["strategy"] not in wanted:
             return False
+        if x["strategy"] in V2_NAMES:
+            reg = next((k for k, v in REGIMES.items() if v == x["regime"]), 0)
+            return approval_for(x["strategy"], x["dir"], reg, x["score"], x["symbol"])[0]
         a = APPROVED.get(f"{x['strategy']}:{'LONG' if x['dir'] > 0 else 'SHORT'}")
         return bool(a) and x["regime"] in a["regimes"] and x["score"] >= float(a["min_score"])
     lines += ["\n## Portföy kurallarıyla birleşik\n",
@@ -5594,8 +6800,9 @@ def cmd_backtest(args: argparse.Namespace) -> int:
                      f"{fnum(m['avg_r'], 3)} | {_ci(m['ci95'])} | {m['net_r']:+.1f} | {m['max_dd_r']:.1f} |")
         print(f"portfolio {nm}: {m['signals_per_day']:.1f} signals/day, {m['filled']} fills, avg {fnum(m['avg_r'], 3)}R "
               f"CI {_ci(m['ci95'])}")
-    if not APPROVED:
-        lines.append("\nNot: APPROVED boş — ön-kayıtlı araştırmayı geçen strateji yok; canlı motor işlem sinyali göndermez.")
+    if not APPROVED and not V2_APPROVED:
+        lines.append("\nNot: APPROVED ve V2_APPROVED boş — ön-kayıtlı araştırmayı geçen strateji yok; canlı motor işlem "
+                     "sinyali göndermez.")
     path = out_dir / f"backtest-{args.start}-{args.end}.md"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     _say(f"report: {path}")
@@ -5607,7 +6814,7 @@ def cmd_live(args: argparse.Namespace) -> int:
     setup_logging(S.engine.log_level, S.engine.log_file)
     log.info("STP5M %s live · Telegram token %s (%s) · chat %s (%s) · approved strategy/direction pairs: %d · "
              "send_unapproved=%s", VERSION, mask(S.telegram.bot_token), credential_source("telegram", "bot_token") or "-",
-             mask(S.telegram.chat_id), credential_source("telegram", "chat_id") or "-", len(APPROVED),
+             mask(S.telegram.chat_id), credential_source("telegram", "chat_id") or "-", len(APPROVED) + len(V2_APPROVED),
              S.telegram.send_unapproved)
     ignored = ignored_secret_keys(secrets_path(args))
     if ignored:
@@ -5615,9 +6822,9 @@ def cmd_live(args: argparse.Namespace) -> int:
                  ", ".join(ignored))
     if not (S.telegram.bot_token and S.telegram.chat_id):
         log.warning("Telegram is not configured (run `python stp5m.py setup`): signals are only written to the log")
-    if not APPROVED and not S.telegram.send_unapproved:
-        log.warning("No strategy has passed the pre-registered test (APPROVED is empty): the engine tracks every setup "
-                    "as a shadow signal in SQLite and sends NO trade signal to Telegram.")
+    if not APPROVED and not V2_APPROVED and not S.telegram.send_unapproved:
+        log.warning("No strategy has passed the pre-registered test (APPROVED and V2_APPROVED are empty): the engine "
+                    "tracks every setup as a shadow signal in SQLite and sends NO trade signal to Telegram.")
     eng = LiveEngine(S)
     try:
         return asyncio.run(eng.run(args.seconds))
@@ -5899,6 +7106,19 @@ def build_parser() -> argparse.ArgumentParser:
         else:
             p.add_argument("--strategy", default="", help="comma separated detector names (default: all)")
             p.add_argument("--out", default=str(HERE / "reports" / "stp5m_backtest"))
+    p = sub.add_parser("confluence", help="pre-registered study of the v2 confluence engines (dev walk-forward + holdout)")
+    p.add_argument("--dev-start", default="2026-03-01")
+    p.add_argument("--dev-end", default="2026-11-30", help="inclusive")
+    p.add_argument("--wf-start", default="2026-06-01", help="first walk-forward test month of the dev period")
+    p.add_argument("--hold-start", default="2025-07-01")
+    p.add_argument("--hold-end", default="2025-12-31", help="inclusive")
+    p.add_argument("--cache", default=None, help="archive cache directory")
+    p.add_argument("--workers", type=int, default=0)
+    p.add_argument("--no-download", action="store_true")
+    p.add_argument("--no-depth", action="store_true")
+    p.add_argument("--smoke", type=int, default=0, help="run only the first N dev jobs and print counts (no analysis)")
+    p.add_argument("--out", default=str(HERE / "reports" / "confluence_research"))
+    p.add_argument("--write-approvals", action="store_true", help="write the result into the v2 evidence block of this file")
     p = sub.add_parser("report", help="live forward results stored in SQLite")
     p.add_argument("--db", default=None)
     p = sub.add_parser("setup", help="change the Telegram token / chat id (in secrets.json if it exists, else .env)")
@@ -5941,6 +7161,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_live(args)
     if args.cmd == "research":
         return cmd_research(args)
+    if args.cmd == "confluence":
+        return cmd_confluence(args)
     if args.cmd == "backtest":
         return cmd_backtest(args)
     if args.cmd == "report":
