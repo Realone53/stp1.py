@@ -13,14 +13,16 @@ analiz platformu.
 > yorumları için bkz. [Performans ölçüm raporu](#performans-ölçüm-raporu).
 
 > **Yeni: `stp5m.py`.** Sıfırdan yazılmış, bağımsız 5m motoru. Ön-kayıtlı geçmiş testte 30 strateji/yön
-> çiftinin hiçbiri onay kuralını geçemedi; bu yüzden varsayılan ayarla Telegram'a işlem sinyali göndermez,
-> yalnızca gölge kayıt tutar. Ayrıntı: [STP5M](#stp5m-stp5mpy-sıfırdan-yazılmış-5m-sinyal-motoru).
+> çiftinin hiçbiri onay kuralını geçemedi. Sonra eklenen v2 konfluens motorları (15m likidite süpürme + reclaim
+> + mikro BOS, 15m trend kırılım/retest + order flow, 15m Bat/AB=CD PRZ) da 2025-H2 saklı testinde 6 çiftin
+> hiçbirinde onay alamadı: filtresiz 10.8 sinyal/gün, ortalama −0.110R. Bu yüzden varsayılan ayarla Telegram'a
+> işlem sinyali göndermez, yalnızca gölge kayıt tutar. Ayrıntı: [STP5M](#stp5m-stp5mpy-sıfırdan-yazılmış-5m-sinyal-motoru).
 
 ---
 
 ## İçindekiler
 
-1. [STP5M: sıfırdan yazılmış 5m sinyal motoru (`stp5m.py`) ve ölçülen sonucu](#stp5m-stp5mpy-sıfırdan-yazılmış-5m-sinyal-motoru)
+1. [STP5M: sıfırdan yazılmış 5m sinyal motoru (`stp5m.py`), v2 konfluens motorları ve ölçülen sonuçları](#stp5m-stp5mpy-sıfırdan-yazılmış-5m-sinyal-motoru)
 2. [Mimari ve veri akışı](#mimari-ve-veri-akışı)
 3. [Veri kaynakları: gerçek / yaklaşık / tahmini / harici](#veri-kaynakları)
 4. [Modüller](#modüller)
@@ -43,7 +45,87 @@ analiz platformu.
 
 > **Emir yok.** Dosyada Binance'e emir gönderen, kaldıraç değiştiren veya hesap okuyan **hiçbir kod yoktur**. Testte bu kontrol edilir: `test_no_order_placing_code`. Yalnızca halka açık piyasa verisi kullanılır. API anahtarı gerekmez ve hiçbir isteğe eklenmez.
 
-### Ölçülmüş sonuç: hiçbir strateji onaylanmadı (önce bunu okuyun)
+### En güncel: v2 konfluens motorları (likidite süpürme, trend kırılım/retest, 15m PRZ) — ölçülmüş sonuç
+
+Bu bölüm, 15m bağlam + 5m tetik + order flow teyidi üzerine kurulan üç yeni motoru ve ölçülen sonuçlarını özetler. Kurallar ve kabul kuralı sonuçlar hesaplanmadan önce yazıldı ve commit edildi (`b30e309`): [`preregistration.md`](reports/confluence_research/preregistration.md). Tam rapor [`report.md`](reports/confluence_research/report.md), sayısal özet `results.json` dosyasındadır.
+
+**Motorlar** (`stp5m.py`, `V2_NAMES`)
+
+| Motor | Rol | Kural özeti |
+|---|---|---|
+| A `lq_sweep_mss` | ana | 15m/1h/gün/hafta likidite havuzu (ağırlık ≥ 1.5) 0.05–1.5 ATR süpürülür → en geç 2 barda reclaim → 9 bar içinde 5m mikro BOS. Long yalnızca 15m 24 saatlik aralığın alt yarısında, short üst yarısında. 6 order flow teyidinden en az 2'si gerekir. Limit giriş ters bacağın %50'sinde, stop süpürme ucunun ötesinde. |
+| B `tr_break_retest` | ana | 15m trend (yön + yapı + ER ≥ 0.2, 1h ters değil) → 24 barlık 5m taban → gövdeli, hacimli kırılım (taker delta ≥ %8). Sahte kırılım kontrolleri: fitil ≤ %35, BTC ters yönde ivmelenmiyor, OI düşmüyor, 1 ATR15 içinde karşı havuz yok. Limit giriş kırılan kenarın retestinde. |
+| C `h15_prz` | yardımcı | 15m Bat / AB=CD PRZ (genişlik ≤ 2.5 ATR15) → fiyat PRZ'ye gelir → 12 bar içinde 5m mikro BOS ve en az 1 order flow teyidi. Limit PRZ içinde, stop D'nin ötesinde. |
+
+**Destek katmanları**
+- **Likidite haritası:** eşit tepe/dipler, önceki swingler, PDH/PDL, Asya seansı ve önceki hafta seviyeleri; havuzlar kümelenip ağırlıklandırılır.
+- **Order flow teyidi:** hacim z-skoru, emilim, CVD uyumsuzluğu, BOS barı taker delta, OI düşüşü, ±%1 derinlik dengesizliği. Verisi olmayan teyit hiçbir zaman "var" sayılmaz.
+- **Hedefler:** yalnızca motorun kendi likidite ve formasyon hedefleri kullanılır. İlk likidite 2R'den uzaksa 1.2R net sabit kısmi TP1 eklenir.
+- **Kalite kontrol:** puan kartı (empirical Bayes, k = 30). Kurulum → rejim → coin hiyerarşisinde dolan işlem başına net R'yi tahmin eder.
+
+**Saklı dönem kararı** (2025-07-01 → 2026-01-01; bu dönem 5m'de hiç kullanılmamıştı)
+
+| Motor:yön | Dev'de seçilen eşik | Saklı dolum | Kazanma | Ort. R | %95 GA | Karar |
+|---|---|---|---|---|---|---|
+| lq_sweep_mss:LONG | skor 0, EV ≥ 0 | 75 | %39 | −0.174 | [−0.441, +0.116] | ✗ < 100 dolum, ortalama ≤ 0, iki yarı da negatif |
+| lq_sweep_mss:SHORT | skor 0, EV ≥ −0.10 | 256 | %40 | −0.021 | [−0.191, +0.166] | ✗ ortalama ≤ 0, 1. yarı −0.149R |
+| tr_break_retest:LONG | — | 59* | %32 | −0.335 | [−0.610, −0.055] | ✗ dev walk-forward'da pozitif eşik yok |
+| tr_break_retest:SHORT | — | 88* | %45 | −0.025 | [−0.291, +0.237] | ✗ dev walk-forward'da pozitif eşik yok |
+| h15_prz:LONG | — | 60* | %43 | +0.010 | [−0.316, +0.316] | ✗ dev walk-forward'da pozitif eşik yok |
+| h15_prz:SHORT | — | 26* | %31 | −0.419 | [−0.794, −0.096] | ✗ dev walk-forward'da pozitif eşik yok |
+
+\* filtresiz saklı sonuç (bilgi amaçlı).
+
+**Hiçbir motor/yön ön-kayıtlı kabul kuralını geçemedi.** Kabul için gerekenler: ≥ 100 saklı dolum, ortalama > 0, %95 GA alt sınırı > 0 ve her iki yarının da pozitif olması.
+
+**Sinyal sayısı ve beklenti.** Üç motor birlikte, filtresiz, canlı portföy kurallarıyla, saklı dönemde:
+- **10.8 sinyal/gün**; dolum oranı %49; 969 dolum; kazanma %40.
+- Ortalama **−0.110R**, %95 GA [−0.182, −0.034], toplam −106.5R.
+- Karşılaştırma: eski 15 stratejili sistem aynı ölçümle, kendi saklı döneminde (2026-08 → 2026-11), 120 sinyal/gün ve −0.189R veriyordu. V2 daha seçici ve daha az kötü, ama beklentisi hâlâ negatif.
+- 25–30 sinyal/gün hedefine bu kurallarla ulaşılmıyor. Ulaşılsa da ölçülen beklenti negatif olduğu için daha fazla sinyal daha fazla zarar demektir.
+
+**Sonuç nereden geliyor?** Her dolan ve kapanan kurulum, filtresiz:
+
+| | Dev (1,461 dolum) | Saklı (1,036 dolum) | Eski 15 strateji (2026-03 → 2026-12, 56,324 dolum) |
+|---|---|---|---|
+| Net ortalama | −0.072R | −0.110R | −0.169R |
+| Komisyon geri eklenince | −0.017R | −0.049R | −0.102R |
+| Medyan TP1 uzaklığı | 1.20R | 1.20R | 2.29R |
+| Medyan lehte hareket (MFE) | 0.88R | 0.84R | 0.80R |
+| Dolum barında stop | %0.2 | %0.7 | %7.8 |
+| Tam stop / başa baş stop | %59 / %26 | %60 / %25 | — |
+
+Okuma:
+- V2, eski sistemin iki plan hatasını düzeltti: hedefler gerçekçi (TP1 1.2R) ve limit girişler artık dolum barında stop olmuyor.
+- Ama komisyon geri eklendiğinde bile ortalama sıfır veya altında. Yani girişlerin **yön avantajı yok**; zarar, işlem başına yaklaşık 0.06R'lik maliyetten geliyor.
+- Bunu filtre ayarlamakla çözmek için saklı veriyi kullanmak gerekir, bu da testi geçersiz kılar. Bu yüzden yapılmadı.
+
+**Bilgi amaçlı denge tablosu.** Raporda her skor/EV eşiği için sinyal/gün ve sonuç listelenir; hiçbir karar bu tablodan verilmedi.
+- En sıkı eşik (skor ≥ 70, EV ≥ +0.05): 0.9 sinyal/gün, 75 saklı dolum, +0.094R, %95 GA [−0.175, +0.387].
+- Bu sonuç istatistiksel olarak sıfırdan ayırt edilemez ve dev'de seçilen eşik değildir. Kanıt sayılmaz; yalnızca canlı gölge kayıtla izlenecek bir hipotezdir.
+
+**Canlı davranış**
+- `V2_APPROVED` boştur. `V2_EVIDENCE` her çiftin saklı kanıtını ve neden reddedildiğini, `V2_SCORECARD` ise dev + saklı dönemin 2,497 kapanmış işleminden kurulan puan kartını içerir.
+- Canlı motor v2 kurulumlarını SQLite'a gölge kayıt olarak yazar. Kapanan her gölge işlem puan kartına eklenir; böylece kalite tahmini canlı veriyle güncellenir.
+- `telegram.send_unapproved: true` ise v2 sinyalleri "ONAYSIZ" etiketiyle gelir. Mesajda şunlar yer alır:
+  - konfluens kanıtları,
+  - order flow teyit sayısı,
+  - kalite kontrol satırları: bu kurulum, bu rejim, bu coin ve tahmini beklenti.
+- Tahmini beklenti negatifse mesaj bunu açıkça gösterir.
+
+**Yeniden üretmek:** `python stp5m.py confluence --cache data_cache --workers 4`
+- Veriyi Binance arşivinden indirir ve iki dönemi test eder.
+- 4 çekirdekte, veri önbellekteyken yaklaşık 3–4 dakika sürer.
+- Aynı veriyle iki çalıştırmanın `results.json` dosyaları yalnızca zaman damgasında farklıdır.
+- `--write-approvals` kanıt bloğunu dosyaya yazar.
+
+**Veri sınırları**
+- Derinlik teyidi ±%1 kümülatif dengesizliktir; 2025 arşivinde ±%0.2 seviyesi yok.
+- Arşivde spread geçmişi yok: 2 bps varsayılır.
+- Likidasyon akışı yok: "OI düştü" teyidi pozisyon kapanmasını ölçer.
+- Saklı dönemde 450 eksik 1m bar var. Bunlar doldurulmadı; o barlarda sinyal üretilmez.
+
+### 15 strateji (v1): ölçülmüş sonuç, hiçbiri onaylanmadı
 
 Test kuralları sonuçlar hesaplanmadan önce yazıldı ve commit edildi: [`preregistration.md`](reports/stp5m_research/preregistration.md). Tam rapor [`report.md`](reports/stp5m_research/report.md) dosyasında, sayısal özet `results.json` dosyasındadır.
 
@@ -222,13 +304,14 @@ python stp5m.py report          # canlı (gölge + gönderilen) sinyallerin sonu
 python stp5m.py selftest        # 12 yerleşik kontrol, ağ gerekmez
 python stp5m.py research --start 2026-03-01 --split 2026-08-01 --end 2026-11-30 [--write-approvals]
 python stp5m.py backtest --start 2026-10-01 --end 2026-11-30 [--strategy fvg_retest,sweep_reclaim]
+python stp5m.py confluence --cache data_cache --workers 4 [--write-approvals]   # v2 motorları: dev walk-forward + 2025-H2 saklı test
 ```
 
 Gereksinim: Python ≥ 3.10 ve `numpy`. `certifi` isteğe bağlıdır; Android'de TLS sertifikaları için önerilir.
 
 ### Testler (bu ortamda çalıştırıldı)
 
-`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 30/30 GEÇTİ. Depodaki diğer testler: 82/82 GEÇTİ.
+`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 31/31 GEÇTİ. `pytest tests/test_stp5m_v2.py`: 18/18 GEÇTİ. Depodaki diğer testler: 86/86 GEÇTİ (toplam 135).
 
 | Kontrol | Ne doğrular |
 |---|---|
@@ -246,6 +329,7 @@ Gereksinim: Python ≥ 3.10 ve `numpy`. `certifi` isteğe bağlıdır; Android'd
 | Arşiv → araştırma hattı | Çevrimdışı: zip → 1m/OI/funding → özellikler → simülasyon → kaldığı yerden devam → analiz/rapor. |
 | Canlı motor uçtan uca (pytest) | Sahte Binance/Telegram ile şu zincir doğrulanır: WS kline + depth → 5m analiz → yayın → dolum → WS kopması ve yeniden bağlanma → motor işlemin ortasında durur → yeniden başlatmada kapalıyken oluşan barlar REST'ten işlenir (TP1, başabaş stop). Sonuçta tam 5 mesaj gider ve hiçbiri tekrar edilmez. |
 | Boşluk doldurma + gölge (pytest) | WS'de kaybolan 1m bar REST'ten alınır. Onaysız kurulum yalnızca gölge kayıt olur, Telegram'a gitmez. |
+| v2 motorları (pytest) | A/B/C dedektörleri toplu ve bar-bar modda aynı sonucu verir; verinin önekinde aynı kurulumlar çıkar (gelecek verisi yok); likidite havuzları süpürülmemiş ve sıralıdır; TP1 sınırı, skor bileşenleri, puan kartı büzülmesi, walk-forward'un yalnızca geçmişi kullanması, kabul kuralı, kanıt bloğunun yeniden yazılması ve mesaj satırları. |
 | Güvenlik (pytest) | Emir/hesap kodu yoktur; `.env` diğer satırları ve değişken adlarını korur; kimlik bilgileri işçi süreçlere ve raporlara girmez. |
 | secrets.json (pytest) | Okuma sırası ortam > secrets.json > .env; `BINANCE_API_SECRET` gibi bilinmeyen anahtarlar yüklenmez; `setup` diğer anahtarları ve isimleri korur; `check` değerleri yalnızca maskeli gösterir, sahte Telegram API'sine karşı yalnızca okuma çağrıları yapar, `--send-test` tek mesaj gönderir. |
 

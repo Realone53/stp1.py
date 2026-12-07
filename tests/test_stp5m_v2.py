@@ -229,7 +229,8 @@ def test_write_v2_approvals_roundtrip(tmp_path):
 def _rec(name, d, t, r, score=60.0, sym="AAAUSDT", regime="RANGE"):
     return {"symbol": sym, "strategy": name, "dir": d, "t": t, "regime": regime, "score": score, "published": True,
             "publish_t": t, "filled": True, "fill_t": t, "final_state": "CLOSED", "reason": "TP1" if r > 0 else "stop loss",
-            "exit_t": t + 600_000, "r": r, "tp_hits": int(r > 0), "fees_r": 0.05, "funding_r": 0.0}
+            "exit_t": t + 600_000, "r": r, "tp_hits": int(r > 0), "fees_r": 0.05, "funding_r": 0.0,
+            "tp1_net_r": 1.2, "mfe_r": 1.3 if r > 0 else 0.4, "mae_r": 0.3 if r > 0 else 1.0}
 
 
 def test_analyze_v2_selection_and_gate():
@@ -254,6 +255,13 @@ def test_analyze_v2_selection_and_gate():
     assert res["scorecard"]["ALL"][0] == sum(1 for x in dev + hold if x["filled"])
     for k in ("tr_break_retest:LONG", "tr_break_retest:SHORT"):
         assert res["strategies"][k]["setups_dev"] == 0 and not res["strategies"][k]["approved"]
+    # cost diagnostics: commissions added back = net + fees; nothing for an engine without trades
+    dg = res["diagnostics"]["holdout"]
+    hold_lq = [x for x in hold if x["strategy"] == "lq_sweep_mss"]
+    assert dg["lq_sweep_mss"]["n"] == len(hold_lq)
+    assert dg["lq_sweep_mss"]["pre_fee"] == pytest.approx(np.mean([x["r"] for x in hold_lq]) + 0.05)
+    assert dg["lq_sweep_mss"]["mfe_tp1"] == pytest.approx(np.mean([x["r"] > 0 for x in hold_lq]))
+    assert dg["tr_break_retest"] is None and dg["ALL"]["n"] == len(hold)
 
 
 def test_ev_walk_forward_uses_only_the_past():
@@ -287,3 +295,13 @@ def test_v2_names_registered_and_research_filter():
     assert not any(getattr(d, "v2", False) for k, d in m.DETECTORS.items() if k not in m.V2_NAMES)
     assert m.Settings().research.strategies == []
     assert math.isclose(sum(m.V2_WEIGHTS.values()), 1.0)
+
+
+def test_v2_rejection_reason_names_the_holdout_result(monkeypatch):
+    monkeypatch.setattr(m, "V2_APPROVED", {})
+    monkeypatch.setattr(m, "V2_PERIOD", "2025-07-01 .. 2026-01-01")
+    monkeypatch.setattr(m, "V2_EVIDENCE", {"lq_sweep_mss:SHORT": {"n": 256, "avg_r": -0.0214, "approved": False}})
+    ok, why = m.approval_for("lq_sweep_mss", -1, 0, 90.0, "SOLUSDT")
+    assert not ok and "holdout" in why and "n=256" in why and "-0.021R" in why
+    ok, why = m.approval_for("h15_prz", 1, 0, 90.0, "SOLUSDT")
+    assert not ok and why == "not approved (no out-of-sample evidence)"
