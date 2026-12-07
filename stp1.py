@@ -4,7 +4,7 @@
 
 GENERATED FILE — do not edit by hand. Source of truth: the ``qse/`` package.
 Rebuild with:  python tools/build_single_file.py
-Source digest: a217ea90c542b0a8
+Source digest: ce873275ecb15927
 
 Usage:
   python stp1.py                       (interactive menu: Telegram setup, live engine, scan, backtest)
@@ -468,7 +468,12 @@ class RiskConfig(_Base):
     # after the fill and before TP1: exit at market on a 5m close beyond the structural invalidation
     exit_on_invalidation_close: bool = False
     max_hold_bars_5m: int = 48
+    # "Max leverage" line in Telegram messages: the highest isolated-margin leverage whose liquidation price stays
+    # at least liquidation_buffer x the stop distance away (liquidation distance ~ 1/leverage - maintenance margin),
+    # measured from the far edge of the entry zone and capped at max_leverage_display
     max_leverage_display: float = 20.0
+    maintenance_margin_rate: float = 0.01
+    liquidation_buffer: float = 1.5
 
 
 @dataclass
@@ -599,8 +604,13 @@ class TelegramConfig(_Base):
     # always:          publish every tradable signal (EV gate only if a model is active)
     # shadow:          never publish, only track/store (paper mode)
     publish_mode: Literal["calibrated_only", "always", "shadow"] = "calibrated_only"
-    # 5m signals of strategies that did not pass the pre-registered backtest criteria
-    # (qse/notify/strategy_record.py): "mark" sends them with an UNPROVEN banner, "suppress" only tracks them
+    # A 5m signal is a trade candidate only when its strategy passed the pre-registered backtest
+    # (qse/notify/strategy_record.py) and, with a calibrated model, its expected value is not negative.
+    # Anything else is an observation ("observation only, not a trade candidate"): tracked and stored, NOT sent.
+    # True also sends observations, with their warning banners (not recommended: measured expectancy is negative).
+    send_observations: bool = False
+    # only used with send_observations=True: "mark" sends unproven strategies with an UNPROVEN banner,
+    # "suppress" still keeps them out of Telegram
     unproven_policy: Literal["mark", "suppress"] = "mark"
 
 
@@ -1252,6 +1262,8 @@ def run_menu(config_path: str | None, run_command) -> int:
         print("=" * 56)
         print(f" Klasör   : {Path.cwd()}")
         print(f" Telegram : {telegram_status(cfg)}  (yayın modu: {cfg.telegram.publish_mode})")
+        print(" 5m sinyal: " + ("gözlem sinyalleri de gönderiliyor (send_observations açık)" if cfg.telegram.send_observations
+                               else "yalnızca işlem adayları (kanıtlı strateji + EV ≥ 0); gözlem sinyalleri gönderilmez"))
         print(f" Model    : {model_status(cfg)}")
         print("-" * 56)
         print(" 1) Canlı sinyal motorunu başlat")
@@ -7298,6 +7310,17 @@ class RiskEngine:
         return entry.preferred * entry_fee_rate(rc, entry.execution) + entry.expected_slippage + tp1 * rc.maker_fee
 
 
+def max_safe_leverage(stop_frac: float, maintenance_margin: float = 0.01, buffer: float = 1.5,
+                      cap: float = 20.0) -> int:
+    """Highest isolated-margin leverage whose liquidation price stays at least ``buffer`` x the stop distance
+    away from the entry (liquidation distance ~ 1/leverage - maintenance margin rate; fees ignored), at most
+    ``cap`` and at least 1. With position size taken from the risk (risk / stop distance) the loss at the stop
+    does not depend on the leverage; too much leverage only adds the risk of liquidation before the stop."""
+    if stop_frac <= 0:
+        return 1
+    return int(max(1.0, min(cap, 1.0 / (buffer * stop_frac + maintenance_margin))))
+
+
 @dataclass(frozen=True, slots=True)
 class Protection:
     """Pre-TP1 profit protection in R units: price reaching ``trigger_r`` (gross) moves the stop to
@@ -12205,6 +12228,226 @@ class HealthMonitor:
 
 
 # ==================================================================================================
+# qse.notify.strategy_record
+# Measured record of every 5m strategy, each tested alone on Binance archive data.
+# ==================================================================================================
+
+STUDY_PERIOD = '2026-08-01 .. 2026-11-25'
+STRATEGY_RECORD: dict[str, dict[str, Any]] = {'breakout_retest': {'n': 1256,
+                     'win': 0.4522,
+                     'avg_r': -0.0934,
+                     'ci': [-0.1396, -0.0478],
+                     'halves': [-0.1114, -0.0777],
+                     'proven': False,
+                     'fails': ['mean -0.093R <= 0',
+                               'CI lower bound <= -0.05R',
+                               'first half -0.111R',
+                               'second half -0.078R',
+                               'tradable-threshold subset -0.158R']},
+ 'compression_breakout': {'n': 1126,
+                          'win': 0.4716,
+                          'avg_r': -0.0889,
+                          'ci': [-0.1444, -0.0307],
+                          'halves': [-0.112, -0.0685],
+                          'proven': False,
+                          'fails': ['mean -0.089R <= 0',
+                                    'CI lower bound <= -0.05R',
+                                    'first half -0.112R',
+                                    'second half -0.068R',
+                                    'tradable-threshold subset -0.179R']},
+ 'demand_supply_reaction': {'n': 3364,
+                            'win': 0.4382,
+                            'avg_r': -0.1224,
+                            'ci': [-0.1537, -0.0923],
+                            'halves': [-0.1376, -0.1106],
+                            'proven': False,
+                            'fails': ['mean -0.122R <= 0',
+                                      'CI lower bound <= -0.05R',
+                                      'first half -0.138R',
+                                      'second half -0.111R',
+                                      'tradable-threshold subset -0.107R']},
+ 'flag_continuation': {'n': 624,
+                       'win': 0.4728,
+                       'avg_r': -0.0471,
+                       'ci': [-0.1337, 0.0443],
+                       'halves': [-0.0268, -0.0698],
+                       'proven': False,
+                       'fails': ['mean -0.047R <= 0',
+                                 'CI lower bound <= -0.05R',
+                                 'first half -0.027R',
+                                 'second half -0.070R',
+                                 'tradable-threshold subset -0.080R']},
+ 'fvg_continuation': {'n': 2304,
+                      'win': 0.4154,
+                      'avg_r': -0.1255,
+                      'ci': [-0.1658, -0.0873],
+                      'halves': [-0.1737, -0.0849],
+                      'proven': False,
+                      'fails': ['mean -0.125R <= 0',
+                                'CI lower bound <= -0.05R',
+                                'first half -0.174R',
+                                'second half -0.085R',
+                                'tradable-threshold subset -0.148R']},
+ 'harmonic_abcd': {'n': 41,
+                   'win': 0.3902,
+                   'avg_r': -0.1313,
+                   'ci': [-0.3538, 0.0845],
+                   'halves': [0.0927, -0.1943],
+                   'proven': False,
+                   'fails': ['only 41 filled trades (< 100)',
+                             'mean -0.131R <= 0',
+                             'CI lower bound <= -0.05R',
+                             'second half -0.194R']},
+ 'harmonic_bat': {'n': 5,
+                  'win': 0.6,
+                  'avg_r': 0.3102,
+                  'ci': None,
+                  'halves': [1.1979, 0.0883],
+                  'proven': False,
+                  'fails': ['only 5 filled trades (< 100)', 'no CI']},
+ 'harmonic_butterfly_crab': {'n': 3,
+                             'win': 0.3333,
+                             'avg_r': -0.0321,
+                             'ci': None,
+                             'halves': [-1.0, 0.4519],
+                             'proven': False,
+                             'fails': ['only 3 filled trades (< 100)',
+                                       'mean -0.032R <= 0',
+                                       'no CI',
+                                       'first half -1.000R']},
+ 'harmonic_gartley': {'n': 7,
+                      'win': 0.5714,
+                      'avg_r': -0.0809,
+                      'ci': None,
+                      'halves': [0.1855, -0.2808],
+                      'proven': False,
+                      'fails': ['only 7 filled trades (< 100)',
+                                'mean -0.081R <= 0',
+                                'no CI',
+                                'second half -0.281R']},
+ 'hikkake': {'n': 1185,
+             'win': 0.4549,
+             'avg_r': -0.133,
+             'ci': [-0.1889, -0.0753],
+             'halves': [-0.1786, -0.0929],
+             'proven': False,
+             'fails': ['mean -0.133R <= 0',
+                       'CI lower bound <= -0.05R',
+                       'first half -0.179R',
+                       'second half -0.093R']},
+ 'liquidity_sweep_reclaim': {'n': 2176,
+                             'win': 0.4481,
+                             'avg_r': -0.1202,
+                             'ci': [-0.1559, -0.0851],
+                             'halves': [-0.1421, -0.1022],
+                             'proven': False,
+                             'fails': ['mean -0.120R <= 0',
+                                       'CI lower bound <= -0.05R',
+                                       'first half -0.142R',
+                                       'second half -0.102R']},
+ 'orderflow_absorption': {'n': 269,
+                          'win': 0.4349,
+                          'avg_r': -0.164,
+                          'ci': [-0.2516, -0.0739],
+                          'halves': [-0.1445, -0.1815],
+                          'proven': False,
+                          'fails': ['mean -0.164R <= 0',
+                                    'CI lower bound <= -0.05R',
+                                    'first half -0.144R',
+                                    'second half -0.181R']},
+ 'pattern_breakout': {'n': 1843,
+                      'win': 0.4466,
+                      'avg_r': -0.1158,
+                      'ci': [-0.1532, -0.0776],
+                      'halves': [-0.1264, -0.1078],
+                      'proven': False,
+                      'fails': ['mean -0.116R <= 0',
+                                'CI lower bound <= -0.05R',
+                                'first half -0.126R',
+                                'second half -0.108R']},
+ 'range_reversal': {'n': 1030,
+                    'win': 0.4796,
+                    'avg_r': -0.1202,
+                    'ci': [-0.1706, -0.0724],
+                    'halves': [-0.1221, -0.1187],
+                    'proven': False,
+                    'fails': ['mean -0.120R <= 0',
+                              'CI lower bound <= -0.05R',
+                              'first half -0.122R',
+                              'second half -0.119R',
+                              'tradable-threshold subset -0.266R']},
+ 'structure_shift_retrace': {'n': 1424,
+                             'win': 0.4705,
+                             'avg_r': -0.0641,
+                             'ci': [-0.1131, -0.013],
+                             'halves': [-0.0968, -0.034],
+                             'proven': False,
+                             'fails': ['mean -0.064R <= 0',
+                                       'CI lower bound <= -0.05R',
+                                       'first half -0.097R',
+                                       'second half -0.034R',
+                                       'tradable-threshold subset -0.102R']},
+ 'trend_pullback': {'n': 2329,
+                    'win': 0.4461,
+                    'avg_r': -0.0947,
+                    'ci': [-0.1332, -0.056],
+                    'halves': [-0.1135, -0.0763],
+                    'proven': False,
+                    'fails': ['mean -0.095R <= 0',
+                              'CI lower bound <= -0.05R',
+                              'first half -0.114R',
+                              'second half -0.076R',
+                              'tradable-threshold subset -0.163R']},
+ 'vwap_reclaim': {'n': 869,
+                  'win': 0.4603,
+                  'avg_r': -0.0982,
+                  'ci': [-0.1691, -0.0289],
+                  'halves': [-0.1474, -0.0542],
+                  'proven': False,
+                  'fails': ['mean -0.098R <= 0',
+                            'CI lower bound <= -0.05R',
+                            'first half -0.147R',
+                            'second half -0.054R']}}
+
+
+def strategy_record(strategy: str) -> dict[str, Any] | None:
+    return STRATEGY_RECORD.get(strategy)
+
+
+def is_proven(strategy: str) -> bool:
+    rec = STRATEGY_RECORD.get(strategy)
+    return bool(rec and rec.get("proven"))
+
+
+def observation_reasons(plan: Any) -> list[str]:
+    """Why a 5m plan is only an observation and not a trade candidate; an empty list means it is a candidate.
+    One rule for the Telegram banners and for the decision to send: an unproven strategy, or a calibrated
+    expected value below zero."""
+    out: list[str] = []
+    rec = STRATEGY_RECORD.get(plan.setup.strategy)
+    if not (rec and rec.get("proven")):
+        out.append(f"unproven strategy (backtest avg {rec['avg_r']:+.2f}R per trade)" if rec
+                   else "unproven strategy (no backtest record yet)")
+    r = plan.risk
+    if r.calibration_n > 0 and r.expected_value_r < 0:
+        out.append(f"negative expected value ({r.expected_value_r:+.2f}R)")
+    return out
+
+
+def record_line(strategy: str) -> str:
+    rec = STRATEGY_RECORD.get(strategy)
+    if not rec:
+        return "Backtest record: none yet for this strategy — unproven"
+    ci = rec.get("ci") or [None, None]
+    ci_txt = f" [{ci[0]:+.2f}, {ci[1]:+.2f}]" if ci[0] is not None else ""
+    verdict = "PROVEN" if rec.get("proven") else "NOT PROVEN"
+    if rec["n"] < 100:
+        verdict += " (sample too small to judge)"
+    return (f"Backtest record ({STUDY_PERIOD}, tested alone, fees incl.): {rec['n']} trades · win {rec['win'] * 100:.0f}% · "
+            f"avg {rec['avg_r']:+.2f}R{ci_txt} → {verdict}")
+
+
+# ==================================================================================================
 # qse.notify.telegram
 # Telegram Manager — async delivery with rate limiting, retries and message editing.
 # ==================================================================================================
@@ -12646,211 +12889,6 @@ class DriftMonitor:
 
 
 # ==================================================================================================
-# qse.notify.strategy_record
-# Measured record of every 5m strategy, each tested alone on Binance archive data.
-# ==================================================================================================
-
-STUDY_PERIOD = '2026-08-01 .. 2026-11-25'
-STRATEGY_RECORD: dict[str, dict[str, Any]] = {'breakout_retest': {'n': 1256,
-                     'win': 0.4522,
-                     'avg_r': -0.0934,
-                     'ci': [-0.1396, -0.0478],
-                     'halves': [-0.1114, -0.0777],
-                     'proven': False,
-                     'fails': ['mean -0.093R <= 0',
-                               'CI lower bound <= -0.05R',
-                               'first half -0.111R',
-                               'second half -0.078R',
-                               'tradable-threshold subset -0.158R']},
- 'compression_breakout': {'n': 1126,
-                          'win': 0.4716,
-                          'avg_r': -0.0889,
-                          'ci': [-0.1444, -0.0307],
-                          'halves': [-0.112, -0.0685],
-                          'proven': False,
-                          'fails': ['mean -0.089R <= 0',
-                                    'CI lower bound <= -0.05R',
-                                    'first half -0.112R',
-                                    'second half -0.068R',
-                                    'tradable-threshold subset -0.179R']},
- 'demand_supply_reaction': {'n': 3364,
-                            'win': 0.4382,
-                            'avg_r': -0.1224,
-                            'ci': [-0.1537, -0.0923],
-                            'halves': [-0.1376, -0.1106],
-                            'proven': False,
-                            'fails': ['mean -0.122R <= 0',
-                                      'CI lower bound <= -0.05R',
-                                      'first half -0.138R',
-                                      'second half -0.111R',
-                                      'tradable-threshold subset -0.107R']},
- 'flag_continuation': {'n': 624,
-                       'win': 0.4728,
-                       'avg_r': -0.0471,
-                       'ci': [-0.1337, 0.0443],
-                       'halves': [-0.0268, -0.0698],
-                       'proven': False,
-                       'fails': ['mean -0.047R <= 0',
-                                 'CI lower bound <= -0.05R',
-                                 'first half -0.027R',
-                                 'second half -0.070R',
-                                 'tradable-threshold subset -0.080R']},
- 'fvg_continuation': {'n': 2304,
-                      'win': 0.4154,
-                      'avg_r': -0.1255,
-                      'ci': [-0.1658, -0.0873],
-                      'halves': [-0.1737, -0.0849],
-                      'proven': False,
-                      'fails': ['mean -0.125R <= 0',
-                                'CI lower bound <= -0.05R',
-                                'first half -0.174R',
-                                'second half -0.085R',
-                                'tradable-threshold subset -0.148R']},
- 'harmonic_abcd': {'n': 41,
-                   'win': 0.3902,
-                   'avg_r': -0.1313,
-                   'ci': [-0.3538, 0.0845],
-                   'halves': [0.0927, -0.1943],
-                   'proven': False,
-                   'fails': ['only 41 filled trades (< 100)',
-                             'mean -0.131R <= 0',
-                             'CI lower bound <= -0.05R',
-                             'second half -0.194R']},
- 'harmonic_bat': {'n': 5,
-                  'win': 0.6,
-                  'avg_r': 0.3102,
-                  'ci': None,
-                  'halves': [1.1979, 0.0883],
-                  'proven': False,
-                  'fails': ['only 5 filled trades (< 100)', 'no CI']},
- 'harmonic_butterfly_crab': {'n': 3,
-                             'win': 0.3333,
-                             'avg_r': -0.0321,
-                             'ci': None,
-                             'halves': [-1.0, 0.4519],
-                             'proven': False,
-                             'fails': ['only 3 filled trades (< 100)',
-                                       'mean -0.032R <= 0',
-                                       'no CI',
-                                       'first half -1.000R']},
- 'harmonic_gartley': {'n': 7,
-                      'win': 0.5714,
-                      'avg_r': -0.0809,
-                      'ci': None,
-                      'halves': [0.1855, -0.2808],
-                      'proven': False,
-                      'fails': ['only 7 filled trades (< 100)',
-                                'mean -0.081R <= 0',
-                                'no CI',
-                                'second half -0.281R']},
- 'hikkake': {'n': 1185,
-             'win': 0.4549,
-             'avg_r': -0.133,
-             'ci': [-0.1889, -0.0753],
-             'halves': [-0.1786, -0.0929],
-             'proven': False,
-             'fails': ['mean -0.133R <= 0',
-                       'CI lower bound <= -0.05R',
-                       'first half -0.179R',
-                       'second half -0.093R']},
- 'liquidity_sweep_reclaim': {'n': 2176,
-                             'win': 0.4481,
-                             'avg_r': -0.1202,
-                             'ci': [-0.1559, -0.0851],
-                             'halves': [-0.1421, -0.1022],
-                             'proven': False,
-                             'fails': ['mean -0.120R <= 0',
-                                       'CI lower bound <= -0.05R',
-                                       'first half -0.142R',
-                                       'second half -0.102R']},
- 'orderflow_absorption': {'n': 269,
-                          'win': 0.4349,
-                          'avg_r': -0.164,
-                          'ci': [-0.2516, -0.0739],
-                          'halves': [-0.1445, -0.1815],
-                          'proven': False,
-                          'fails': ['mean -0.164R <= 0',
-                                    'CI lower bound <= -0.05R',
-                                    'first half -0.144R',
-                                    'second half -0.181R']},
- 'pattern_breakout': {'n': 1843,
-                      'win': 0.4466,
-                      'avg_r': -0.1158,
-                      'ci': [-0.1532, -0.0776],
-                      'halves': [-0.1264, -0.1078],
-                      'proven': False,
-                      'fails': ['mean -0.116R <= 0',
-                                'CI lower bound <= -0.05R',
-                                'first half -0.126R',
-                                'second half -0.108R']},
- 'range_reversal': {'n': 1030,
-                    'win': 0.4796,
-                    'avg_r': -0.1202,
-                    'ci': [-0.1706, -0.0724],
-                    'halves': [-0.1221, -0.1187],
-                    'proven': False,
-                    'fails': ['mean -0.120R <= 0',
-                              'CI lower bound <= -0.05R',
-                              'first half -0.122R',
-                              'second half -0.119R',
-                              'tradable-threshold subset -0.266R']},
- 'structure_shift_retrace': {'n': 1424,
-                             'win': 0.4705,
-                             'avg_r': -0.0641,
-                             'ci': [-0.1131, -0.013],
-                             'halves': [-0.0968, -0.034],
-                             'proven': False,
-                             'fails': ['mean -0.064R <= 0',
-                                       'CI lower bound <= -0.05R',
-                                       'first half -0.097R',
-                                       'second half -0.034R',
-                                       'tradable-threshold subset -0.102R']},
- 'trend_pullback': {'n': 2329,
-                    'win': 0.4461,
-                    'avg_r': -0.0947,
-                    'ci': [-0.1332, -0.056],
-                    'halves': [-0.1135, -0.0763],
-                    'proven': False,
-                    'fails': ['mean -0.095R <= 0',
-                              'CI lower bound <= -0.05R',
-                              'first half -0.114R',
-                              'second half -0.076R',
-                              'tradable-threshold subset -0.163R']},
- 'vwap_reclaim': {'n': 869,
-                  'win': 0.4603,
-                  'avg_r': -0.0982,
-                  'ci': [-0.1691, -0.0289],
-                  'halves': [-0.1474, -0.0542],
-                  'proven': False,
-                  'fails': ['mean -0.098R <= 0',
-                            'CI lower bound <= -0.05R',
-                            'first half -0.147R',
-                            'second half -0.054R']}}
-
-
-def strategy_record(strategy: str) -> dict[str, Any] | None:
-    return STRATEGY_RECORD.get(strategy)
-
-
-def is_proven(strategy: str) -> bool:
-    rec = STRATEGY_RECORD.get(strategy)
-    return bool(rec and rec.get("proven"))
-
-
-def record_line(strategy: str) -> str:
-    rec = STRATEGY_RECORD.get(strategy)
-    if not rec:
-        return "Backtest record: none yet for this strategy — unproven"
-    ci = rec.get("ci") or [None, None]
-    ci_txt = f" [{ci[0]:+.2f}, {ci[1]:+.2f}]" if ci[0] is not None else ""
-    verdict = "PROVEN" if rec.get("proven") else "NOT PROVEN"
-    if rec["n"] < 100:
-        verdict += " (sample too small to judge)"
-    return (f"Backtest record ({STUDY_PERIOD}, tested alone, fees incl.): {rec['n']} trades · win {rec['win'] * 100:.0f}% · "
-            f"avg {rec['avg_r']:+.2f}R{ci_txt} → {verdict}")
-
-
-# ==================================================================================================
 # qse.notify.formatter
 # Telegram message formatting (HTML parse mode).
 # ==================================================================================================
@@ -12955,6 +12993,9 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
     lines.append(f"Basis: {esc(st.reason)}")
     lev = r.leverage_needed
     lines.append(f"Sizing: {r.risk_multiplier * 100:.0f}% of base risk → notional ≈ {lev:.1f}× equity per {sig.meta.get('risk_pct', 1.0):g}% account risk")
+    if sig.meta.get("max_leverage"):
+        lines.append(f"Max leverage: {int(sig.meta['max_leverage'])}× isolated — more can liquidate the position before "
+                     "the stop is reached")
     lines += ["", "<b>🎯 TAKE PROFIT</b>"]
     for i, t in enumerate(p.targets):
         lines.append(f"TP{i + 1}: {px(sig, t.price)} ({'+' if long_ else '-'}{t.pct:.2f}%) — {t.rr_gross:.2f}R — {esc(t.reason)}")
@@ -13364,7 +13405,12 @@ class SignalManager:
         plan.risk.risk_multiplier = dec.risk_multiplier
         plan.setup.meta["decimals"] = ctx.info.price_decimals()
         sig = self.tracker.create(plan, now_ms)
-        sig.meta["risk_pct"] = self.cfg.planning.risk.account_risk_pct
+        rc = self.cfg.planning.risk
+        sig.meta["risk_pct"] = rc.account_risk_pct
+        far = plan.entry.zone_high if plan.direction.sign > 0 else plan.entry.zone_low   # worst fill in the zone
+        if far > 0:
+            sig.meta["max_leverage"] = max_safe_leverage(abs(far - plan.stop.price) / far, rc.maintenance_margin_rate,
+                                                         rc.liquidation_buffer, rc.max_leverage_display)
         self.pending[(sym, dkey)] = sig
         self._index(sig)
         await self.db.save_signal(sig, sig.events)
@@ -13411,7 +13457,11 @@ class SignalManager:
         self.active[sig.id] = sig
         self.portfolio.open(sig.id, sig.symbol, sig.d, p.risk.risk_multiplier, now_ms)
         self.pipeline.threshold.record_signal(now_ms)
-        held = self.cfg.telegram.unproven_policy == "suppress" and not is_proven(p.setup.strategy)
+        obs = observation_reasons(p)
+        held = bool(obs) and not self.cfg.telegram.send_observations
+        held = held or (self.cfg.telegram.unproven_policy == "suppress" and not is_proven(p.setup.strategy))
+        if obs:
+            sig.meta["observation"] = obs
         if self.shadow_fn() or held:
             sig.meta["shadow"] = True  # tracked and stored for calibration, not sent
         else:
@@ -13421,6 +13471,7 @@ class SignalManager:
         await self.db.save_signal(sig, [ev])
         log.info("signal published" + (" (shadow)" if sig.meta.get("shadow") else ""), extra={"data": {"id": sig.id, "symbol": sig.symbol, "dir": sig.direction.value,
                                                      "strategy": p.setup.strategy, "score": round(p.score.total, 1),
+                                                     "observation": obs,
                                                      "entry": p.entry.preferred, "stop": p.stop.price,
                                                      "tps": [t.price for t in p.targets]}})
 
@@ -13731,6 +13782,7 @@ def _sw_px(v: float, dec: int) -> str:
 
 def swing_message(cfg: AppConfig, sig: SwingSignal, tick: float = 0.0) -> str:
     sc = cfg.swing
+    rc = cfg.planning.risk
     dec = _sw_decimals(tick, sig.entry)
     side = "SHORT" if sig.direction < 0 else "LONG"
     risk_pct = sig.risk / sig.entry * 100
@@ -13755,6 +13807,8 @@ def swing_message(cfg: AppConfig, sig: SwingSignal, tick: float = 0.0) -> str:
         f"{_sw_px(sig.stop, dec)}  ({pct(sig.stop):+.2f}%, {sig.risk / sig.atr:.1f} ATR4h) — beyond the last 3 bars "
         f"{'high' if sig.direction < 0 else 'low'} + 0.5 ATR",
         f"Sizing: risk {sc.risk_pct:g}% of the account → notional ≈ {notional:.0f}% of equity",
+        f"Max leverage: {max_safe_leverage(sig.risk / sig.entry, rc.maintenance_margin_rate, rc.liquidation_buffer, rc.max_leverage_display)}× "
+        "isolated — more can liquidate the position before the stop is reached",
         "",
         "<b>🎯 TAKE PROFIT</b>",
         f"TP1: {_sw_px(sig.tp1, dec)} ({pct(sig.tp1):+.2f}%) — {sc.tp1_r:g}R · close {sig.tp1_frac * 100:.0f}%, then stop → break-even",
@@ -14011,6 +14065,19 @@ async def run_swing_scan(cfg: AppConfig) -> int:
 # Live application orchestrator.
 # ==================================================================================================
 
+def five_minute_policy(cfg: AppConfig) -> str:
+    """One line on which 5m signals reach Telegram (logged and sent to the admin chat at start-up)."""
+    n_proven = sum(1 for r in STRATEGY_RECORD.values() if r.get("proven"))
+    if cfg.telegram.send_observations:
+        txt = ("5m: observations are sent too (telegram.send_observations=true): unproven strategies and negative "
+               "expected value, with warning banners")
+    else:
+        txt = (f"5m: only trade candidates are sent (proven strategy and calibrated EV >= 0); {n_proven} of "
+               f"{len(STRATEGY_RECORD)} 5m strategies are proven, the rest are tracked as observations, not sent")
+    if cfg.planning.risk.min_ev_r < 0:
+        txt += f" · planning.risk.min_ev_r={cfg.planning.risk.min_ev_r:g} lets negative-EV plans through the EV filter"
+    return txt
+
 class LiveApp:
     def __init__(self, cfg: AppConfig) -> None:
         self.cfg = cfg
@@ -14053,6 +14120,8 @@ class LiveApp:
         if self._shadow():
             log.warning("SHADOW MODE: signals are tracked and stored but NOT sent to Telegram "
                         "(no validated calibration model; run `python main.py backtest` or set telegram.publish_mode)")
+        five_m_note = five_minute_policy(self.cfg)
+        log.info(five_m_note)
         await self.db.init()
         await self.tg.start()
         self._register_health()
@@ -14071,7 +14140,7 @@ class LiveApp:
         if self.swing is not None:
             await self.swing.start()
             self._tasks.append(asyncio.create_task(self.swing.run(self._stop), name="swing"))
-        self.tg.admin("QSE live engine started")
+        self.tg.admin("QSE live engine started · " + five_m_note)
         await self._stop.wait()
         await self.shutdown()
 

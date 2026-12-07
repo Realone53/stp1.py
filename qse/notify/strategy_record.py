@@ -196,6 +196,21 @@ def is_proven(strategy: str) -> bool:
     return bool(rec and rec.get("proven"))
 
 
+def observation_reasons(plan: Any) -> list[str]:
+    """Why a 5m plan is only an observation and not a trade candidate; an empty list means it is a candidate.
+    One rule for the Telegram banners and for the decision to send: an unproven strategy, or a calibrated
+    expected value below zero."""
+    out: list[str] = []
+    rec = STRATEGY_RECORD.get(plan.setup.strategy)
+    if not (rec and rec.get("proven")):
+        out.append(f"unproven strategy (backtest avg {rec['avg_r']:+.2f}R per trade)" if rec
+                   else "unproven strategy (no backtest record yet)")
+    r = plan.risk
+    if r.calibration_n > 0 and r.expected_value_r < 0:
+        out.append(f"negative expected value ({r.expected_value_r:+.2f}R)")
+    return out
+
+
 def record_line(strategy: str) -> str:
     rec = STRATEGY_RECORD.get(strategy)
     if not rec:

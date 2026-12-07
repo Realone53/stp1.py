@@ -406,7 +406,12 @@ class RiskConfig(_Base):
     # after the fill and before TP1: exit at market on a 5m close beyond the structural invalidation
     exit_on_invalidation_close: bool = False
     max_hold_bars_5m: int = 48
+    # "Max leverage" line in Telegram messages: the highest isolated-margin leverage whose liquidation price stays
+    # at least liquidation_buffer x the stop distance away (liquidation distance ~ 1/leverage - maintenance margin),
+    # measured from the far edge of the entry zone and capped at max_leverage_display
     max_leverage_display: float = 20.0
+    maintenance_margin_rate: float = 0.01
+    liquidation_buffer: float = 1.5
 
 
 @dataclass
@@ -537,8 +542,13 @@ class TelegramConfig(_Base):
     # always:          publish every tradable signal (EV gate only if a model is active)
     # shadow:          never publish, only track/store (paper mode)
     publish_mode: Literal["calibrated_only", "always", "shadow"] = "calibrated_only"
-    # 5m signals of strategies that did not pass the pre-registered backtest criteria
-    # (qse/notify/strategy_record.py): "mark" sends them with an UNPROVEN banner, "suppress" only tracks them
+    # A 5m signal is a trade candidate only when its strategy passed the pre-registered backtest
+    # (qse/notify/strategy_record.py) and, with a calibrated model, its expected value is not negative.
+    # Anything else is an observation ("observation only, not a trade candidate"): tracked and stored, NOT sent.
+    # True also sends observations, with their warning banners (not recommended: measured expectancy is negative).
+    send_observations: bool = False
+    # only used with send_observations=True: "mark" sends unproven strategies with an UNPROVEN banner,
+    # "suppress" still keeps them out of Telegram
     unproven_policy: Literal["mark", "suppress"] = "mark"
 
 

@@ -27,6 +27,7 @@ from qse.learning.registry import ModelRegistry
 from qse.models import Bar, Timeframe, Trade
 from qse.planning.risk import PriorModel
 from qse.monitoring.health import HealthMonitor
+from qse.notify.strategy_record import STRATEGY_RECORD
 from qse.notify.telegram import TelegramManager
 from qse.scanner.universe import Scanner
 from qse.signals.manager import SignalManager
@@ -37,6 +38,20 @@ from qse.swing.engine import SwingEngine
 
 log = logging.getLogger(__name__)
 
+
+
+def five_minute_policy(cfg: AppConfig) -> str:
+    """One line on which 5m signals reach Telegram (logged and sent to the admin chat at start-up)."""
+    n_proven = sum(1 for r in STRATEGY_RECORD.values() if r.get("proven"))
+    if cfg.telegram.send_observations:
+        txt = ("5m: observations are sent too (telegram.send_observations=true): unproven strategies and negative "
+               "expected value, with warning banners")
+    else:
+        txt = (f"5m: only trade candidates are sent (proven strategy and calibrated EV >= 0); {n_proven} of "
+               f"{len(STRATEGY_RECORD)} 5m strategies are proven, the rest are tracked as observations, not sent")
+    if cfg.planning.risk.min_ev_r < 0:
+        txt += f" · planning.risk.min_ev_r={cfg.planning.risk.min_ev_r:g} lets negative-EV plans through the EV filter"
+    return txt
 
 class LiveApp:
     def __init__(self, cfg: AppConfig) -> None:
@@ -80,6 +95,8 @@ class LiveApp:
         if self._shadow():
             log.warning("SHADOW MODE: signals are tracked and stored but NOT sent to Telegram "
                         "(no validated calibration model; run `python main.py backtest` or set telegram.publish_mode)")
+        five_m_note = five_minute_policy(self.cfg)
+        log.info(five_m_note)
         await self.db.init()
         await self.tg.start()
         self._register_health()
@@ -98,7 +115,7 @@ class LiveApp:
         if self.swing is not None:
             await self.swing.start()
             self._tasks.append(asyncio.create_task(self.swing.run(self._stop), name="swing"))
-        self.tg.admin("QSE live engine started")
+        self.tg.admin("QSE live engine started · " + five_m_note)
         await self._stop.wait()
         await self.shutdown()
 

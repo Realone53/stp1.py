@@ -174,6 +174,8 @@ def run_menu(config_path: str | None, run_command) -> int:
         print("=" * 56)
         print(f" Klasör   : {Path.cwd()}")
         print(f" Telegram : {telegram_status(cfg)}  (yayın modu: {cfg.telegram.publish_mode})")
+        print(" 5m sinyal: " + ("gözlem sinyalleri de gönderiliyor (send_observations açık)" if cfg.telegram.send_observations
+                               else "yalnızca işlem adayları (kanıtlı strateji + EV ≥ 0); gözlem sinyalleri gönderilmez"))
         print(f" Model    : {model_status(cfg)}")
         print("-" * 56)
         print(" 1) Canlı sinyal motorunu başlat")

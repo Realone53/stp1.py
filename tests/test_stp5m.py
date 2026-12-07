@@ -654,3 +654,11 @@ def test_startup_message_matches_send_unapproved():
     on = m.startup_message(20, 0, True)
     assert "ONAYSIZ" in on and "gitmez" not in on
     assert "gölge" not in m.startup_message(20, 2, False)
+
+
+def test_signal_message_shows_max_leverage():
+    assert m.max_safe_leverage((0.01102 - 0.01053) / 0.01102) == 13
+    assert m.max_safe_leverage(0.07) == 8 and m.max_safe_leverage(0.001) == 20 and m.max_safe_leverage(0) == 1
+    s = m.Signal(id="X", plan=m._test_plan(), approved=False, shadow=False)
+    txt = m.format_signal(s)
+    assert "kaldıraç (izole)" in txt and "Stop mesafesi en kötü dolumdan %" in txt and len(txt) < 4096

@@ -21,7 +21,8 @@ from qse.core.context import AnalysisContext
 from qse.core.pipeline import PipelineResult, SignalPipeline
 from qse.learning.drift import DriftMonitor
 from qse.models import SignalState, TradePlan
-from qse.notify.strategy_record import is_proven
+from qse.notify.strategy_record import is_proven, observation_reasons
+from qse.planning.risk import max_safe_leverage
 from qse.notify.formatter import event_reply, signal_message, status_line
 from qse.notify.telegram import TelegramManager
 from qse.signals.lifecycle import SignalTracker
@@ -148,7 +149,12 @@ class SignalManager:
         plan.risk.risk_multiplier = dec.risk_multiplier
         plan.setup.meta["decimals"] = ctx.info.price_decimals()
         sig = self.tracker.create(plan, now_ms)
-        sig.meta["risk_pct"] = self.cfg.planning.risk.account_risk_pct
+        rc = self.cfg.planning.risk
+        sig.meta["risk_pct"] = rc.account_risk_pct
+        far = plan.entry.zone_high if plan.direction.sign > 0 else plan.entry.zone_low   # worst fill in the zone
+        if far > 0:
+            sig.meta["max_leverage"] = max_safe_leverage(abs(far - plan.stop.price) / far, rc.maintenance_margin_rate,
+                                                         rc.liquidation_buffer, rc.max_leverage_display)
         self.pending[(sym, dkey)] = sig
         self._index(sig)
         await self.db.save_signal(sig, sig.events)
@@ -195,7 +201,11 @@ class SignalManager:
         self.active[sig.id] = sig
         self.portfolio.open(sig.id, sig.symbol, sig.d, p.risk.risk_multiplier, now_ms)
         self.pipeline.threshold.record_signal(now_ms)
-        held = self.cfg.telegram.unproven_policy == "suppress" and not is_proven(p.setup.strategy)
+        obs = observation_reasons(p)
+        held = bool(obs) and not self.cfg.telegram.send_observations
+        held = held or (self.cfg.telegram.unproven_policy == "suppress" and not is_proven(p.setup.strategy))
+        if obs:
+            sig.meta["observation"] = obs
         if self.shadow_fn() or held:
             sig.meta["shadow"] = True  # tracked and stored for calibration, not sent
         else:
@@ -205,6 +215,7 @@ class SignalManager:
         await self.db.save_signal(sig, [ev])
         log.info("signal published" + (" (shadow)" if sig.meta.get("shadow") else ""), extra={"data": {"id": sig.id, "symbol": sig.symbol, "dir": sig.direction.value,
                                                      "strategy": p.setup.strategy, "score": round(p.score.total, 1),
+                                                     "observation": obs,
                                                      "entry": p.entry.preferred, "stop": p.stop.price,
                                                      "tps": [t.price for t in p.targets]}})
 

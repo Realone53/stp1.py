@@ -17,6 +17,7 @@ from typing import Any
 import numpy as np
 
 from qse.config import AppConfig
+from qse.planning.risk import max_safe_leverage
 from qse.swing.core import (SW_BAR_MS, SwingSetup, SwingSignal, sw_ema, sw_rsi, swing_detect, swing_make_signal,
                             swing_update)
 from qse.utils.timeutil import fmt_ts
@@ -43,6 +44,7 @@ def _sw_px(v: float, dec: int) -> str:
 
 def swing_message(cfg: AppConfig, sig: SwingSignal, tick: float = 0.0) -> str:
     sc = cfg.swing
+    rc = cfg.planning.risk
     dec = _sw_decimals(tick, sig.entry)
     side = "SHORT" if sig.direction < 0 else "LONG"
     risk_pct = sig.risk / sig.entry * 100
@@ -67,6 +69,8 @@ def swing_message(cfg: AppConfig, sig: SwingSignal, tick: float = 0.0) -> str:
         f"{_sw_px(sig.stop, dec)}  ({pct(sig.stop):+.2f}%, {sig.risk / sig.atr:.1f} ATR4h) — beyond the last 3 bars "
         f"{'high' if sig.direction < 0 else 'low'} + 0.5 ATR",
         f"Sizing: risk {sc.risk_pct:g}% of the account → notional ≈ {notional:.0f}% of equity",
+        f"Max leverage: {max_safe_leverage(sig.risk / sig.entry, rc.maintenance_margin_rate, rc.liquidation_buffer, rc.max_leverage_display)}× "
+        "isolated — more can liquidate the position before the stop is reached",
         "",
         "<b>🎯 TAKE PROFIT</b>",
         f"TP1: {_sw_px(sig.tp1, dec)} ({pct(sig.tp1):+.2f}%) — {sc.tp1_r:g}R · close {sig.tp1_frac * 100:.0f}%, then stop → break-even",

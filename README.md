@@ -443,8 +443,23 @@ Ek satırlar (2026-12):
 - **Strateji karnesi**: her mesajda o stratejinin tek başına 4 aylık backtest sonucu (`qse/notify/strategy_record.py`,
   `tools/strategy_study.py --write-record` ile üretilir, elle yazılmaz). Ön-kayıtlı kriteri geçmeyen ya da hiç
   ölçülmemiş strateji başlıkta `⚠️ UNPROVEN STRATEGY … observation only` uyarısı alır.
-- `telegram.unproven_policy`: `mark` (varsayılan — mevcut davranış korunur, uyarıyla gönderilir) veya `suppress`
-  (kanıtsız stratejinin sinyali takip edilir ve SQLite'a yazılır ama Telegram'a gönderilmez).
+- **Gözlem sinyalleri gönderilmez (2026-12-07).** "observation only, not a trade candidate" etiketi alan bir 5m
+  sinyali Telegram'a gitmez: stratejisi ön-kayıtlı testi geçmemişse (UNPROVEN) ya da kalibre modelde EV < 0 ise
+  (NEGATIVE EXPECTED VALUE). Böyle sinyaller yalnızca takip edilir ve SQLite'a gölge kayıt olarak yazılır.
+  - Karar ve mesajdaki uyarılar aynı kuraldan gelir (`observation_reasons`).
+  - Bu kural `planning.risk.min_ev_r` ile EV filtresi kapatılmış olsa bile geçerlidir.
+  - Yine de görmek isteyen `telegram.send_observations: true` yapar; sinyaller o zaman uyarılarla gelir.
+  - Bugünkü karneye göre hiçbir 5m strateji kanıtlı değildir, bu yüzden varsayılan ayarla 5m sinyali
+    **gönderilmez**. Telegram'a yalnızca 4h swing sinyalleri gider.
+- `telegram.unproven_policy`: yalnızca `send_observations: true` iken anlamlıdır. `mark` kanıtsız stratejiyi uyarıyla
+  gönderir, `suppress` onu yine göndermez.
+- **Max leverage satırı**: likidasyon fiyatının stoptan önce gelmemesi için izole marjinde kullanılabilecek en yüksek
+  kaldıraç.
+  - Hesap: likidasyon mesafesi yaklaşık 1/kaldıraç − bakım marjı. Bu mesafe, giriş bölgesinin en kötü
+    ucundan ölçülen stop mesafesinin en az 1,5 katı olmalıdır.
+  - Ayarlar: `planning.risk.maintenance_margin_rate`, `liquidation_buffer`, üst sınır `max_leverage_display`.
+  - Pozisyon riske göre boyutlanırsa (risk ÷ stop mesafesi) stopta kaybedilen tutar kaldıraçtan bağımsızdır.
+    Fazla kaldıraç yalnızca stoptan önce likidasyon riskini ekler.
 - **Book at publication**: yayın anındaki gerçek en iyi bid/ask ve spread (yalnız ≤15 sn tazeyse; yoksa satır hiç
   yazılmaz, uydurulmaz).
 
@@ -720,8 +735,8 @@ yok; spesifikasyondaki "sadece kanıtlananları birleştir" kuralı bu yüzden b
 - Dolan işlem başına maliyet: giriş ~0,05R, TP1'e kadar gidiş-dönüş 0,20–0,27R. 5m stoplar dar olduğu için
   komisyon R'nin büyük kısmını yiyor.
 - Telegram mesajındaki karne satırı bu sonuçları gösterir (`qse/notify/strategy_record.py`, elle yazılmaz).
-  Kanıtsız stratejinin sinyali **⚠️ UNPROVEN STRATEGY** başlığıyla gelir. Hiç göndermemek için
-  `telegram.unproven_policy: suppress` (sinyaller yine izlenir ve SQLite'a yazılır).
+  Kanıtsız stratejinin sinyali varsayılan olarak **gönderilmez**; yalnızca izlenir ve SQLite'a yazılır.
+  `telegram.send_observations: true` ile **⚠️ UNPROVEN STRATEGY** başlığıyla gönderilir.
 - Ölçülmüş tek (küçük) avantaj hâlâ yukarıdaki **4h swing short** modudur.
 
 Yeniden üretmek için:
@@ -854,9 +869,13 @@ perpetual'ları), 85.586 aday, 52.788 yayınlanabilir, **34.529 dolmuş** aday i
   EV ≥ 0 iken Telegram'a yayın (`telegram.publish_mode: calibrated_only`); model yoksa **gölge mod**
   (sinyaller izlenir, SQLite'a yazılır, gönderilmez). Depoya doğrulanmış model
   (`models/calibration-20261127-000920.json`) dahil edildi.
-- Günlük 25–40 sinyal hedefi bu veride **pozitif EV ile karşılanamıyor**. EV kapısını kapatmak için
-  `planning.risk.min_ev_r` çok negatif yapılır (ör. `config.json`: `{"planning": {"risk": {"min_ev_r": -9}}}`);
-  varsayılan eşikle ~37 sinyal/gün üretilir fakat ölçülen beklenti negatiftir. Not: `publish_mode: always`
+- Günlük 25–40 sinyal hedefi bu veride **pozitif EV ile karşılanamıyor**.
+  - EV filtresi `planning.risk.min_ev_r` çok negatif yapılarak kapatılabilir (ör. `config.json`:
+    `{"planning": {"risk": {"min_ev_r": -9}}}`). Varsayılan eşikle ~37 sinyal/gün üretilir, fakat ölçülen beklenti
+    negatiftir.
+  - 2026-12-07'den beri bu sinyaller "gözlem" sayılır ve `telegram.send_observations: true` yapılmadıkça
+    **Telegram'a gönderilmez**. Kullanıcıdan gelen bir örnek (AZTECUSDT LONG, EV −0,13R) bu yoldan gelmiş ve stop olmuştu.
+  - Not: `publish_mode: always`
   tek başına filtreyi gevşetmez — kalibre model aktifken EV kapısı yine uygulanır; yalnızca model yokken gölge
   modu kapatır. Gerçek parayla kullanmadan önce: daha uzun dönem backtest, gölge modda canlı (tick + L2
   kanıtlı) sonuç toplama, sonra yeniden kalibrasyon önerilir. Bu çıktılar yatırım tavsiyesi değildir.
@@ -895,8 +914,9 @@ kural etkisi sürüklenmesiz ilk-geçiş oranlarıyla eşlenir — yaklaşık).
 
 Aynı çalışmada modelin görmediği son 11 günde EV eşiği taraması (mevcut kurallar): EV kapısı kapalı
 24.2 işlem/gün, −0.20R · EV ≥ −0.1: 8.9/gün, −0.18R · EV ≥ −0.05: 3.8/gün, −0.14R · EV ≥ 0: 1.1/gün,
-+0.19R (n=12, anlamlı değil). 4 aylık modelin-görmediği-dönem testinde bu sonuç tekrarlanmadı (yukarıda). Kalibre modelde EV < 0 olan sinyaller Telegram'da
-**"⚠️ NEGATIVE EXPECTED VALUE — observation only"** satırıyla işaretlenir.
++0.19R (n=12, anlamlı değil). 4 aylık modelin-görmediği-dönem testinde bu sonuç tekrarlanmadı (yukarıda). Kalibre modelde EV < 0 olan sinyaller gözlemdir ve
+varsayılan olarak gönderilmez. `telegram.send_observations: true` ile
+**"⚠️ NEGATIVE EXPECTED VALUE — observation only"** satırıyla gönderilir.
 
 ## Bilinen sınırlamalar
 

@@ -4703,6 +4703,16 @@ class Telegram:
                 fut.set_result(mid)
 
 
+def max_safe_leverage(stop_frac: float, maintenance_margin: float = 0.01, buffer: float = 1.5, cap: float = 20.0) -> int:
+    """Highest isolated-margin leverage whose liquidation price stays at least `buffer` x the stop distance away
+    (liquidation distance ~ 1/leverage - maintenance margin rate; fees ignored), at most `cap`, at least 1.
+    Sized from the risk (risk / stop distance) the loss at the stop does not depend on the leverage; more
+    leverage only adds the risk of being liquidated before the stop."""
+    if stop_frac <= 0:
+        return 1
+    return int(max(1.0, min(cap, 1.0 / (buffer * stop_frac + maintenance_margin))))
+
+
 def re_strip_tags(text: str) -> str:
     out, depth = [], 0
     for ch in text:
@@ -4761,6 +4771,10 @@ def format_signal(s: Signal, live: dict[str, Any] | None = None) -> str:
     L.append(f"Giriş bölgesi: <code>{pfmt(p.zone_lo, tick)} – {pfmt(p.zone_hi, tick)}</code>")
     L.append(f"İdeal limit: <code>{pfmt(p.entry, tick)}</code> (fiyatı kovalamayın)")
     L.append(f"Stop: <code>{pfmt(p.stop, tick)}</code> (yapısal; spread + kayma + volatilite payı dahil)")
+    far = p.zone_hi if s.d > 0 else p.zone_lo                   # the worst fill inside the entry zone
+    stop_frac = abs(far - p.stop) / far if far > 0 else 0.0
+    L.append(f"Stop mesafesi en kötü dolumdan %{stop_frac * 100:.2f} · en fazla <b>{max_safe_leverage(stop_frac)}x</b> "
+             "kaldıraç (izole); fazlası stoptan önce likidasyon riski taşır")
     for k, ((tp, why), r) in enumerate(zip(p.targets, p.tp_net_r)):
         L.append(f"TP{k + 1}: <code>{pfmt(tp, tick)}</code> · net {r:+.2f}R · %{p.alloc[k] * 100:.0f} · {e(why)}")
     L.append(f"Net R/R (TP1, maliyet sonrası): {p.tp_net_r[0]:.2f} · maliyet {p.cost_r:.2f}R · spread {p.spread_bps:.1f} bps")

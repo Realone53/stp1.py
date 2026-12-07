@@ -187,7 +187,7 @@ def test_swing_message_and_replies():
     msg = swing_message(cfg, s, 0.01)
     for part in ("SWING SIGNAL — SHORT (4h)", "#TESTUSDT", "Entry: 100.00", "102.00  (+2.00%", "TP1: 98.00 (-2.00%)",
                  "TP2: 95.00 (-5.00%)", "RSI14 back below 60 (63 → 58)", "Time exit:", s.id, "Not a guarantee",
-                 "notional ≈ 12% of equity"):
+                 "notional ≈ 12% of equity", "Max leverage: 20× isolated"):
         assert part in msg, part
     assert "%80" not in msg and "%90" not in msg and "guaranteed" not in msg.lower()
     swing_update(cfg.swing, s, _bars((100, 100.2, 97.9, 98)))

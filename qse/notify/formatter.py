@@ -110,6 +110,9 @@ def signal_message(sig: Signal, status_line: str | None = None) -> str:
     lines.append(f"Basis: {esc(st.reason)}")
     lev = r.leverage_needed
     lines.append(f"Sizing: {r.risk_multiplier * 100:.0f}% of base risk → notional ≈ {lev:.1f}× equity per {sig.meta.get('risk_pct', 1.0):g}% account risk")
+    if sig.meta.get("max_leverage"):
+        lines.append(f"Max leverage: {int(sig.meta['max_leverage'])}× isolated — more can liquidate the position before "
+                     "the stop is reached")
     lines += ["", "<b>🎯 TAKE PROFIT</b>"]
     for i, t in enumerate(p.targets):
         lines.append(f"TP{i + 1}: {px(sig, t.price)} ({'+' if long_ else '-'}{t.pct:.2f}%) — {t.rr_gross:.2f}R — {esc(t.reason)}")

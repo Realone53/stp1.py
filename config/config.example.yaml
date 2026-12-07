@@ -237,6 +237,11 @@ planning:
     min_tp1_net_pct: 0.12
     min_tp1_cost_multiple: 3.0
     max_cost_to_risk: 0.08         # reject when fees+slippage exceed 8% of the risk (too-tight stop)
+    # "Max leverage" line: highest isolated leverage whose liquidation stays >= liquidation_buffer x the stop
+    # distance away (from the far edge of the entry zone), capped at max_leverage_display
+    maintenance_margin_rate: 0.01
+    liquidation_buffer: 1.5
+    max_leverage_display: 20.0
     move_stop_to_be_after_tp1: true
     # profit protection before TP1 (0 = off; see README "Çıkış yönetimi" — measured EV-neutral)
     be_trigger_r: 0.0            # stop -> break-even once +X R is reached
@@ -245,7 +250,6 @@ planning:
     scale_out_r: 0.0             # take scale_out_frac off at +X R, then protect the rest
     scale_out_frac: 0.5
     max_hold_bars_5m: 48
-    max_leverage_display: 20.0
 scoring:
   weights:
     structure: 20.0
@@ -341,9 +345,12 @@ telegram:
   max_attempts: 6
   dry_run: false
   publish_mode: calibrated_only
-  # unproven_policy: what to do with a strategy that has not passed the pre-registered backtest test
-  # (qse/notify/strategy_record.py). mark = send with an "UNPROVEN STRATEGY" banner (default),
-  # suppress = track and store it, but do not send it to Telegram.
+  # send_observations: a 5m signal is a trade candidate only when its strategy passed the pre-registered
+  # backtest (qse/notify/strategy_record.py) and, with a calibrated model, its EV is not negative. Other signals
+  # ("observation only, not a trade candidate") are tracked and stored but NOT sent, unless this is true.
+  send_observations: false
+  # unproven_policy (only with send_observations: true): mark = send unproven strategies with an
+  # "UNPROVEN STRATEGY" banner, suppress = still do not send them.
   unproven_policy: mark
 database:
   path: data/qse.sqlite3

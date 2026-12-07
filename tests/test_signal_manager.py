@@ -7,6 +7,7 @@ from qse.config import AppConfig
 from qse.core.context import ContextBuilder
 from qse.core.pipeline import SignalPipeline
 from qse.models import SignalState, SymbolInfo
+from qse.notify import strategy_record as SR
 from qse.signals.manager import SignalManager
 from qse.signals.portfolio import PortfolioManager
 from qse.storage.database import Database
@@ -39,7 +40,13 @@ class FakeTG:
         pass
 
 
-def test_manager_flow(tmp_path):
+PROVEN = {"n": 412, "win": 0.55, "avg_r": 0.08, "ci": [0.01, 0.15], "proven": True}
+
+
+def test_manager_flow(tmp_path, monkeypatch):
+    # a trade candidate: the strategy passed the backtest (observations are not sent, see test_strategy_record)
+    monkeypatch.setattr(SR, "STRATEGY_RECORD", {"fvg_continuation": PROVEN})
+
     async def run():
         cfg = AppConfig()
         db = Database(str(tmp_path / "m.sqlite3"))
@@ -59,6 +66,7 @@ def test_manager_flow(tmp_path):
         # price comes near the entry -> armed and published
         await mgr.on_minute("TESTUSDT", 100.5, T0 + 60_000)
         assert len(tg.sent) == 1 and "QUANT SIGNAL — LONG" in tg.sent[0]
+        assert "Max leverage: " in tg.sent[0] and "UNPROVEN" not in tg.sent[0]
         sig = next(iter(mgr.active.values()))
         assert sig.state is SignalState.ENTRY_ARMED and sig.telegram_msg_id == 1
         # ticks: fill (trade-through), TP1, then protective stop
@@ -129,7 +137,9 @@ def test_shadow_mode_tracks_but_does_not_send(tmp_path):
     asyncio.run(run())
 
 
-def test_profit_protection_is_announced_and_closes_flat(tmp_path):
+def test_profit_protection_is_announced_and_closes_flat(tmp_path, monkeypatch):
+    monkeypatch.setattr(SR, "STRATEGY_RECORD", {"fvg_continuation": PROVEN})
+
     async def run():
         cfg = AppConfig()
         cfg.planning.risk.be_trigger_r = 1.0

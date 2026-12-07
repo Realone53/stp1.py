@@ -116,6 +116,17 @@ class RiskEngine:
         return entry.preferred * entry_fee_rate(rc, entry.execution) + entry.expected_slippage + tp1 * rc.maker_fee
 
 
+def max_safe_leverage(stop_frac: float, maintenance_margin: float = 0.01, buffer: float = 1.5,
+                      cap: float = 20.0) -> int:
+    """Highest isolated-margin leverage whose liquidation price stays at least ``buffer`` x the stop distance
+    away from the entry (liquidation distance ~ 1/leverage - maintenance margin rate; fees ignored), at most
+    ``cap`` and at least 1. With position size taken from the risk (risk / stop distance) the loss at the stop
+    does not depend on the leverage; too much leverage only adds the risk of liquidation before the stop."""
+    if stop_frac <= 0:
+        return 1
+    return int(max(1.0, min(cap, 1.0 / (buffer * stop_frac + maintenance_margin))))
+
+
 @dataclass(frozen=True, slots=True)
 class Protection:
     """Pre-TP1 profit protection in R units: price reaching ``trigger_r`` (gross) moves the stop to
