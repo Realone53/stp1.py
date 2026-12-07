@@ -57,6 +57,7 @@ import csv
 import dataclasses
 import enum
 import gzip
+import heapq
 import hashlib
 import html
 import io
@@ -78,6 +79,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -209,6 +211,26 @@ class EngineSettings:
 
 
 @dataclass
+class QualitySettings:
+    """Live publishing policy (pre-registered in reports/adaptive_research/preregistration.md).
+    adaptive: a setup is sent when the learning scorecard's expected net R for it (strategy/direction ->
+              regime -> coin, recent trades weigh more) reaches the threshold; a run of losing SENT signals
+              raises the threshold automatically (brake), recovered results lower it again.
+    approved: only strategies that passed the research holdout test (plus `telegram.send_unapproved`).
+    all:      every setup that passes the trade planner (no quality gate)."""
+    policy: str = "adaptive"
+    half_life_days: float = 90.0         # a trade closed 90 days ago counts half as much as one closed now
+    shrink_k: float = 30.0               # small samples are pulled toward the parent cell (in trades)
+    ev_min: float = 0.05                 # send when the expected net R per filled trade is at least this
+    brake_window: int = 40               # the last N closed SENT trades drive the brake
+    brake_levels: list[list[float]] = field(default_factory=lambda: [[-0.15, 0.05], [-0.30, 0.10]])
+    grade_a: float = 0.15
+    grade_b: float = 0.10
+    daily_report: bool = True            # Telegram summary of the sent signals' results once a day (UTC)
+    daily_report_hour_utc: int = 0
+
+
+@dataclass
 class ResearchSettings:
     cache_dir: str = str(DEFAULT_CACHE)
     archive_url: str = "https://data.binance.vision"
@@ -245,6 +267,7 @@ class Settings:
     plan: PlanSettings = field(default_factory=PlanSettings)
     engine: EngineSettings = field(default_factory=EngineSettings)
     research: ResearchSettings = field(default_factory=ResearchSettings)
+    quality: QualitySettings = field(default_factory=QualitySettings)
 
 
 _SECRET_ENV = {
@@ -3864,6 +3887,134 @@ V2_SCORECARD: dict[str, list[float]] = {'ALL': [2497, -219.5142, 1010],
  'tr_break_retest:SHORT|WEAK_DOWNTREND': [57, 5.5832, 30]}
 # <<< v2 evidence
 
+# =================================================================================================
+# Adaptive quality gate: the live publishing policy. It learns from every closed trade of every detector
+# (time-decayed hierarchical scorecard) and decides which setups reach Telegram. The live engine and the
+# walk-forward replay (`python stp5m.py adaptive`) use exactly this code.
+# =================================================================================================
+
+class AdaptiveScorecard:
+    """Scorecard over every detector with exponential forgetting: a trade closed `half_life_days` ago counts
+    half as much as one closed now, so the estimate follows the market instead of averaging all history.
+    Hierarchy and shrinkage as in Scorecard: all trades -> strategy/direction -> + regime -> + coin.
+    Cells: [effective trades, effective sum of net R, effective wins, reference time (ms)]."""
+
+    def __init__(self, half_life_days: float = 90.0, k: float = SC_K, cells: dict[str, Any] | None = None):
+        self.h = float(half_life_days) * DAY if half_life_days and half_life_days > 0 else 0.0
+        self.k = float(k)
+        self.cells: dict[str, list[float]] = {key: [float(x) for x in v] for key, v in (cells or {}).items()}
+
+    keys = staticmethod(Scorecard.keys)
+
+    def _f(self, dt: float) -> float:
+        return 1.0 if self.h <= 0 or dt <= 0 else 0.5 ** (dt / self.h)
+
+    def add(self, strategy: str, d: int, regime: str, symbol: str, r: float, t: int) -> None:
+        r = float(r)
+        for key in self.keys(strategy, d, regime, symbol):
+            c = self.cells.get(key)
+            if c is None:
+                c = self.cells[key] = [0.0, 0.0, 0.0, float(t)]
+            if t >= c[3]:
+                f = self._f(t - c[3])
+                c[0], c[1], c[2], c[3] = c[0] * f, c[1] * f, c[2] * f, float(t)
+                w = 1.0
+            else:
+                w = self._f(c[3] - t)              # reported late: counts as of its own close time
+            c[0] += w
+            c[1] += w * r
+            c[2] += w if r > 0 else 0.0
+
+    def cell(self, key: str, t: int) -> tuple[float, float, float]:
+        c = self.cells.get(key)
+        if c is None:
+            return 0.0, 0.0, 0.0
+        f = self._f(t - c[3])
+        return c[0] * f, c[1] * f, c[2] * f
+
+    def estimate(self, strategy: str, d: int, regime: str, symbol: str, t: int) -> dict[str, Any]:
+        kg, ks, kr, ky = self.keys(strategy, d, regime, symbol)
+        n0, s0, _ = self.cell(kg, t)
+        prior = s0 / n0 if n0 > 1e-9 else 0.0
+        out: dict[str, Any] = {}
+        for nm, key in (("setup", ks), ("regime", kr), ("coin", ky)):
+            n, sm, w = self.cell(key, t)
+            prior = (sm + self.k * prior) / (n + self.k)
+            out[nm] = {"n": n, "avg_r": sm / n if n > 1e-9 else None, "win": w / n if n > 1e-9 else None}
+        out["ev"] = prior
+        return out
+
+    def snapshot(self, t: int, min_n: float = 0.05) -> dict[str, list[float]]:
+        """Every cell decayed to time t; cells that faded below min_n effective trades are dropped."""
+        out = {}
+        for key, c in self.cells.items():
+            n, sm, w = self.cell(key, t)
+            if n >= min_n or key == "ALL":
+                out[key] = [round(n, 4), round(sm, 4), round(w, 4)]
+        return out
+
+    @classmethod
+    def from_snapshot(cls, snap: dict[str, list[float]], t: int, half_life_days: float,
+                      k: float) -> "AdaptiveScorecard":
+        return cls(half_life_days, k, {key: [v[0], v[1], v[2], float(t)] for key, v in snap.items()})
+
+
+class QualityGate:
+    """Decides, deterministically, whether a planned setup is sent:
+    expected net R per filled trade (AdaptiveScorecard, as of the decision time) >= threshold.
+    Threshold = ev_min, raised by the brake while the last `brake_window` closed SENT trades average below a
+    brake level (e.g. mean < -0.15R -> +0.05R, mean < -0.30R -> +0.10R); it returns to ev_min by itself once
+    those results recover. Grades: A >= grade_a, B >= grade_b, otherwise C."""
+
+    def __init__(self, Q: QualitySettings, sc: AdaptiveScorecard | None = None):
+        self.Q = Q
+        self.sc = sc if sc is not None else AdaptiveScorecard(Q.half_life_days, Q.shrink_k)
+        self.recent: deque[float] = deque(maxlen=max(1, int(Q.brake_window)))
+        self.learned = 0
+
+    def learn(self, strategy: str, d: int, regime: str, symbol: str, r: float, t_exit: int) -> None:
+        """A closed (filled) shadow trade: every setup the planner accepted is tracked alone, sent or not."""
+        self.sc.add(strategy, int(d), regime or "RANGE", symbol, float(r), int(t_exit))
+        self.learned += 1
+
+    def sent_closed(self, r: float) -> None:
+        """A closed (filled) trade of a signal that was actually sent to Telegram."""
+        self.recent.append(float(r))
+
+    def level(self) -> tuple[float, int, float | None]:
+        """(current EV threshold, brake step: 0 = normal, mean net R of the recent sent trades)."""
+        thr, step = float(self.Q.ev_min), 0
+        m = float(np.mean(self.recent)) if self.recent else None
+        if self.Q.brake_window > 0 and m is not None and len(self.recent) >= self.Q.brake_window:
+            for j, (lim, add) in enumerate(self.Q.brake_levels):
+                if m < float(lim):
+                    thr, step = float(self.Q.ev_min) + float(add), j + 1
+        return thr, step, m
+
+    def grade(self, ev: float) -> str:
+        return "A" if ev >= self.Q.grade_a else "B" if ev >= self.Q.grade_b else "C"
+
+    def evaluate(self, strategy: str, d: int, regime: str, symbol: str, t: int) -> dict[str, Any]:
+        est = self.sc.estimate(strategy, int(d), regime or "RANGE", symbol, int(t))
+        thr, step, m = self.level()
+        est.update(ok=bool(est["ev"] >= thr), thr=thr, brake=step, recent_avg_r=m, grade=self.grade(est["ev"]))
+        return est
+
+
+def adaptive_scorecard_embedded(Q: QualitySettings) -> AdaptiveScorecard:
+    """The scorecard written by the last `adaptive --write-scorecard` run (compressed below), as of ADAPTIVE_ASOF."""
+    snap: dict[str, list[float]] = {}
+    if ADAPTIVE_SCORECARD_Z:
+        snap = json.loads(zlib.decompress(base64.b64decode("".join(ADAPTIVE_SCORECARD_Z))).decode())
+    return AdaptiveScorecard.from_snapshot(snap, ADAPTIVE_ASOF, Q.half_life_days, Q.shrink_k)
+
+
+# >>> adaptive evidence: written by `python stp5m.py adaptive --write-scorecard`; do not edit by hand
+ADAPTIVE_ASOF = 0
+ADAPTIVE_EVIDENCE: dict[str, Any] = {}
+ADAPTIVE_SCORECARD_Z: list[str] = []
+# <<< adaptive evidence
+
 
 # =================================================================================================
 # Signal state machine — the SAME rules drive the live engine and the backtest
@@ -5804,6 +5955,385 @@ def write_v2_approvals(res: dict[str, Any], py_path: Path) -> int:
     b = src.index("\n# <<< v2 evidence\n", a) + len("\n# <<< v2 evidence")
     py_path.write_text(src[:a] + block + src[b:], encoding="utf-8")
     return len(approved)
+
+
+# =================================================================================================
+# Adaptive policy research: chronological walk-forward of the live publishing policy
+# (rules: reports/adaptive_research/preregistration.md)
+# =================================================================================================
+
+ADAPTIVE_EV_BINS = [(-1e9, -0.20), (-0.20, -0.10), (-0.10, 0.0), (0.0, 0.05), (0.05, 0.10), (0.10, 0.15), (0.15, 1e9)]
+ADAPTIVE_MIN_N = 100
+
+
+def shadow_trades(recs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """What the live shadow book closes: each strategy/direction alone, one signal per symbol at a time;
+    filled and closed trades only, in the order their results became known."""
+    groups: dict[tuple[str, int], list[dict[str, Any]]] = defaultdict(list)
+    for x in recs:
+        groups[(x["strategy"], int(x["dir"]))].append(x)
+    out = []
+    for g in groups.values():
+        out += [x for x in replay(g) if x["filled"] and x["final_state"] == "CLOSED" and x["exit_t"]]
+    out.sort(key=lambda x: (int(x["exit_t"]), x["symbol"], x["strategy"], int(x["dir"])))
+    return out
+
+
+def adaptive_replay(recs: list[dict[str, Any]], E: EngineSettings, Q: QualitySettings, start: int,
+                    end: int) -> tuple[list[dict[str, Any]], list[dict[str, Any]], QualityGate]:
+    """The live adaptive policy, bar by bar, starting from an EMPTY memory at `start`. Before every decision
+    the gate learns only what had finished strictly before it: closed shadow trades -> scorecard, closed sent
+    trades -> brake. Candidates of one bar are ranked by expected R, then the live portfolio rules apply
+    (one signal per symbol, cooldown after a stop, caps at publication time).
+    Returns (sent signals, every candidate with its estimate, the gate at the end)."""
+    gate = QualityGate(Q)
+    recs = [x for x in recs if start <= x["t"] < end]
+    learn = shadow_trades(recs)
+    li = 0
+    sent_heap: list[tuple[int, int, float]] = []
+    cands = sorted(recs, key=lambda r: (r["t"], r["symbol"], r["strategy"], int(r["dir"])))
+    busy: dict[str, int] = {}
+    cool: dict[str, int] = {}
+    live: list[dict[str, Any]] = []
+    accepted: list[dict[str, Any]] = []
+    pending: list[tuple[int, int, dict[str, Any]]] = []
+    evaluated: list[dict[str, Any]] = []
+    seq = 0
+
+    def end_t(x: dict[str, Any]) -> int:
+        return int(x["exit_t"]) if x["final_state"] in ("CLOSED", "CANCELLED", "EXPIRED") and x["exit_t"] else 1 << 62
+
+    def publish_until(t: int) -> None:
+        nonlocal seq
+        pending.sort(key=lambda z: (z[0], z[1]))
+        while pending and pending[0][0] <= t:
+            pt, _, x = pending.pop(0)
+            live[:] = [y for y in live if end_t(y) > pt]
+            nd = sum(1 for y in live if y["dir"] == x["dir"])
+            if len(live) >= E.max_active or nd >= E.max_per_direction:
+                busy[x["symbol"]] = pt
+                continue
+            live.append(x)
+            accepted.append(x)
+            if x["filled"] and x["final_state"] == "CLOSED" and x["exit_t"]:
+                seq += 1
+                heapq.heappush(sent_heap, (int(x["exit_t"]), seq, float(x["r"])))
+            if x["filled"] and str(x["reason"]).startswith("stop"):
+                cool[x["symbol"]] = end_t(x) + E.cooldown_after_stop_min * MIN1
+
+    def advance(t: int) -> None:
+        nonlocal li
+        while li < len(learn) and int(learn[li]["exit_t"]) < t:
+            y = learn[li]
+            gate.learn(y["strategy"], int(y["dir"]), y["regime"], y["symbol"], float(y["r"]), int(y["exit_t"]))
+            li += 1
+        while sent_heap and sent_heap[0][0] < t:
+            gate.sent_closed(heapq.heappop(sent_heap)[2])
+
+    i = 0
+    while i < len(cands):
+        t = cands[i]["t"]
+        j = i
+        while j < len(cands) and cands[j]["t"] == t:
+            j += 1
+        publish_until(t)
+        advance(t)
+        ok = []
+        for x in cands[i:j]:
+            q = gate.evaluate(x["strategy"], int(x["dir"]), x["regime"], x["symbol"], t)
+            y = dict(x)
+            y["gate"] = {"ev": q["ev"], "grade": q["grade"], "thr": q["thr"], "brake": q["brake"], "ok": q["ok"]}
+            evaluated.append(y)
+            if q["ok"]:
+                ok.append(y)
+        ok.sort(key=lambda y: -y["gate"]["ev"])
+        for y in ok:
+            sym = y["symbol"]
+            if busy.get(sym, 0) > t or cool.get(sym, 0) > t:
+                continue
+            busy[sym] = end_t(y)
+            if y["published"] and y["publish_t"] is not None:
+                seq += 1
+                pending.append((int(y["publish_t"]), seq, y))
+        i = j
+    publish_until(1 << 62)
+    return accepted, evaluated, gate
+
+
+def _in(recs: list[dict[str, Any]], a: int, b: int) -> list[dict[str, Any]]:
+    return [x for x in recs if a <= x["t"] < b]
+
+
+def _months(a: int, b: int) -> list[tuple[int, int]]:
+    out, m = [], a
+    while m < b:
+        n = _next_month(m)
+        out.append((m, min(n, b)))
+        m = n
+    return out
+
+
+def analyze_adaptive(recs: list[dict[str, Any]], S: Settings, start: int, end: int,
+                     windows: list[tuple[str, int, int]]) -> dict[str, Any]:
+    """windows: the evaluation windows [(name, a, b)], all inside [start, end) (the time before the first one
+    is the learning warm-up)."""
+    E, Q = S.engine, S.quality
+    sent, evald, gate = adaptive_replay(recs, E, Q, start, end)
+    days = {nm: (b - a) / DAY for nm, a, b in windows}
+    tot_days = sum(days.values())
+
+    def pick(xs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [x for x in xs if any(a <= x["t"] < b for _, a, b in windows)]
+    out: dict[str, Any] = {"period": {"start": utc(start, "%Y-%m-%d"), "end": utc(end, "%Y-%m-%d"),
+                                      "windows": [[nm, utc(a, "%Y-%m-%d"), utc(b, "%Y-%m-%d")] for nm, a, b in windows]},
+                           "quality": dataclasses.asdict(Q), "engine": {"max_active": E.max_active,
+                           "max_per_direction": E.max_per_direction, "cooldown_after_stop_min": E.cooldown_after_stop_min}}
+    out["sent"] = {nm: metrics(_in(sent, a, b), days[nm]) for nm, a, b in windows}
+    out["sent"]["combined"] = metrics(pick(sent), tot_days)
+    allow_all = (lambda x: True)
+    base = portfolio_replay([x for x in recs if start <= x["t"] < end], E, start, end, allow_all)
+    out["unfiltered"] = {nm: metrics(_in(base, a, b), days[nm]) for nm, a, b in windows}
+    out["unfiltered"]["combined"] = metrics(pick(base), tot_days)
+    # verdict (pre-registered): positive evidence or experimental
+    c = out["sent"]["combined"]
+    fails = []
+    if c["filled"] < ADAPTIVE_MIN_N:
+        fails.append(f"only {c['filled']} filled sent signals (< {ADAPTIVE_MIN_N})")
+    if not (c["avg_r"] is not None and c["avg_r"] > 0):
+        fails.append(f"mean {fnum(c['avg_r'], 3)}R <= 0")
+    if not (c["ci95"] and c["ci95"][0] > 0):
+        fails.append("95% CI includes zero" if c["ci95"] else "no CI")
+    for nm, _, _ in windows:
+        w = out["sent"][nm]
+        if not (w["avg_r"] is not None and w["avg_r"] > 0):
+            fails.append(f"{nm} mean {fnum(w['avg_r'], 3)}R")
+    out["verdict"] = {"positive": not fails, "fails": fails}
+    # months
+    out["months"] = []
+    for nm, a, b in windows:
+        for ma, mb in _months(a, b):
+            m = metrics(_in(sent, ma, mb), (mb - ma) / DAY)
+            u = metrics(_in(base, ma, mb), (mb - ma) / DAY)
+            out["months"].append({"month": utc(ma, "%Y-%m"), "sent": m, "unfiltered": u})
+    # calibration: does a higher estimate mean a better result? (every candidate that became a shadow trade)
+    sh_keys = {(x["symbol"], x["strategy"], int(x["dir"]), x["t"]) for x in
+               shadow_trades([x for x in recs if start <= x["t"] < end])}
+    cal = []
+    ev_sh = [y for y in pick(evald) if (y["symbol"], y["strategy"], int(y["dir"]), y["t"]) in sh_keys]
+    for lo, hi in ADAPTIVE_EV_BINS:
+        g = [y for y in ev_sh if lo <= y["gate"]["ev"] < hi]
+        r = np.array([y["r"] for y in g], float)
+        cal.append({"lo": lo, "hi": hi, "n": len(g), "avg_r": float(r.mean()) if len(r) else None,
+                    "win": float(np.mean(r > 0)) if len(r) else None,
+                    "ci95": day_cluster_ci(np.array([y["fill_t"] // DAY for y in g]), r) if len(g) >= 10 else None})
+    out["calibration"] = cal
+    # who was sent: strategies, grades, brake steps (evaluation windows)
+    sp = pick(sent)
+    by_st: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for x in sp:
+        by_st[f"{x['strategy']}:{'LONG' if x['dir'] > 0 else 'SHORT'}"].append(x)
+    out["strategies"] = sorted(({"key": k, **{kk: metrics(v, tot_days)[kk] for kk in
+                                ("signals", "filled", "win_rate", "avg_r", "net_r")}} for k, v in by_st.items()),
+                               key=lambda z: -z["signals"])
+    out["grades"] = {g: metrics([x for x in sp if x["gate"]["grade"] == g], tot_days) for g in ("A", "B", "C")}
+    out["brake"] = {str(s_): sum(1 for x in sp if x["gate"]["brake"] == s_) for s_ in range(len(Q.brake_levels) + 1)}
+    # sensitivity (information only: the live default is the pre-registered setting above)
+    sens = []
+    variants = [("ev_min 0.00", {"ev_min": 0.0}), ("ev_min 0.10", {"ev_min": 0.10}), ("ev_min 0.15", {"ev_min": 0.15}),
+                ("fren kapalı", {"brake_window": 0}), ("yarı ömür 60 gün", {"half_life_days": 60.0}),
+                ("yarı ömür 180 gün", {"half_life_days": 180.0}), ("unutma yok", {"half_life_days": 0.0}),
+                ("büzülme k=60", {"shrink_k": 60.0})]
+    for lab, ch in variants:
+        Qv = dataclasses.replace(Q, **ch)
+        sv, _, _ = adaptive_replay(recs, E, Qv, start, end)
+        row = {"label": lab, "combined": metrics(pick(sv), tot_days)}
+        for nm, a, b in windows:
+            row[nm] = metrics(_in(sv, a, b), days[nm])
+        sens.append(row)
+    out["sensitivity"] = sens
+    # the scorecard the live engine starts from: every shadow trade of the whole period, as of `end`
+    sc = AdaptiveScorecard(Q.half_life_days, Q.shrink_k)
+    for y in shadow_trades([x for x in recs if start <= x["t"] < end]):
+        sc.add(y["strategy"], int(y["dir"]), y["regime"], y["symbol"], float(y["r"]), int(y["exit_t"]))
+    out["asof"] = int(end)
+    out["scorecard"] = sc.snapshot(end)
+    out["n_setups"] = len([x for x in recs if start <= x["t"] < end])
+    out["n_shadow"] = len(sh_keys)
+    out["gate_end"] = {"learned": gate.learned, "level": list(gate.level())}
+    return out
+
+
+def _mrow(m: dict[str, Any]) -> str:
+    return (f"{m['signals_per_day']:.1f} | {_pct(m['fill_rate'])} | {m['filled']} | {_pct(m['win_rate'])} | {_pct(m['tp1'])} | "
+            f"{fnum(m['avg_r'], 3)} | {_ci(m['ci95'])} | {m['net_r']:+.1f} | {m['max_dd_r']:.1f}")
+
+
+def write_report_adaptive(res: dict[str, Any], path: Path, quality: dict[str, Any]) -> None:
+    P, Qd = res["period"], res["quality"]
+    L: list[str] = []
+    a = L.append
+    a("# Adaptif kalite kapısı: ileri test (walk-forward) raporu\n")
+    a("Canlı yayın politikası olduğu gibi, geçmiş veride **gün gün** çalıştırıldı. Kapı başlangıçta hiçbir şey "
+      "bilmez; her karardan önce yalnızca o ana kadar **kapanmış** işlemleri öğrenir. Kurallar ön-kayıtta "
+      "(`preregistration.md`) sonuçlardan önce sabitlendi.\n")
+    a(f"- Çalışma aralığı: {P['start']} → {P['end']} (ilk pencereden önceki süre öğrenme ısınmasıdır, sayılmaz).")
+    a("- Değerlendirme pencereleri: " + "; ".join(f"**{nm}** {x} → {y}" for nm, x, y in P["windows"]) + ".")
+    a(f"- 18 dedektörün hepsi; her gün önceki günün hacmine göre ilk 20 kripto USDT-M perpetual. Kurulum: "
+      f"{res['n_setups']:,}; gölge işlem (öğrenme verisi): {res['n_shadow']:,}.")
+    a(f"- Kapı: beklenen net R (dolan işlem başına) ≥ {Qd['ev_min']:+.2f}R; yarı ömür {Qd['half_life_days']:.0f} gün; "
+      f"büzülme k = {Qd['shrink_k']:.0f}; fren: son {Qd['brake_window']} gönderilen işlemin ortalaması "
+      + ", ".join(f"< {lim:+.2f}R ise eşik +{add:.2f}R" for lim, add in Qd["brake_levels"]) + ".")
+    a("- Maliyetler ve sonuç birimi diğer raporlarla aynı: komisyon, kayma, spread varsayımı ve gerçek funding dahil "
+      "net R (tam stop = −1R).\n")
+    v = res["verdict"]
+    a("## Karar\n")
+    if v["positive"]:
+        a("**Pozitif kanıt:** ön-kayıtlı şartların hepsi sağlandı. Canlı mesajlar 'ileri testte pozitif' etiketiyle gider.\n")
+    else:
+        a("**Pozitif kanıt yok** (" + "; ".join(v["fails"]) + "). Kullanıcı sinyal istediği için canlı mesajlar yine "
+          "gönderilir, ama **DENEYSEL** etiketi ve aşağıdaki ölçülmüş sayılarla.\n")
+    a("## Gönderilen sinyaller (canlı portföy kurallarıyla)\n")
+    a("| Pencere | Sinyal/gün | Dolum oranı | Dolum | Kazanma | TP1 | Ort. R | %95 GA | Toplam R | Maks. DD (R) |")
+    a("|---|---|---|---|---|---|---|---|---|---|")
+    for nm in [w[0] for w in P["windows"]] + ["combined"]:
+        a(f"| {'toplam' if nm == 'combined' else nm} | {_mrow(res['sent'][nm])} |")
+    a("\n## Karşılaştırma: kapı olmadan (her kurulum, aynı portföy kuralları)\n")
+    a("| Pencere | Sinyal/gün | Dolum oranı | Dolum | Kazanma | TP1 | Ort. R | %95 GA | Toplam R | Maks. DD (R) |")
+    a("|---|---|---|---|---|---|---|---|---|---|")
+    for nm in [w[0] for w in P["windows"]] + ["combined"]:
+        a(f"| {'toplam' if nm == 'combined' else nm} | {_mrow(res['unfiltered'][nm])} |")
+    a("\n## Aylık\n")
+    a("| Ay | Kapı: sinyal/gün | Kapı: dolum | Kapı: kazanma | Kapı: ort. R | Kapı: toplam R | Kapısız: ort. R |")
+    a("|---|---|---|---|---|---|---|")
+    for m in res["months"]:
+        s_, u = m["sent"], m["unfiltered"]
+        a(f"| {m['month']} | {s_['signals_per_day']:.1f} | {s_['filled']} | {_pct(s_['win_rate'])} | {fnum(s_['avg_r'], 3)} | "
+          f"{s_['net_r']:+.1f} | {fnum(u['avg_r'], 3)} |")
+    a("\n## Kalibrasyon: tahmin sonucu öngörüyor mu?\n")
+    a("Değerlendirme pencerelerindeki her gölge işlem, karar anındaki tahmine göre gruplandı. Tahmin işe yarıyorsa "
+      "gerçekleşen ortalama R soldan sağa artmalıdır.\n")
+    a("| Tahmini beklenti | İşlem | Gerçekleşen ort. R | Kazanma | %95 GA |")
+    a("|---|---|---|---|---|")
+    for c in res["calibration"]:
+        lo = "−∞" if c["lo"] < -1e8 else f"{c['lo']:+.2f}"
+        hi = "+∞" if c["hi"] > 1e8 else f"{c['hi']:+.2f}"
+        a(f"| [{lo}, {hi}) | {c['n']} | {fnum(c['avg_r'], 3)} | {_pct(c['win'])} | {_ci(c['ci95'])} |")
+    a("\n## Gönderilenler: strateji ve kalite notu\n")
+    a("| Strateji:yön | Sinyal | Dolum | Kazanma | Ort. R | Toplam R |")
+    a("|---|---|---|---|---|---|")
+    for z in res["strategies"]:
+        a(f"| {z['key']} | {z['signals']} | {z['filled']} | {_pct(z['win_rate'])} | {fnum(z['avg_r'], 3)} | {z['net_r']:+.1f} |")
+    a("")
+    a("| Not | Sinyal | Dolum | Kazanma | Ort. R | %95 GA |")
+    a("|---|---|---|---|---|---|")
+    for g, m in res["grades"].items():
+        a(f"| {g} | {m['signals']} | {m['filled']} | {_pct(m['win_rate'])} | {fnum(m['avg_r'], 3)} | {_ci(m['ci95'])} |")
+    a("")
+    a("Fren: " + ", ".join(f"seviye {k}: {n} sinyal" for k, n in res["brake"].items()) + " (karar anındaki seviye).\n")
+    a("## Duyarlılık (bilgi amaçlı; canlı varsayılan yukarıdaki ön-kayıtlı ayardır)\n")
+    wn = [w[0] for w in P["windows"]]
+    a("| Varyant | Sinyal/gün | Dolum | Kazanma | Ort. R | %95 GA | " + " | ".join(f"{n} ort. R" for n in wn) + " |")
+    a("|---|---|---|---|---|---|" + "---|" * len(wn))
+    for row in res["sensitivity"]:
+        c = row["combined"]
+        a(f"| {row['label']} | {c['signals_per_day']:.1f} | {c['filled']} | {_pct(c['win_rate'])} | {fnum(c['avg_r'], 3)} | "
+          f"{_ci(c['ci95'])} | " + " | ".join(fnum(row[n]["avg_r"], 3) for n in wn) + " |")
+    a("\n## Veri kalitesi\n")
+    for nm, q in quality.items():
+        a(f"- {nm}: {q['jobs']} iş; OI olan {q['with_oi']}, bookDepth olan {q['with_depth']}, funding olan "
+          f"{q['with_funding']}; 1m bar {q['bars_1m']:,}, eksik 1m bar {q['gaps_1m']:,} (doldurulmadı).")
+    a("- Arşivde spread geçmişi ve likidasyon akışı yok; derinlik teyidi ±%1 kümülatif dengesizliktir.\n")
+    path.write_text("\n".join(L) + "\n", encoding="utf-8")
+
+
+def write_adaptive_block(res: dict[str, Any], py_path: Path) -> None:
+    """Rewrite the adaptive evidence block of this file (live scorecard as of the end of the study + evidence)."""
+    import pprint
+    c = res["sent"]["combined"]
+    ev = {"period": f"{res['period']['windows'][0][1]} .. {res['period']['windows'][-1][2]}",
+          "windows": [w[0] for w in res["period"]["windows"]], "positive": res["verdict"]["positive"],
+          "fails": res["verdict"]["fails"], "signals_per_day": round(c["signals_per_day"], 2), "filled": c["filled"],
+          "win": None if c["win_rate"] is None else round(c["win_rate"], 4),
+          "tp1": None if c["tp1"] is None else round(c["tp1"], 4),
+          "avg_r": None if c["avg_r"] is None else round(c["avg_r"], 4),
+          "ci": None if not c["ci95"] else [round(c["ci95"][0], 4), round(c["ci95"][1], 4)],
+          "quality": {k: res["quality"][k] for k in ("ev_min", "half_life_days", "shrink_k", "brake_window")}}
+    z = base64.b64encode(zlib.compress(json.dumps(res["scorecard"], separators=(",", ":"), sort_keys=True).encode(), 9)).decode()
+    chunks = [z[i:i + 100] for i in range(0, len(z), 100)]
+    block = ("# >>> adaptive evidence: written by `python stp5m.py adaptive --write-scorecard`; do not edit by hand\n"
+             f"ADAPTIVE_ASOF = {int(res['asof'])}\n"
+             f"ADAPTIVE_EVIDENCE: dict[str, Any] = {pprint.pformat(ev, width=110, sort_dicts=True)}\n"
+             "ADAPTIVE_SCORECARD_Z: list[str] = [\n" + "".join(f"    {ch!r},\n" for ch in chunks) + "]\n"
+             "# <<< adaptive evidence")
+    src = py_path.read_text(encoding="utf-8")
+    a = src.index("\n# >>> adaptive evidence:") + 1
+    b = src.index("\n# <<< adaptive evidence\n", a) + len("\n# <<< adaptive evidence")
+    py_path.write_text(src[:a] + block + src[b:], encoding="utf-8")
+
+
+def _quality_summary(results: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    quality = {}
+    for nm in results:
+        q = {"jobs": len(results[nm]), "with_oi": 0, "with_depth": 0, "with_funding": 0, "gaps_1m": 0, "bars_1m": 0}
+        for r in results[nm]:
+            qq = r.get("quality") or {}
+            q["with_oi"] += bool(qq.get("oi"))
+            q["with_depth"] += bool(qq.get("depth"))
+            q["with_funding"] += bool(qq.get("funding"))
+            q["gaps_1m"] += int(qq.get("gaps_1m") or 0)
+            q["bars_1m"] += int(qq.get("bars_1m") or 0)
+        quality[nm] = q
+    return quality
+
+
+def cmd_adaptive(args: argparse.Namespace) -> int:
+    S = settings_from_args(args)
+    setup_logging(S.engine.log_level, None)
+    S.research.strategies = list(STRATEGY_NAMES)
+    rs = S.research
+    blocks = [("y2025h2", parse_day(args.a_start), parse_day(args.a_end) + DAY),
+              ("y2026", parse_day(args.b_start), parse_day(args.b_end) + DAY)]
+    windows = [("2025-H2", parse_day(args.a_eval), blocks[0][2]), ("2026", blocks[1][1], blocks[1][2])]
+    if not (blocks[0][1] < windows[0][1] < blocks[0][2] <= blocks[1][1] < blocks[1][2]):
+        print("dates must satisfy a-start < a-eval < a-end < b-start < b-end")
+        return 2
+    out_dir = Path(args.out)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    store = ArchiveStore(args.cache or rs.cache_dir, rs.archive_url)
+    workers = args.workers or rs.workers or max(1, os.cpu_count() or 1)
+
+    def say(msg: str) -> None:
+        print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
+    results: dict[str, list[dict[str, Any]]] = {}
+    for nm, a, b in blocks:
+        sub = out_dir / nm
+        u = research_universe(store, S, a, b, sub, say)
+        jobs = make_jobs(u, S, str(store.root), rs.use_book_depth and not args.no_depth)
+        say(f"{nm}: {len(jobs)} jobs over {len({j.symbol for j in jobs})} symbols")
+        if not args.no_download:
+            prefetch(store, jobs, S, say)
+        store.klines(S.universe.context_symbol, "1m", a - rs.warmup_days * DAY, b + DAY)
+        results[nm] = run_phase1(jobs, workers, sub / "records.jsonl.gz", say)
+    say("walk-forward replay of the live policy")
+    recs = [r for nm in results for res in results[nm] for r in res["records"]]
+    res = analyze_adaptive(recs, S, blocks[0][1], blocks[1][2], windows)
+    res["data_quality"] = _quality_summary(results)
+    res["generated"] = utc(now_ms(), "%Y-%m-%d %H:%M UTC")
+    sc = res.pop("scorecard")
+    (out_dir / "results.json").write_text(json.dumps(_jsonable(res), indent=1))
+    res["scorecard"] = sc
+    write_report_adaptive(res, out_dir / "report.md", res["data_quality"])
+    say(f"report: {out_dir / 'report.md'}")
+    if args.write_scorecard:
+        write_adaptive_block(res, Path(__file__).resolve())
+        say(f"live scorecard ({len(sc)} cells, as of {utc(res['asof'], '%Y-%m-%d')}) and evidence written into "
+            f"{Path(__file__).name}")
+    for nm in [w[0] for w in windows] + ["combined"]:
+        m = res["sent"][nm]
+        say(f"{nm:9s} sent {m['signals_per_day']:.1f}/day filled={m['filled']} win={_pct(m['win_rate'])} "
+            f"avgR={fnum(m['avg_r'], 3)} CI={_ci(m['ci95'])}")
+    say("verdict: " + ("POSITIVE" if res["verdict"]["positive"] else "experimental (" + "; ".join(res["verdict"]["fails"]) + ")"))
+    return 0
 
 
 def cmd_confluence(args: argparse.Namespace) -> int:
@@ -7916,6 +8446,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--smoke", type=int, default=0, help="run only the first N dev jobs and print counts (no analysis)")
     p.add_argument("--out", default=str(HERE / "reports" / "confluence_research"))
     p.add_argument("--write-approvals", action="store_true", help="write the result into the v2 evidence block of this file")
+    p = sub.add_parser("adaptive", help="walk-forward test of the live adaptive quality gate (all detectors)")
+    p.add_argument("--a-start", default="2025-07-01", help="first block (learning starts here, empty memory)")
+    p.add_argument("--a-eval", default="2025-09-01", help="evaluation starts here (before: learning warm-up)")
+    p.add_argument("--a-end", default="2025-12-31", help="inclusive")
+    p.add_argument("--b-start", default="2026-03-01")
+    p.add_argument("--b-end", default="2026-11-30", help="inclusive")
+    p.add_argument("--cache", default=None, help="archive cache directory")
+    p.add_argument("--workers", type=int, default=0)
+    p.add_argument("--no-download", action="store_true")
+    p.add_argument("--no-depth", action="store_true")
+    p.add_argument("--out", default=str(HERE / "reports" / "adaptive_research"))
+    p.add_argument("--write-scorecard", action="store_true",
+                   help="write the live scorecard and the evidence into the adaptive block of this file")
     p = sub.add_parser("report", help="live forward results stored in SQLite")
     p.add_argument("--db", default=None)
     p = sub.add_parser("setup", help="change the Telegram token / chat id (in secrets.json if it exists, else .env)")
@@ -7960,6 +8503,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_research(args)
     if args.cmd == "confluence":
         return cmd_confluence(args)
+    if args.cmd == "adaptive":
+        return cmd_adaptive(args)
     if args.cmd == "backtest":
         return cmd_backtest(args)
     if args.cmd == "report":
