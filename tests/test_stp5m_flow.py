@@ -372,3 +372,19 @@ def test_live_flow_signal_publish_restart_and_close(tmp_path, monkeypatch):
     assert sum(T.T_TEST in t and "DENEYSEL · AKIŞ" in t for t in texts) == 1, "publication was sent again"
     close = [x for x in tg_http.messages if "kapandı (stop)" in x["text"] and T.T_TEST in x["text"]]
     assert len(close) == 1 and close[0].get("reply_to_message_id") == 100 + tg_http.messages.index(my_pub) + 1
+
+
+def test_example_config_loads_and_keeps_credentials_out(monkeypatch):
+    """stp5m_config.example.json (the file sent to the user as stp5m_config.json) loads with the real loader,
+    holds no credential and selects the flow engine with the detectors in shadow."""
+    for names in m._SECRET_ENV.values():
+        for n in names:
+            monkeypatch.delenv(n, raising=False)
+    p = ROOT / "stp5m_config.example.json"
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    assert "bot_token" not in raw.get("telegram", {}) and "chat_id" not in raw.get("telegram", {})
+    assert "api_key" not in raw.get("binance", {})
+    S = m.load_settings(p, dotenv=None, secrets=None)
+    assert S.quality.policy == "shadow" and S.flow.enabled and S.flow.publish and S.flow.per_day_raw == 160
+    assert S.universe.top_n == 20                                 # the research universe was the daily top 20
+    assert S.telegram.bot_token == "" and S.telegram.chat_id == ""

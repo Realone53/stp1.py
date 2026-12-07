@@ -1,0 +1,33 @@
+{
+  "universe": {
+    "top_n": 20,
+    "min_quote_volume": 20000000,
+    "max_spread_bps": 8.0
+  },
+  "telegram": {
+    "enabled": true,
+    "send_updates": true,
+    "send_unapproved": false
+  },
+  "engine": {
+    "log_level": "INFO",
+    "health_log_s": 60
+  },
+  "quality": {
+    "policy": "shadow",
+    "daily_report": true,
+    "daily_report_hour_utc": 0
+  },
+  "flow": {
+    "enabled": true,
+    "publish": true,
+    "per_day_raw": 160,
+    "window_days": 7,
+    "atr_min_bps": 40,
+    "stop_atr": 3.0,
+    "target_x": 1.5,
+    "hold_bars": 24,
+    "metrics_delay_min": 15,
+    "log_round": true
+  }
+}
