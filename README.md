@@ -15,8 +15,10 @@ analiz platformu.
 > **Yeni: `stp5m.py`.** Sıfırdan yazılmış, bağımsız 5m motoru. Ön-kayıtlı geçmiş testte 30 strateji/yön
 > çiftinin hiçbiri onay kuralını geçemedi. Sonra eklenen v2 konfluens motorları (15m likidite süpürme + reclaim
 > + mikro BOS, 15m trend kırılım/retest + order flow, 15m Bat/AB=CD PRZ) da 2025-H2 saklı testinde 6 çiftin
-> hiçbirinde onay alamadı: filtresiz 10.8 sinyal/gün, ortalama −0.110R. Bu yüzden varsayılan ayarla Telegram'a
-> işlem sinyali göndermez, yalnızca gölge kayıt tutar. Ayrıntı: [STP5M](#stp5m-stp5mpy-sıfırdan-yazılmış-5m-sinyal-motoru).
+> hiçbirinde onay alamadı: filtresiz 10.8 sinyal/gün, ortalama −0.110R. Varsayılan yayın politikası artık
+> geçmiş sonuçlardan öğrenen bir kalite kapısıdır ve **sinyal gönderir**. Ama ileri testi zararda: 3.6 sinyal/gün,
+> %26 kazanma, ort. −0.199R/işlem. Bu yüzden her mesaj "🧪 DENEYSEL" etiketi ve bu sayılarla gelir.
+> Ayrıntı: [STP5M](#stp5m-stp5mpy-sıfırdan-yazılmış-5m-sinyal-motoru).
 
 ---
 
@@ -45,7 +47,43 @@ analiz platformu.
 
 > **Emir yok.** Dosyada Binance'e emir gönderen, kaldıraç değiştiren veya hesap okuyan **hiçbir kod yoktur**. Testte bu kontrol edilir: `test_no_order_placing_code`. Yalnızca halka açık piyasa verisi kullanılır. API anahtarı gerekmez ve hiçbir isteğe eklenmez.
 
-### En güncel: v2 konfluens motorları (likidite süpürme, trend kırılım/retest, 15m PRZ) — ölçülmüş sonuç
+### En güncel: yayın politikası = öğrenen kalite kapısı (Telegram'a sinyal gönderir) — ölçülmüş sonuç
+
+Varsayılan ayarla `stp5m.py` artık sinyal gönderir. Hangi kurulumun gideceğine, geçmiş sonuçlardan öğrenen deterministik bir kalite kapısı karar verir. Kurallar, değerlendirme çalıştırılmadan önce commit edildi (`c103f3f`): [`preregistration.md`](reports/adaptive_research/preregistration.md). Rapor [`report.md`](reports/adaptive_research/report.md) dosyasındadır.
+
+**Zincir**
+1. **18 dedektör** her 5m kapanışında çalışır: BOS/CHoCH/MSS, likidite süpürme + reclaim, kırılım + retest, başarısız kırılım, arz/talep, FVG, bayrak/flama, ikili tepe/dip, OBO, harmonikler, likidasyon süpürmesi, 1h trend geri çekilmesi ve v2'nin 3 motoru.
+2. **Planlayıcı** giriş bölgesini, yapısal stopu ve TP1–TP3'ü sabit yüzdeyle değil, ATR, yapı ve likidite seviyelerinden hesaplar. Maliyet sonrası R/R kapısını geçemeyen kurulum atılır.
+3. **Puan kartı** (`AdaptiveScorecard`), gönderilsin gönderilmesin her kurulumu gölge işlem olarak izler.
+   - Kapanan her işlemin net R'sini kurulum → rejim → coin hiyerarşisine ekler.
+   - Küçük örnekleri bir üst seviyeye doğru büzer (k = 30).
+   - Eski sonuçları unutur: 90 gün önceki işlem yarı ağırlıktadır.
+4. **Kapı** (`QualityGate`): tahmini beklenti (dolan işlem başına net R) ≥ +0.05R ise sinyal gönderilir. Aynı barda birden fazla aday varsa en yüksek beklentili seçilir. Not: A ≥ +0.15R, B ≥ +0.10R, C diğerleri.
+5. **Fren (otomatik müdahale):** son 40 gönderilen işlemin ortalaması −0.15R'nin altına inerse eşik +0.10R'ye, −0.30R'nin altına inerse +0.15R'ye yükselir. Sonuçlar düzelince eşik kendiliğinden iner.
+6. **Telegram mesajı:** kalite notu, politikanın ölçülmüş geçmişi ve puan kartının bu kurulum, bu rejim ve bu coin için bildiği. Her gün 00:05 UTC'de dünün ve son 30 günün sonuçları ile kapının durumu (eşik, fren) ayrıca gönderilir.
+
+**Ölçülen sonuç** (canlı kuralların gün gün tekrarı; kapı boş hafızayla başlar ve yalnızca o ana kadar kapanmış işlemleri bilir; 2025-09 → 2025-12 ve 2026-03 → 2026-11, ücretler dahil)
+
+| | Sinyal/gün | Dolum | Kazanma | Ort. R | %95 GA | Toplam R |
+|---|---|---|---|---|---|---|
+| Kalite kapısı (canlı varsayılan) | 3.6 | 890 | %26 | −0.199 | [−0.305, −0.099] | −177.5 |
+| Kapı yok (her kurulum) | 118.6 | 30,514 | %28 | −0.175 | [−0.192, −0.157] | −5,338 |
+
+- **Kapı sinyal sayısını 33 kat azaltıyor, ama işlem başına sonucu iyileştirmiyor.**
+- **Kalibrasyon:** tahmin kovaları (−0.20R'nin altından +0.15R'nin üstüne kadar) gerçekleşen ortalamada hep −0.12…−0.19R veriyor. Bir kurulumun, rejimin veya coinin geçmiş sonucu gelecekteki sonucunu öngörmüyor.
+- **Duyarlılık** (bilgi amaçlı): yalnızca eşik +0.15R ve k = 60 varyantları pozitif (+0.01 ve +0.08R). Ama ikisinde de 2025-H2 derin negatif, güven aralıkları sıfırı içeriyor ve günde 1'den az sinyal var. Sonuçtan sonra seçmek veri gözetlemesi olur; seçilmedi.
+- **Karar:** ön-kayıtlı "pozitif kanıt" şartı sağlanmadı. Sinyaller kullanıcı istediği için gönderilir, ama başlıkta **🧪 DENEYSEL · KALİTE X** ve şu satırla: "ileri test: 3.6 sinyal/gün · %26 kazanma · ort. −0.20R/işlem → geçmişte zarar ettirdi, kanıt yok".
+- **Canlı başlangıç:** gömülü puan kartıyla (2026-12-01 itibarıyla) yalnızca birkaç strateji/rejim hücresi eşiği geçiyor. Bunlar lq_sweep_mss SHORT (aralık ve zayıf yükseliş), failed_break SHORT (güçlü düşüş) ve head_shoulders SHORT (zayıf yükseliş). Günde az sinyal beklenir.
+
+**Ayar** (`stp5m_config.json`; token, chat ID ve diğer ayarlar korunur)
+- `{"quality": {"policy": "adaptive"}}`: varsayılan, kalite kapısı.
+- `{"quality": {"policy": "approved"}}`: yalnızca araştırma onayı alan stratejiler. Şu an hiçbiri yok, yani Telegram'a işlem sinyali gitmez.
+- `{"quality": {"policy": "all"}}`: planlayıcıyı geçen her kurulum, günde yaklaşık 120 sinyal.
+- Adaptif politikada `telegram.send_unapproved` kullanılmaz.
+
+**Yeniden üretmek:** `python stp5m.py adaptive --cache data_cache --workers 4 [--write-scorecard]`. Veri önbellekteyken kayıtlar yaklaşık 4–5 dakikada üretilir; tekrar ve rapor yaklaşık 40 saniye sürer.
+
+### v2 konfluens motorları (likidite süpürme, trend kırılım/retest, 15m PRZ) — ölçülmüş sonuç
 
 Bu bölüm, 15m bağlam + 5m tetik + order flow teyidi üzerine kurulan üç yeni motoru ve ölçülen sonuçlarını özetler. Kurallar ve kabul kuralı sonuçlar hesaplanmadan önce yazıldı ve commit edildi (`b30e309`): [`preregistration.md`](reports/confluence_research/preregistration.md). Tam rapor [`report.md`](reports/confluence_research/report.md), sayısal özet `results.json` dosyasındadır.
 
@@ -305,13 +343,14 @@ python stp5m.py selftest        # 12 yerleşik kontrol, ağ gerekmez
 python stp5m.py research --start 2026-03-01 --split 2026-08-01 --end 2026-11-30 [--write-approvals]
 python stp5m.py backtest --start 2026-10-01 --end 2026-11-30 [--strategy fvg_retest,sweep_reclaim]
 python stp5m.py confluence --cache data_cache --workers 4 [--write-approvals]   # v2 motorları: dev walk-forward + 2025-H2 saklı test
+python stp5m.py adaptive --cache data_cache --workers 4 [--write-scorecard]     # canlı yayın politikasının (kalite kapısı) ileri testi
 ```
 
 Gereksinim: Python ≥ 3.10 ve `numpy`. `certifi` isteğe bağlıdır; Android'de TLS sertifikaları için önerilir.
 
 ### Testler (bu ortamda çalıştırıldı)
 
-`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 31/31 GEÇTİ. `pytest tests/test_stp5m_v2.py`: 18/18 GEÇTİ. Depodaki diğer testler: 86/86 GEÇTİ (toplam 135).
+`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 31/31 GEÇTİ. `pytest tests/test_stp5m_v2.py`: 18/18 GEÇTİ. `pytest tests/test_stp5m_adaptive.py`: 14/14 GEÇTİ. Depodaki diğer testler: 86/86 GEÇTİ (toplam 149).
 
 | Kontrol | Ne doğrular |
 |---|---|
@@ -330,6 +369,7 @@ Gereksinim: Python ≥ 3.10 ve `numpy`. `certifi` isteğe bağlıdır; Android'd
 | Canlı motor uçtan uca (pytest) | Sahte Binance/Telegram ile şu zincir doğrulanır: WS kline + depth → 5m analiz → yayın → dolum → WS kopması ve yeniden bağlanma → motor işlemin ortasında durur → yeniden başlatmada kapalıyken oluşan barlar REST'ten işlenir (TP1, başabaş stop). Sonuçta tam 5 mesaj gider ve hiçbiri tekrar edilmez. |
 | Boşluk doldurma + gölge (pytest) | WS'de kaybolan 1m bar REST'ten alınır. Onaysız kurulum yalnızca gölge kayıt olur, Telegram'a gitmez. |
 | v2 motorları (pytest) | A/B/C dedektörleri toplu ve bar-bar modda aynı sonucu verir; verinin önekinde aynı kurulumlar çıkar (gelecek verisi yok); likidite havuzları süpürülmemiş ve sıralıdır; TP1 sınırı, skor bileşenleri, puan kartı büzülmesi, walk-forward'un yalnızca geçmişi kullanması, kabul kuralı, kanıt bloğunun yeniden yazılması ve mesaj satırları. |
+| Kalite kapısı (pytest) | Unutma (yarı ömür) ve büzülme matematiği; kapı ve fren seviyeleri; ileri test tekrarında her kararın yalnızca o andan önce kapanmış işlemleri kullanması; fren sonrası daha az gönderim; kanıt bloğunun yazılıp geri okunması; canlı motorda kapıdan geçen kurulumun "DENEYSEL · KALİTE" başlığıyla gönderilmesi; kapanan gölge işlemden öğrenme, gönderilen işlemden fren; günlük raporun günde bir kez gitmesi; SQLite'tan yeniden başlatma. |
 | Güvenlik (pytest) | Emir/hesap kodu yoktur; `.env` diğer satırları ve değişken adlarını korur; kimlik bilgileri işçi süreçlere ve raporlara girmez. |
 | secrets.json (pytest) | Okuma sırası ortam > secrets.json > .env; `BINANCE_API_SECRET` gibi bilinmeyen anahtarlar yüklenmez; `setup` diğer anahtarları ve isimleri korur; `check` değerleri yalnızca maskeli gösterir, sahte Telegram API'sine karşı yalnızca okuma çağrıları yapar, `--send-test` tek mesaj gönderir. |
 

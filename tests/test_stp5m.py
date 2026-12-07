@@ -481,6 +481,7 @@ def _settings(db: Path) -> m.Settings:
     S.universe.top_n, S.universe.min_quote_volume, S.universe.refresh_min = 2, 1.0, 600.0
     S.engine.history_5m, S.engine.history_15m, S.engine.history_1h, S.engine.history_1m = 600, 200, 60, 300
     S.engine.db_path = str(db)
+    S.quality.daily_report = False                           # tested on its own (test_stp5m_adaptive.py)
     return S
 
 
@@ -503,6 +504,7 @@ def test_live_engine_end_to_end(tmp_path, monkeypatch):
     async def phase_a():
         hub = Hub()
         S = _settings(tmp_path / "e2e.sqlite3")
+        S.quality.policy = "approved"
         rest = FakeRest(data, lambda: clock["t"])
         eng = m.LiveEngine(S, rest=rest, tg=m.Telegram(S.telegram, http=tg_http), connect=hub.connect,
                            clock=lambda: clock["t"])
@@ -573,6 +575,7 @@ def test_live_engine_end_to_end(tmp_path, monkeypatch):
     async def phase_b():
         hub = Hub()
         S = _settings(tmp_path / "e2e.sqlite3")
+        S.quality.policy = "approved"
         rest = FakeRest(data, lambda: clock["t"])
         eng = m.LiveEngine(S, rest=rest, tg=m.Telegram(S.telegram, http=tg_http), connect=hub.connect,
                            clock=lambda: clock["t"])
@@ -615,6 +618,7 @@ def test_live_engine_gap_backfill_and_shadow(tmp_path, monkeypatch):
     async def go():
         hub = Hub()
         S = _settings(tmp_path / "g.sqlite3")
+        S.quality.policy = "approved"                         # research approvals only (no quality gate)
         rest = FakeRest(data, lambda: clock["t"])
         eng = m.LiveEngine(S, rest=rest, tg=m.Telegram(S.telegram, http=tg_http), connect=hub.connect,
                            clock=lambda: clock["t"])

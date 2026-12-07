@@ -282,8 +282,10 @@ def test_v2_signal_message_has_confluence_and_quality_lines():
     p.setup.evidence = ["15m dip 0.40 ATR süpürüldü", "mikro BOS"]
     p.setup.meta = {"of": ["hacim anomalisi", "CVD uyumsuzluğu"], "of_max": 6}
     s = m.Signal(id="V2", plan=p, approved=True, shadow=False)
-    q = m.Scorecard({"ALL": [10, 1.0, 5], "lq_sweep_mss:LONG": [10, 1.0, 5]}).estimate("lq_sweep_mss", 1, "WEAK_UPTREND", "TESTUSDT")
-    txt = m.format_signal(s, {"quality": q})
+    sc = m.AdaptiveScorecard.from_snapshot({"ALL": [10, 1.0, 5], "lq_sweep_mss:LONG": [10, 1.0, 5]}, 0, 90.0, 30.0)
+    g = m.QualityGate(m.QualitySettings(), sc)
+    p.setup.meta["gate"] = m.gate_meta(g.evaluate("lq_sweep_mss", 1, "WEAK_UPTREND", "TESTUSDT", 0))
+    txt = m.format_signal(s, {})
     assert "Konfluens" in txt and "Order flow teyidi: 2/6" in txt and "Kalite kontrol" in txt
     assert "Bu coinde (TESTUSDT): kayıt yok" in txt and "Tahmini beklenti" in txt
     assert txt.count("<b>") == txt.count("</b>") and len(txt) < 4096

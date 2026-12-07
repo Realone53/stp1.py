@@ -1,6 +1,7 @@
 """Adaptive quality gate: decayed scorecard, brake, walk-forward replay (causality), evidence block."""
 from __future__ import annotations
 
+import asyncio
 import re
 import shutil
 import sys
@@ -189,3 +190,203 @@ def test_analyze_adaptive_and_evidence_block(tmp_path):
     import zlib
     snap = json.loads(zlib.decompress(base64.b64decode("".join(ns["ADAPTIVE_SCORECARD_Z"]))).decode())
     assert snap["ALL"][0] == pytest.approx(res["scorecard"]["ALL"][0])
+
+
+# ----------------------------------------------------------------------------- live engine
+sys.path.insert(0, str(ROOT / "tests"))
+import test_stp5m as T  # noqa: E402
+
+
+def _positive_scorecard(t: int) -> m.AdaptiveScorecard:
+    snap = {"ALL": [200.0, 40.0, 120.0], "fake_test:LONG": [200.0, 40.0, 120.0]}
+    return m.AdaptiveScorecard.from_snapshot(snap, t, 90.0, 30.0)
+
+
+NEG_EVIDENCE = {"period": "2025-09-01 .. 2026-12-01", "positive": False, "signals_per_day": 3.6, "win": 0.26,
+                "avg_r": -0.199, "ci": [-0.305, -0.099], "filled": 890, "fails": ["mean -0.199R <= 0"]}
+
+
+def test_live_adaptive_policy_sends_gated_setup_and_learns(tmp_path, monkeypatch):
+    """Default policy: a setup whose learned expectation clears the gate is sent with the DENEYSEL grade header,
+    the quality lines and the policy's measured record; every closed shadow trade is learned."""
+    start = 1_780_012_800_000
+    hist_end = start + 3 * m.DAY
+    btc = m.synthetic_1m(3.1, seed=41, start=start, price=60000.0)
+    alt = m.synthetic_1m(3.1, seed=42, start=start, price=50.0)
+    data = {"BTCUSDT": btc, T.T_TEST: alt}
+    clock = {"t": hist_end + 1000}
+    t_det = hist_end + 2 * m.MIN5
+    monkeypatch.setattr(m, "DETECTORS", {"fake_test": T.FakeDetector(t_det)})
+    monkeypatch.setattr(m, "APPROVED", {})
+    monkeypatch.setattr(m, "ADAPTIVE_EVIDENCE", NEG_EVIDENCE)
+    monkeypatch.setattr(m, "adaptive_scorecard_embedded", lambda Q: _positive_scorecard(hist_end))
+    monkeypatch.setattr(m, "target_levels", lambda F, i, d, entry, hints, only_hints=False: list(hints))
+    tg_http = T.FakeTelegramHTTP()
+
+    async def go():
+        hub = T.Hub()
+        S = T._settings(tmp_path / "a.sqlite3")
+        assert S.quality.policy == "adaptive"                 # the default
+        rest = T.FakeRest(data, lambda: clock["t"])
+        eng = m.LiveEngine(S, rest=rest, tg=m.Telegram(S.telegram, http=tg_http), connect=hub.connect,
+                           clock=lambda: clock["t"])
+        task = asyncio.create_task(eng.run())
+        await T._until(lambda: hub.connects["market"] >= 1 and hub.connects["public"] >= 1)
+        for sym in ("BTCUSDT", T.T_TEST):
+            hub.push("public", f"{sym.lower()}@depth@500ms",
+                     {"e": "depthUpdate", "s": sym, "E": 0, "U": 999, "u": 1001, "pu": 998, "b": [], "a": []})
+        await T._until(lambda: all(eng.syms[s].book.synced for s in ("BTCUSDT", T.T_TEST)))
+        k0 = int(np.searchsorted(btc.t, hist_end))
+        for k in range(k0, k0 + 10):
+            clock["t"] = int(btc.t[k]) + m.MIN1 + 1000
+            for sym, b in (("BTCUSDT", btc), (T.T_TEST, alt)):
+                row = {f: (float(getattr(b, f)[k]) if f != "t" else int(b.t[k])) for f in m.BAR_FIELDS}
+                hub.push("market", f"{sym.lower()}@kline_1m", T._ws_kline(sym, row))
+            await T._until(lambda: eng.syms["BTCUSDT"].last_1m_t == int(btc.t[k]))
+        await T._until(lambda: any(not s.shadow for s in eng.active.values()) or
+                       eng.store.db.execute("SELECT COUNT(*) FROM signals WHERE shadow=0").fetchone()[0] >= 1, timeout=20)
+        real = eng.store.db.execute("SELECT id, approved FROM signals WHERE shadow=0").fetchall()
+        shadow = eng.store.db.execute("SELECT COUNT(*) FROM signals WHERE shadow=1").fetchone()[0]
+        # a closed shadow trade teaches the gate; a closed sent trade feeds the brake
+        sig = next(s for s in eng.active.values() if s.shadow)
+        n0, rec0 = eng.gate.learned, len(eng.gate.recent)
+        sig.state, sig.fill_t, sig.exit_t, sig.close_reason = m.SState.CLOSED, clock["t"], clock["t"], "stop loss"
+        eng.handle_events(sig, [m.Event(clock["t"], "state", "CLOSED", "stop loss", {})], None)
+        learned = eng.gate.learned - n0
+        rs = next((s for s in eng.active.values() if not s.shadow), None)
+        if rs is not None:
+            rs.publish_t = rs.publish_t or clock["t"]
+            rs.state, rs.fill_t, rs.exit_t, rs.close_reason = m.SState.CLOSED, clock["t"], clock["t"], "stop loss"
+            eng.handle_events(rs, [m.Event(clock["t"], "state", "CLOSED", "stop loss", {})], None)
+        eng.request_stop()
+        assert await task == 0
+        eng.store.close()
+        return real, shadow, learned, len(eng.gate.recent) - rec0, rs is not None
+
+    real, shadow, learned, recent_added, had_real = asyncio.run(go())
+    assert real and all(ap == 0 for _, ap in real) and shadow >= 1
+    assert learned == 1
+    assert had_real and recent_added == 1
+    pubs = [x["text"] for x in tg_http.messages if "LIMIT giriş" in x["text"]]
+    assert len(pubs) == 1
+    txt = pubs[0]
+    assert txt.startswith("🧪 <b>DENEYSEL · KALİTE A</b>") and "zarar ettirdi" in txt and "Kalite kontrol" in txt
+    assert "Tahmini beklenti" in txt and "ONAYSIZ" not in txt.split("\n")[0]
+    assert txt.count("<b>") == txt.count("</b>") and len(txt) < 4096
+
+
+def test_select_real_policies():
+    class P:
+        def __init__(self, score):
+            self.score = score
+    good = (P(50), False, {"ok": True, "ev": 0.20})
+    ok2 = (P(90), False, {"ok": True, "ev": 0.06})
+    bad = (P(99), False, {"ok": False, "ev": -0.3})
+    appr = (P(10), True, {"ok": False, "ev": -0.1})
+    cands = [bad, ok2, good, appr]
+    assert m.select_real(cands, "adaptive", False) == [appr, good, ok2]
+    assert m.select_real(cands, "approved", False) == [appr]
+    assert m.select_real(cands, "approved", True) == [bad, ok2, good, appr]
+    assert m.select_real(cands, "all", False) == [bad, ok2, good, appr]
+
+
+def test_signal_header_by_policy(monkeypatch):
+    monkeypatch.setattr(m, "ADAPTIVE_EVIDENCE", NEG_EVIDENCE)
+    p = m._test_plan()
+    sc = _positive_scorecard(0)
+    g = m.QualityGate(m.QualitySettings(), sc)
+    p.setup.meta["gate"] = m.gate_meta(g.evaluate("fake_test", 1, "RANGE", "TESTUSDT", 0))
+    txt = m.format_signal(m.Signal(id="A", plan=p, approved=False, shadow=False), {})
+    assert txt.startswith("🧪 <b>DENEYSEL · KALİTE A</b>") and "3.6 sinyal/gün" in txt and "-0.20R/işlem" in txt
+    assert "Bu kurulum: ≈200 işlem" in txt and "Bu coinde (TESTUSDT): kayıt yok" in txt
+    p.setup.meta["gate"]["ok"] = False
+    txt = m.format_signal(m.Signal(id="B", plan=p, approved=False, shadow=False), {})
+    assert txt.startswith("⚠️ <b>ONAYSIZ STRATEJİ</b>")
+    txt = m.format_signal(m.Signal(id="C", plan=p, approved=True, shadow=False), {})
+    head = txt.split("\n")[0]
+    assert "ONAYSIZ" not in head and "DENEYSEL" not in head and head.startswith("<b>TESTUSDT</b>")
+    monkeypatch.setattr(m, "ADAPTIVE_EVIDENCE", {**NEG_EVIDENCE, "positive": True, "avg_r": 0.12, "ci": [0.02, 0.2]})
+    p.setup.meta["gate"]["ok"] = True
+    txt = m.format_signal(m.Signal(id="D", plan=p, approved=False, shadow=False), {})
+    assert txt.startswith("✅ <b>KALİTE A</b>") and "zarar" not in txt.split("\n")[1]
+
+
+def test_startup_message_adaptive(monkeypatch):
+    monkeypatch.setattr(m, "ADAPTIVE_EVIDENCE", NEG_EVIDENCE)
+    msg = m.startup_message(20, 0, True, "adaptive", (0.10, 1, -0.2))
+    assert "öğrenen kalite kapısı" in msg and "+0.10R" in msg and "fren seviyesi 1" in msg and "DENEYSEL" in msg
+    assert "hepsi" in m.startup_message(20, 0, False, "all")
+
+
+def test_daily_report_text_and_once_per_day(tmp_path):
+    day0 = m.parse_day("2026-12-08")
+    y = day0 - DAY
+    rows = [
+        {"id": "a", "symbol": "X", "strategy": "s", "dir": 1, "shadow": 0, "state": "CLOSED", "publish_t": y + 1,
+         "fill_t": y + 2, "exit_t": y + 3, "r": 1.5},
+        {"id": "b", "symbol": "X", "strategy": "s", "dir": 1, "shadow": 0, "state": "CLOSED", "publish_t": y + 5,
+         "fill_t": y + 6, "exit_t": y + 7, "r": -1.0},
+        {"id": "c", "symbol": "X", "strategy": "s", "dir": 1, "shadow": 0, "state": "CANCELLED", "publish_t": y + 9,
+         "fill_t": None, "exit_t": y + 10, "r": None},
+        {"id": "d", "symbol": "Y", "strategy": "s", "dir": -1, "shadow": 1, "state": "CLOSED", "publish_t": y + 1,
+         "fill_t": y + 2, "exit_t": y + 3, "r": -0.5},
+    ]
+    g = m.QualityGate(m.QualitySettings())
+    txt = m.daily_report_text(rows, day0, g)
+    assert "2026-12-07" in txt and "Dün gönderilen: 3 sinyal · 2 doldu" in txt
+    assert "2 kapanan · kazanma %50 · ort. +0.25R · toplam +0.5R" in txt
+    assert "gölge): 1 kapanan" in txt and "fren yok" in txt and txt.count("<b>") == txt.count("</b>")
+
+    class TG:
+        def __init__(self):
+            self.sent = []
+
+        def send(self, text):
+            self.sent.append(text)
+            f = asyncio.get_running_loop().create_future()
+            f.set_result(7)
+            return f
+
+    async def go():
+        S = m.Settings()
+        st = m.Storage(str(tmp_path / "d.sqlite3"))
+        eng = m.LiveEngine.__new__(m.LiveEngine)
+        eng.S, eng.store, eng.tg, eng.gate, eng.tasks = S, st, TG(), g, set()
+        eng.clock = lambda: day0 + 2 * m.MIN1                         # before 00:05 UTC: nothing yet
+        eng.daily_report_tick()
+        assert eng.tg.sent == []
+        eng.clock = lambda: day0 + 6 * m.MIN1
+        eng.daily_report_tick()
+        eng.daily_report_tick()                                       # same day again: not resent
+        await asyncio.sleep(0.05)
+        n = len(eng.tg.sent)
+        status = st.sent_status(f"daily:{m.utc(day0, '%Y-%m-%d')}")
+        st.close()
+        return n, status
+    n, status = asyncio.run(go())
+    assert n == 1 and status == "sent"
+
+
+def test_load_gate_from_sqlite(tmp_path, monkeypatch):
+    monkeypatch.setattr(m, "ADAPTIVE_ASOF", m.parse_day("2026-12-01"))
+    monkeypatch.setattr(m, "adaptive_scorecard_embedded", lambda Q: m.AdaptiveScorecard(Q.half_life_days, Q.shrink_k))
+    S = m.Settings()
+    S.engine.db_path = str(tmp_path / "l.sqlite3")
+    st = m.Storage(S.engine.db_path)
+    p = m._test_plan()
+    asof, hr = m.parse_day("2026-12-01"), m.HOUR
+    base = asof - DAY
+    rows = [(1, 1.0, asof - hr), (1, -1.0, asof + hr), (1, 0.5, asof + 2 * hr), (0, -1.0, asof - 2 * hr), (0, 0.7, asof + 3 * hr)]
+    for k, (shadow, r, ex) in enumerate(rows):
+        s = m.Signal(id=f"S{k}", plan=p, approved=False, shadow=bool(shadow))
+        s.state, s.publish_t, s.fill_t, s.exit_t = m.SState.CLOSED, base, base, ex
+        s.pnl = r * p.risk_net
+        st.save_signal(s)
+    st.close()
+    eng = m.LiveEngine.__new__(m.LiveEngine)
+    eng.S, eng.store = S, m.Storage(S.engine.db_path)
+    g = eng.load_gate()
+    eng.store.close()
+    # shadow trades closed after ADAPTIVE_ASOF are learned, the one before it is already in the research scorecard
+    assert g.learned == 2
+    assert list(g.recent) == [pytest.approx(-1.0, abs=0.01), pytest.approx(0.7, abs=0.01)]
