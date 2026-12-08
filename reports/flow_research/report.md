@@ -125,6 +125,48 @@ dönemde (daha önce görülmüş; yalnızca kontrol). Ücret, kayma ve funding 
 - Bu tür kayıp kümeleri saklı testte de var. 3 saatlik bir dilimde −5R veya daha kötüsü yaklaşık 2.6 günde bir,
   −8R veya daha kötüsü yaklaşık 10 günde bir görüldü.
 
+## Daha yakın hedef, piyasa önü hedef (2026-12-08, canlı gözlemden sonra)
+
+Gözlem: hedefler uzak; işlemlerin yaklaşık yarısı 2 saat dolunca kapanıyor, bir kısmı kârda. Soru: hedefi yaklaştırmak
+veya 24 saatlik VWAP'ın önüne koymak sonucu iyileştirir mi? `exits.py`. Sinyaller aynı, yalnızca çıkış değişiyor;
+coin başına tek açık sinyal kuralı her çıkışın kendi kapanış zamanıyla uygulanır. Ücret, kayma ve funding dahil.
+
+Karar kuralı, çalıştırmadan önce yazıldı: bir çıkış ancak dev, H1 ve H2'nin üçünde de canlı çıkıştan iyiyse önerilir.
+
+Ortalama net R; kazanan oranı, çıkış payları ve sinyal/gün H1 içindir:
+
+| Çıkış | Dev | H1 | H2 | Kazanan | Hedef/stop/süre (H1) | Sinyal/gün |
+|---|---|---|---|---|---|---|
+| Canlı: stop 3 ATR, hedef 1.5× stop, 2 saat | −0.010 | −0.017 | −0.032 | %48 | %16 / %31 / %53 | 34.4 |
+| Hedef 1.0× | −0.009 | −0.018 | −0.023 | %51 | %31 / %30 / %39 | 36.2 |
+| Hedef 0.75× | −0.014 | −0.014 | −0.020 | %55 | %44 / %28 / %28 | 38.3 |
+| Hedef 0.5× | −0.017 | −0.014 | −0.017 | %64 | %59 / %24 / %16 | 42.9 |
+| Hedef 0.33× | −0.013 | −0.022 | −0.021 | %72 | %71 / %20 / %9 | 49.9 |
+| Hedef 0.25× | −0.011 | −0.022 | −0.025 | %77 | %77 / %16 / %6 | 56.1 |
+| Stop 2 ATR, hedef 1.0× | −0.030 | −0.025 | −0.031 | %51 | %45 / %41 / %14 | 45.4 |
+| Stop 2 ATR, hedef 0.5× | −0.027 | −0.030 | −0.037 | %67 | %66 / %30 / %4 | 57.4 |
+| Hedef 0.5×, 1 saat | −0.022 | −0.020 | −0.024 | %58 | %48 / %17 / %35 | 48.2 |
+| VWAP'ın 0.1 ATR önü (0.2–1.5× stop arası, değilse 0.5×) | −0.016 | −0.015 | −0.017 | %63 | %57 / %25 / %18 | 42.4 |
+
+Aynı işlemler, yalnızca çıkış farklı (canlı çıkışın işlemleri; seçim gürültüsü yok), çıkış eksi canlı, gün kümeli
+%95 aralık:
+
+| Çıkış | Dev | H1 | H2 |
+|---|---|---|---|
+| Hedef 1.0× | −0.002 [−0.013, +0.009] | −0.002 [−0.012, +0.009] | +0.014 [+0.002, +0.028] |
+| Hedef 0.75× | −0.003 [−0.016, +0.010] | +0.001 [−0.015, +0.017] | +0.020 [+0.000, +0.041] |
+| Hedef 0.5× | −0.005 [−0.024, +0.012] | −0.002 [−0.024, +0.018] | +0.024 [+0.003, +0.044] |
+| VWAP önü | −0.002 [−0.019, +0.015] | −0.001 [−0.022, +0.018] | +0.021 [−0.000, +0.042] |
+| Stop 2 ATR, hedef 0.5× | −0.020 [−0.041, +0.000] | −0.020 [−0.045, +0.004] | −0.000 [−0.026, +0.027] |
+
+- Hiçbir çıkış kararı geçmedi. Yakın hedefler dev ve H1'de canlı çıkışla aynı veya biraz kötü, yalnızca H2'de
+  (2026-09..11) daha iyi. Karar: canlı çıkış değiştirilmedi.
+- Yakın hedef kazanma oranını yükseltir (%48 → %64), ortalamayı değiştirmez. Saklı dönemde 0.5× hedefle: işlemlerin
+  %7.8'i stop yerine hedefte kapanır (+1077R), %15.6'sı 1.5× yerine 0.5×'te kapanır (−1397R), %35.7'si süre dolmadan
+  önce hedefte kapanır (+379R). Toplam fark işlem başına +0.006R; gürültü düzeyinde.
+- Stopu 2 ATR'ye çekmek her dönemde kötü: daha çok stop, maliyet aynı.
+- Yakın hedef coini daha erken serbest bırakır; sinyal sayısı günde 34'ten 43'e çıkar.
+
 ## Canlıdaki karşılığı
 
 - `stp5m.py` akış motoru bu modelin aynısını kullanır: dev ile eğitilmiş `model_dev.json`, ham oran 160, ATR ≥ 40 bp,
@@ -142,4 +184,6 @@ cd <çalışma klasörü>
 METRICS_DELAY_MIN=10 python <repo>/tools/flow_research/panel.py <repo>/reports/adaptive_research/y2025h2/universe.json 2025-07-01 2026-01-01 h1.npz
 METRICS_DELAY_MIN=10 python <repo>/tools/flow_research/panel.py <repo>/reports/adaptive_research/y2026/universe.json 2026-09-01 2026-12-01 h2.npz
 python <repo>/tools/flow_research/rerun_fixed.py <repo>/reports/flow_research/model_dev.json h1.npz h2.npz <repo>/reports/flow_research/results_fixed.json
+python <repo>/tools/flow_research/exits.py dev <dev.npz klasörü>    # çıkış çalışması; sonuç results_exits.json
+python <repo>/tools/flow_research/exits.py ho <h1.npz ve h2.npz klasörü>
 ```
