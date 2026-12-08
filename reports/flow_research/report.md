@@ -99,6 +99,32 @@ Aynı işlemler komisyon, kayma ve spread sıfır alınarak tekrar simüle edild
    Ama hâlâ sıfırın altında. Günde 34 sinyal × −0.022R ≈ günde −0.75R. Yani işlem başı %1 riskle günde yaklaşık
    %−0.75 beklenir.
 
+## Stoptan sonra aynı coine yeniden giriş (2026-12-08, canlı gözlemden sonra)
+
+İlk canlı gecede, 01:20–03:55 UTC arasında birkaç küçük coin sert yükseldi: STRK ~%14, POWER 35 dakikada ~%25,
+EVAA ~%8, BLESS ~%8, CKB ~%5. Model bu coinlerde üst üste SHORT verdi ve her stoptan hemen sonra aynı coine yeniden
+girdi (STRK 5, CKB 4, POWER 3, EVAA 3 kez). Bu sürede kapanan 11 işlem toplam −7.7R oldu; öncesindeki 14 işlem
++3.5R idi. Logda hata veya veri sorunu yok; girişler mesajdaki fiyatlarla aynı.
+
+Soru: stoptan sonra o coini bir süre beklemek sonucu düzeltir mi? `cooldown.py`, önce dev döneminde, sonra saklı
+dönemde (daha önce görülmüş; yalnızca kontrol). Ücret, kayma ve funding dahil:
+
+| Kural | Dev 2026-03..08 | H1 2025-07..12 | H2 2026-09..11 | Sinyal/gün (H1) |
+|---|---|---|---|---|
+| Canlı kural (yalnızca açık sinyal varken bekle) | −0.010 | −0.017 | −0.032 | 34.4 |
+| Stoptan sonra 1 saat aynı yön yok | −0.012 | −0.029 | −0.026 | 28.6 |
+| 2 saat | −0.009 | −0.030 | −0.027 | 27.0 |
+| 4 saat | −0.008 | −0.028 | −0.025 | 24.7 |
+| 8 saat | +0.002 | −0.025 | −0.033 | 22.6 |
+| 24 saat | −0.006 | −0.017 | −0.031 | 18.1 |
+| Coin başına günde en çok 2 | +0.002 | −0.007 | −0.040 | 15.9 |
+
+- Hiçbir kural iki saklı dönemde birden iyileşme vermiyor. Farklar güven aralıklarının (±0.03R) çok içinde.
+- Bekleme, sinyal sayısını 30'un altına indiriyor.
+- Karar: canlı kural değiştirilmedi.
+- Bu tür kayıp kümeleri saklı testte de var. 3 saatlik bir dilimde −5R veya daha kötüsü yaklaşık 2.6 günde bir,
+  −8R veya daha kötüsü yaklaşık 10 günde bir görüldü.
+
 ## Canlıdaki karşılığı
 
 - `stp5m.py` akış motoru bu modelin aynısını kullanır: dev ile eğitilmiş `model_dev.json`, ham oran 160, ATR ≥ 40 bp,
