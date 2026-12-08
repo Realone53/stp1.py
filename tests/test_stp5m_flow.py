@@ -506,3 +506,12 @@ def test_report_splits_results_when_the_target_was_changed(tmp_path, capsys):
     out = capsys.readouterr().out
     assert "hedef 1.5× stop ile: 3 kapanan · kazanma %67 · ort. +0.217R" in out
     assert "hedef 0.5× stop ile: 3 kapanan · kazanma %67 · ort. -0.050R" in out
+
+
+def test_messages_show_the_independent_h0_result():
+    """The 2025-01..06 check of the live model (combo study) is shown next to the holdout result."""
+    S = m.Settings()
+    assert "bağımsız test 2025-01→06: -0.040R" in m.flow_evidence_line(S.flow)
+    assert "bağımsız test 2025-01→06: -0.032R" in m.flow_evidence_line(dataclasses.replace(S.flow, target_x=0.5))
+    assert "bağımsız test 2025-01→06" not in m.flow_evidence_line(dataclasses.replace(S.flow, target_x=0.75))
+    assert any("bağımsız test (2025-01→06" in x for x in m.flow_report_lines([], FS=S.flow))

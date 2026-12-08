@@ -47,6 +47,34 @@ analiz platformu.
 
 > **Emir yok.** Dosyada Binance'e emir gönderen, kaldıraç değiştiren veya hesap okuyan **hiçbir kod yoktur**. Testte bu kontrol edilir: `test_no_order_placing_code`. Yalnızca halka açık piyasa verisi kullanılır. API anahtarı gerekmez ve hiçbir isteğe eklenmez.
 
+### En güncel: formasyonlar + akış modeli birleşimi — kâr kanıtı yok, canlı sistem değişmedi (2026-12-08)
+
+Kullanıcının isteği: etkili formasyonları akış (alıcı/satıcı, pozisyonlanma) modeliyle birleştirmek. Ön-kayıt
+sonuçlardan önce yapıldı. Hiç kullanılmamış bir dönem (2025-01 → 2025-06, H0) son kontrol için ayrıldı.
+
+- Rapor: [`reports/combo_research/report.md`](reports/combo_research/report.md)
+- Ön-kayıt: [`preregistration.md`](reports/combo_research/preregistration.md)
+- Kod: `tools/combo/`
+
+| Varyant (işlem başına net R) | dev | H1 | H2 | **H0** |
+|---|---|---|---|---|
+| Akış modeli (ridge) | −0.024 | −0.033 | −0.044 | **−0.018** |
+| Akış + formasyon özellikleri | −0.024 | −0.031 | −0.026 | **−0.026** |
+| Karar ağaçları (numpy, telefonda çalışabilir) | −0.037 | −0.040 | −0.052 | **−0.051** |
+| Akış + aynı yönde formasyon şartı | −0.043 | −0.046 | −0.031 | **−0.031** |
+| Tüm formasyonlar (kendi giriş/stop/hedefleri) | −0.162 | −0.174 | −0.173 | **−0.176** |
+| Akış verisiyle meta-etiketli formasyonlar | −0.089 | −0.096 | −0.106 | **−0.092** |
+| **Canlı model, hiç değiştirilmeden** | – | – | – | **−0.040** [−0.068, −0.009] |
+
+- **Seçim.** Seçim kuralını yalnızca "akış + formasyon özellikleri" geçti.
+- **Kontrol.** H0'da bu varyant temelden kötü çıktı (P(daha iyi) = 0.15, eşik 0.90). Karar: değişiklik yok.
+- **Formasyonlar.** Dört dönemin dördünde −0.16…−0.18R. Meta-etiketleme bu kaybı yarıya indiriyor, ama pozitife
+  çevirmiyor.
+- **Canlı modelin ilk bağımsız testi negatif.**
+  - Varsayılan çıkış: −0.040R/işlem, günde ~−1.4R.
+  - 0.5× hedef: −0.032R.
+  - Telegram mesajı, rapor ve `report` komutu bu sonucu da gösterir.
+
 ### En güncel: AKIŞ motoru — alıcı/satıcı akışı ve pozisyonlanmadan günde ~34 sinyal (varsayılan yayıncı)
 
 İstek: 5m grafikte günde 30–40 deterministik sinyal, alıcı/satıcı yoğunluğu ve likiditeye dayalı. Formasyon
@@ -448,7 +476,7 @@ Gereksinim: Python ≥ 3.10 ve `numpy`. `certifi` isteğe bağlıdır; Android'd
 
 ### Testler (bu ortamda çalıştırıldı)
 
-`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 31/31 GEÇTİ. `pytest tests/test_stp5m_v2.py`: 18/18 GEÇTİ. `pytest tests/test_stp5m_adaptive.py`: 14/14 GEÇTİ. `pytest tests/test_stp5m_flow.py`: 22/22 GEÇTİ. Depodaki diğer testler: 86/86 GEÇTİ (toplam 171).
+`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 31/31 GEÇTİ. `pytest tests/test_stp5m_v2.py`: 18/18 GEÇTİ. `pytest tests/test_stp5m_adaptive.py`: 14/14 GEÇTİ. `pytest tests/test_stp5m_flow.py`: 23/23 GEÇTİ. Depodaki diğer testler: 86/86 GEÇTİ (toplam 172).
 
 | Kontrol | Ne doğrular |
 |---|---|
