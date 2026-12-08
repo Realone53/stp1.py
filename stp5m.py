@@ -5379,6 +5379,28 @@ FLOW_EVIDENCE: dict[str, Any] = {
     "gross_avg_r": {"h1": 0.030, "h2": 0.014, "pooled": 0.025, "ci": [0.002, 0.047]},   # live rate, all costs = 0
     "fails": ["pooled mean -0.022R <= 0 (after costs)", "95% CI entirely below zero", "2025-H2 mean -0.017R",
               "2026-09..11 mean -0.033R"],
+    # other exits for the same signals (tools/flow_research/exits.py, results_exits.json), keyed "stop_atr|target_x|
+    # hold_bars", both holdouts pooled. Run after the holdout had been seen; none beat the default exit in dev, H1 and H2.
+    "exits": {
+        "3.0|1.0|24": {"trades": 9938, "signals_per_day": 36.1, "win": 0.509, "avg_r": -0.020, "ci": [-0.039, -0.001],
+                       "h1_avg_r": -0.018, "h2_avg_r": -0.023},
+        "3.0|0.75|24": {"trades": 10545, "signals_per_day": 38.3, "win": 0.551, "avg_r": -0.016, "ci": [-0.032, 0.000],
+                        "h1_avg_r": -0.014, "h2_avg_r": -0.020},
+        "3.0|0.5|24": {"trades": 11831, "signals_per_day": 43.0, "win": 0.635, "avg_r": -0.015, "ci": [-0.028, -0.001],
+                       "h1_avg_r": -0.014, "h2_avg_r": -0.017},
+        "3.0|0.33|24": {"trades": 13760, "signals_per_day": 50.0, "win": 0.721, "avg_r": -0.022, "ci": [-0.032, -0.011],
+                        "h1_avg_r": -0.022, "h2_avg_r": -0.021},
+        "3.0|0.25|24": {"trades": 15436, "signals_per_day": 56.1, "win": 0.773, "avg_r": -0.023, "ci": [-0.032, -0.014],
+                        "h1_avg_r": -0.022, "h2_avg_r": -0.025},
+        "2.0|1.0|24": {"trades": 12480, "signals_per_day": 45.4, "win": 0.511, "avg_r": -0.027, "ci": [-0.045, -0.008],
+                       "h1_avg_r": -0.025, "h2_avg_r": -0.031},
+        "2.0|0.75|24": {"trades": 13642, "signals_per_day": 49.6, "win": 0.573, "avg_r": -0.026, "ci": [-0.041, -0.011],
+                        "h1_avg_r": -0.024, "h2_avg_r": -0.031},
+        "2.0|0.5|24": {"trades": 15813, "signals_per_day": 57.5, "win": 0.663, "avg_r": -0.032, "ci": [-0.044, -0.021],
+                       "h1_avg_r": -0.030, "h2_avg_r": -0.036},
+        "3.0|0.5|12": {"trades": 13292, "signals_per_day": 48.3, "win": 0.584, "avg_r": -0.022, "ci": [-0.032, -0.010],
+                       "h1_avg_r": -0.020, "h2_avg_r": -0.024},
+    },
 }
 # <<< flow model
 
@@ -5565,15 +5587,39 @@ def flow_trade_to_dict(tr: FlowTrade) -> dict[str, Any]:
     return _jsonable(dataclasses.asdict(tr))
 
 
+def flow_target_x(body: str | None) -> float | None:
+    """The target distance a stored flow signal was tracked with, in units of its stop distance (None before entry)."""
+    try:
+        b = json.loads(body or "{}")
+        e, D, tg = b.get("entry"), b.get("D"), b.get("target")
+        return round(abs(float(tg) - float(e)) / float(D), 2) if e is not None and D and tg is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
 def flow_trade_from_dict(d: dict[str, Any]) -> FlowTrade:
     names = {f.name for f in dataclasses.fields(FlowTrade)}
     return FlowTrade(**{k: v for k, v in d.items() if k in names})
 
 
-def flow_evidence_line() -> str:
-    E = FLOW_EVIDENCE["live_rate"]
-    return (f"Saklı test (2025-07→12 ve 2026-09→11; ücret, kayma, funding dahil): {E['signals_per_day']:.0f} sinyal/gün · "
-            f"%{E['win'] * 100:.0f} kazanma · ort. {E['avg_r']:+.3f}R/işlem → "
+def flow_evidence_for(FS: "FlowSettings | None" = None) -> tuple[dict[str, Any], str]:
+    """Holdout result that belongs to the configured exit, and a short note in Turkish. The default exit is the
+    pre-registered one; other tested exits come from the exit study; an untested exit falls back to the default's
+    numbers and says so."""
+    if FS is None or (math.isclose(FS.stop_atr, 3.0) and math.isclose(FS.target_x, 1.5) and FS.hold_bars == 24):
+        return FLOW_EVIDENCE["live_rate"], ""
+    for key, E in FLOW_EVIDENCE["exits"].items():
+        ks, kt, hb = key.split("|")
+        if math.isclose(FS.stop_atr, float(ks)) and math.isclose(FS.target_x, float(kt), abs_tol=1e-9) \
+                and FS.hold_bars == int(hb):
+            return E, f"hedef {FS.target_x:g}× ile; sonradan yapılan çıkış testi"
+    return FLOW_EVIDENCE["live_rate"], "bu çıkış ayarı test edilmedi; varsayılan çıkışın (stop 3 ATR, hedef 1.5×, 120 dk) sonucu"
+
+
+def flow_evidence_line(FS: "FlowSettings | None" = None) -> str:
+    E, note = flow_evidence_for(FS)
+    return (f"Saklı test (2025-07→12 ve 2026-09→11; ücret, kayma, funding dahil{'; ' + note if note else ''}): "
+            f"{E['signals_per_day']:.0f} sinyal/gün · %{E['win'] * 100:.0f} kazanma · ort. {E['avg_r']:+.3f}R/işlem → "
             + ("<b>kanıtlı</b>" if FLOW_EVIDENCE.get("positive") else "<b>kâr kanıtı yok</b>"))
 
 
@@ -5588,8 +5634,8 @@ def format_flow_signal(tr: FlowTrade, FS: "FlowSettings") -> str:
          f"{'🟢' if d > 0 else '🔴'} <b>{e(tr.symbol)} {tr.side}</b> · 5m · {utc(tr.t, '%H:%M')} UTC",
          f"Giriş: <b>piyasa</b> ≈ <code>{pfmt(p, tick)}</code> (fiyat <code>{pfmt(p - band, tick)}</code>–"
          f"<code>{pfmt(p + band, tick)}</code> dışına çıktıysa girme)",
-         f"Stop: <code>{pfmt(stop, tick)}</code> ({FS.stop_atr:.1f} ATR · %{D / p * 100:.2f})",
-         f"Hedef: <code>{pfmt(tgt, tick)}</code> ({FS.target_x:.1f}× stop · %{FS.target_x * D / p * 100:.2f})",
+         f"Stop: <code>{pfmt(stop, tick)}</code> ({FS.stop_atr:g} ATR · %{D / p * 100:.2f})",
+         f"Hedef: <code>{pfmt(tgt, tick)}</code> ({FS.target_x:g}× stop · %{FS.target_x * D / p * 100:.2f})",
          f"Süre: hedef/stop olmazsa {utc(tr.t + FS.hold_bars * MIN5, '%H:%M')} UTC'de piyasadan çık "
          f"({FS.hold_bars * 5} dk)",
          f"Model: 1 saatte beklenen hareket {tr.pred:+.2f} ATR (%{tr.pred * tr.atr * 100:+.2f}) · eşik {tr.thr:.2f} ATR "
@@ -5606,7 +5652,7 @@ def format_flow_signal(tr: FlowTrade, FS: "FlowSettings") -> str:
             L.append("Seviyeler: " + " · ".join(parts))
     if tr.spread_bps is not None:
         L.append(f"Spread {tr.spread_bps:.1f} bp · ATR(5m) %{tr.atr * 100:.2f}")
-    L += ["", f"<i>{flow_evidence_line()}</i>",
+    L += ["", f"<i>{flow_evidence_line(FS)}</i>",
           "<i>Analiz amaçlıdır; sistem emir göndermez. Risk: işlem başına sabit küçük oran.</i>"]
     return "\n".join(L)
 
@@ -5631,9 +5677,9 @@ def flow_summary_line(rows: list[dict[str, Any]], a: int, b: int) -> str:
             f"toplam {np.sum(rs):+.1f}R")
 
 
-def flow_report_lines(rows: list[dict[str, Any]], recent_days: int = 14) -> list[str]:
+def flow_report_lines(rows: list[dict[str, Any]], recent_days: int = 14, FS: "FlowSettings | None" = None) -> list[str]:
     """`python stp5m.py report`: live results of the flow signals (rows from Storage.flow_since)."""
-    E = FLOW_EVIDENCE["live_rate"]
+    E, note = flow_evidence_for(FS)
     closed = [x for x in rows if x["state"] == "CLOSED" and x["r"] is not None and x["exit_t"] is not None]
     n_open = sum(1 for x in rows if x["state"] == "OPEN")
     n_cancel = sum(1 for x in rows if x["state"] == "CANCELLED")
@@ -5650,6 +5696,14 @@ def flow_report_lines(rows: list[dict[str, Any]], recent_days: int = 14) -> list
                 out.append(f"  {name:5s}: {rd.size} kapanan · kazanma %{np.mean(rd > 0) * 100:.0f} · ort. {rd.mean():+.3f}R")
         why = Counter(str(x["reason"]) for x in closed)
         out.append("  çıkış: " + " · ".join(f"{k} {v} (%{v / len(closed) * 100:.0f})" for k, v in why.most_common()))
+        kts = sorted({x.get("target_x") for x in closed if x.get("target_x") is not None}, reverse=True)
+        if len(kts) > 1:                                  # the exit setting was changed while running
+            for kt in kts:
+                rk = np.array([float(x["r"]) for x in closed if x.get("target_x") == kt])
+                wk = Counter(str(x["reason"]) for x in closed if x.get("target_x") == kt)
+                out.append(f"  hedef {kt:g}× stop ile: {rk.size} kapanan · kazanma %{np.mean(rk > 0) * 100:.0f} · "
+                           f"ort. {rk.mean():+.3f}R · toplam {rk.sum():+.1f}R · "
+                           + " · ".join(f"{k} %{v / rk.size * 100:.0f}" for k, v in wk.most_common()))
         out.append(f"  son {recent_days} gün (UTC, kapanış gününe göre):")
         last = int(days.max())
         for d in range(last - recent_days + 1, last + 1):
@@ -5657,8 +5711,8 @@ def flow_report_lines(rows: list[dict[str, Any]], recent_days: int = 14) -> list
             if k.any():
                 out.append(f"    {utc(d * DAY, '%Y-%m-%d')}: {int(k.sum()):3d} kapanan · ort. {r[k].mean():+.3f}R · "
                            f"toplam {r[k].sum():+.1f}R")
-    out.append(f"  saklı test beklentisi: {E['signals_per_day']:.0f} sinyal/gün · %{E['win'] * 100:.0f} kazanma · "
-               f"ort. {E['avg_r']:+.3f}R · %95 GA [{E['ci'][0]:+.3f}, {E['ci'][1]:+.3f}]")
+    out.append(f"  saklı test beklentisi{' (' + note + ')' if note else ''}: {E['signals_per_day']:.0f} sinyal/gün · "
+               f"%{E['win'] * 100:.0f} kazanma · ort. {E['avg_r']:+.3f}R · %95 GA [{E['ci'][0]:+.3f}, {E['ci'][1]:+.3f}]")
     out.append("  İşlem başı R'nin dağılımı geniş (std ≈ 0.87R): 500 işlemde GA ±0.08R, 5000 işlemde ±0.02R olur. "
                "−0.02R ile 0'ı ayırmak için ~5000 işlem gerekir; 500 işlem yalnızca büyük farkları gösterir.")
     return out
@@ -8754,10 +8808,15 @@ class Storage:
         return out
 
     def flow_since(self, t: int) -> list[dict[str, Any]]:
-        rows = self.db.execute("SELECT id, symbol, direction, t, state, entry_t, exit_t, r, bps, reason FROM flow_signals"
-                               " WHERE t >= ? OR exit_t >= ?", (t, t))
+        rows = self.db.execute("SELECT id, symbol, direction, t, state, entry_t, exit_t, r, bps, reason, body"
+                               " FROM flow_signals WHERE t >= ? OR exit_t >= ?", (t, t))
         cols = ["id", "symbol", "dir", "t", "state", "entry_t", "exit_t", "r", "bps", "reason"]
-        return [dict(zip(cols, r)) for r in rows.fetchall()]
+        out = []
+        for r in rows.fetchall():
+            x = dict(zip(cols, r[:-1]))
+            x["target_x"] = flow_target_x(r[-1])
+            out.append(x)
+        return out
 
     def flow_exists(self, sid: str) -> bool:
         return self.db.execute("SELECT 1 FROM flow_signals WHERE id=?", (sid,)).fetchone() is not None
@@ -9049,7 +9108,7 @@ def quality_lines(s: Signal) -> list[str]:
 
 
 def daily_report_text(rows: list[dict[str, Any]], day0: int, gate: QualityGate,
-                      flow_rows: list[dict[str, Any]] | None = None) -> str:
+                      flow_rows: list[dict[str, Any]] | None = None, FS: "FlowSettings | None" = None) -> str:
     """Telegram summary of the previous UTC day and the last 30 days: sent signals, their closed results, every
     tracked setup (shadow) and the gate's state."""
     def closed(a: int, b: int, shadow: bool) -> list[float]:
@@ -9074,10 +9133,11 @@ def daily_report_text(rows: list[dict[str, Any]], day0: int, gate: QualityGate,
          f"Kalite kapısı: eşik {thr:+.2f}R · fren " + ("yok" if not step else f"seviye {step}")
          + (f" (son {len(gate.recent)} gönderilen işlemin ort. {m:+.2f}R)" if m is not None else "")]
     if flow_rows is not None:
-        E = FLOW_EVIDENCE["live_rate"]
+        E, note = flow_evidence_for(FS)
         L[1:1] = [f"<b>Akış motoru</b> dün: {flow_summary_line(flow_rows, y0, day0)}",
                   f"<b>Akış motoru</b> son 30 gün: {flow_summary_line(flow_rows, m0, day0)}",
-                  f"(saklı test beklentisi: {E['signals_per_day']:.0f} sinyal/gün, ort. {E['avg_r']:+.3f}R/işlem)",
+                  f"(saklı test beklentisi{', ' + note if note else ''}: {E['signals_per_day']:.0f} sinyal/gün, "
+                  f"%{E['win'] * 100:.0f} kazanma, ort. {E['avg_r']:+.3f}R/işlem)",
                   "<b>Formasyon dedektörleri</b>:"]
     L.append("<i>Net R: komisyon, kayma ve funding dahil; tam stop = −1R. Sistem emir göndermez.</i>")
     return "\n".join(L)
@@ -9274,11 +9334,12 @@ def flow_live_row(m5: Bars, met: np.ndarray, dep: tuple[np.ndarray, ...] | None,
 def flow_startup_text(FS: FlowSettings, thr: float, basis: str) -> str:
     if not FS.enabled:
         return " · akış motoru: kapalı"
-    E = FLOW_EVIDENCE["live_rate"]
+    E, note = flow_evidence_for(FS)
     return (f" · AKIŞ motoru {'Telegram' if FS.publish else 'yalnızca kayıt'}: hedef ≈ {E['signals_per_day']:.0f} sinyal/gün "
-            f"(eşik {thr:.3f} ATR, {basis}) · stop {FS.stop_atr:.1f} ATR, hedef {FS.target_x:.1f}× stop, {FS.hold_bars * 5} dk"
+            f"(eşik {thr:.3f} ATR, {basis}) · stop {FS.stop_atr:g} ATR, hedef {FS.target_x:g}× stop, {FS.hold_bars * 5} dk"
             + ("" if FLOW_EVIDENCE.get("positive") else
-               f" · DENEYSEL: saklı testte ort. {E['avg_r']:+.3f}R/işlem, %{E['win'] * 100:.0f} kazanma (kâr kanıtı yok)"))
+               f" · DENEYSEL: saklı testte ort. {E['avg_r']:+.3f}R/işlem, %{E['win'] * 100:.0f} kazanma"
+               f"{' (' + note + ')' if note else ''} (kâr kanıtı yok)"))
 
 
 def startup_message(n_members: int, n_approved: int, send_unapproved: bool, policy: str = "approved",
@@ -9772,7 +9833,7 @@ class LiveEngine:
         if not self.store.claim(key, "daily"):
             return
         text = daily_report_text(self.store.signals_since(day0 - 31 * DAY), day0, self.gate,
-                                 self.store.flow_since(day0 - 31 * DAY) if self.S.flow.enabled else None)
+                                 self.store.flow_since(day0 - 31 * DAY) if self.S.flow.enabled else None, self.S.flow)
         fut = self.tg.send(text)
         self.spawn(self._after_daily(key, fut), "tg-daily")
 
@@ -9946,7 +10007,7 @@ class LiveEngine:
         self.store.save_flow(tr)
         self.stats["flow_signals"] += 1
         self._flow_log(t5, sym, pred, f"GÖNDERİLDİ #{tr.seq}" if FS.publish else f"kaydedildi #{tr.seq}")
-        log.info("AKIŞ SİNYALİ #%d: %s %s · beklenen %+.2f ATR (eşik %.2f) · giriş ≈ %s · stop %.1f ATR · hedef %.1f× stop",
+        log.info("AKIŞ SİNYALİ #%d: %s %s · beklenen %+.2f ATR (eşik %.2f) · giriş ≈ %s · stop %g ATR · hedef %g× stop",
                  tr.seq, sym, tr.side, pred, thr, pfmt(tr.ref, tr.tick), FS.stop_atr, FS.target_x)
         self.flow_publish(tr)
         self.update_streams()
@@ -10356,14 +10417,15 @@ def cmd_live(args: argparse.Namespace) -> int:
     log.info("publishing policy (pattern detectors): %s", S.quality.policy)
     FS = S.flow
     if FS.enabled:
-        E = FLOW_EVIDENCE["live_rate"]
-        log.info("flow engine: %s · rate %.0f raw candidates/day (holdout: %.1f signals/day) · ATR >= %.0f bps · stop %.1f "
-                 "ATR · target %.1fx stop · exit after %d min", "Telegram" if FS.publish else "SQLite only",
+        E, note = flow_evidence_for(FS)
+        log.info("flow engine: %s · rate %.0f raw candidates/day (holdout: %.1f signals/day) · ATR >= %.0f bps · stop %g "
+                 "ATR · target %gx stop · exit after %d min", "Telegram" if FS.publish else "SQLite only",
                  FS.per_day_raw, E["signals_per_day"], FS.atr_min_bps, FS.stop_atr, FS.target_x, FS.hold_bars * 5)
         if not FLOW_EVIDENCE.get("positive"):
-            log.warning("flow engine is EXPERIMENTAL: its pre-registered holdout (%s) measured %+.3fR per trade "
-                        "(95%% CI %s, win %.0f%%) - not positive evidence", FLOW_EVIDENCE["period"], E["avg_r"], E["ci"],
-                        E["win"] * 100)
+            basis = ("pre-registered exit" if not note else "exit study, holdout already seen" if "test edilmedi" not in note
+                     else "this exit is UNTESTED; the default exit's result")
+            log.warning("flow engine is EXPERIMENTAL: holdout (%s; %s) measured %+.3fR per trade (95%% CI %s, win %.0f%%) "
+                        "- not positive evidence", FLOW_EVIDENCE["period"], basis, E["avg_r"], E["ci"], E["win"] * 100)
     if S.quality.policy == "shadow":
         log.info("pattern detectors: shadow only (tracked in SQLite, nothing sent); quality.policy=adaptive sends them")
     if S.quality.policy == "adaptive":
@@ -10395,7 +10457,7 @@ def cmd_report(args: argparse.Namespace) -> int:
         return 1
     st = Storage(str(db))
     try:
-        print("\n".join(flow_report_lines(st.flow_since(0))))
+        print("\n".join(flow_report_lines(st.flow_since(0), FS=S.flow)))
         print("\nFormasyon dedektörleri (varsayılan: gölge kayıt, Telegram'a gitmez):")
         rows = st.closed_trades()
         print(f"signals by state: {st.counts()}")

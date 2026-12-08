@@ -120,6 +120,12 @@ Kapanış yanıtı: `✅ SOLUSDT SHORT kapandı (hedef): net +1.43R ...`
 - `{"flow": {"publish": false}}`: sinyaller yalnızca SQLite'a yazılır, Telegram'a gitmez.
 - `{"flow": {"enabled": false}}`: akış motoru kapalı.
 - Diğerleri: `atr_min_bps` (40), `stop_atr` (3.0), `target_x` (1.5), `hold_bars` (24 × 5m), `metrics_delay_min` (15).
+- Çıkış çalışması (`tools/flow_research/exits.py`, rapor: [`reports/flow_research/report.md`](reports/flow_research/report.md)):
+  aynı sinyallerde daha yakın hedefler, VWAP önü hedef ve 2 ATR stop denendi. Hiçbiri varsayılandan dev, H1 ve H2'nin
+  üçünde birden iyi değil; varsayılan değişmedi. `target_x` 0.5 kazanma oranını %48'den %64'e, sinyal sayısını günde
+  ~34'ten ~43'e çıkarır; ortalama saklı testte −0.015R (varsayılan −0.022R; fark gürültü düzeyinde, dev döneminde
+  tersi). Mesaj, rapor ve açılış satırı test edilmiş bir çıkış ayarında o ayarın sonucunu, test edilmemiş bir ayarda
+  "test edilmedi" notunu gösterir. Çalışırken hedef değiştirilirse `report` iki ayarın sonuçlarını ayrı yazar.
 - Formasyon dedektörleri artık varsayılan olarak **gölgede**: kayıt tutulur, Telegram'a gitmez
   (`quality.policy = "shadow"`). Eski davranış için `{"quality": {"policy": "adaptive"}}`. Config dosyanızda
   `policy` açıkça yazılıysa o değer geçerli kalır.
@@ -442,7 +448,7 @@ Gereksinim: Python ≥ 3.10 ve `numpy`. `certifi` isteğe bağlıdır; Android'd
 
 ### Testler (bu ortamda çalıştırıldı)
 
-`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 31/31 GEÇTİ. `pytest tests/test_stp5m_v2.py`: 18/18 GEÇTİ. `pytest tests/test_stp5m_adaptive.py`: 14/14 GEÇTİ. `pytest tests/test_stp5m_flow.py`: 16/16 GEÇTİ. Depodaki diğer testler: 86/86 GEÇTİ (toplam 165).
+`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 31/31 GEÇTİ. `pytest tests/test_stp5m_v2.py`: 18/18 GEÇTİ. `pytest tests/test_stp5m_adaptive.py`: 14/14 GEÇTİ. `pytest tests/test_stp5m_flow.py`: 22/22 GEÇTİ. Depodaki diğer testler: 86/86 GEÇTİ (toplam 171).
 
 | Kontrol | Ne doğrular |
 |---|---|

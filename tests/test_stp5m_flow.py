@@ -4,6 +4,7 @@ trade. No network: Binance and Telegram are local fakes."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import math
 import sys
@@ -180,8 +181,9 @@ def test_threshold_rule_equals_the_research_rule():
     assert m.flow_threshold_from([(day0 - m.DAY + j, 0.1) for j in range(2000)], 160, 0.5)[0] == 0.5
 
 
+@pytest.mark.parametrize("target_x", [1.5, 0.5])   # 1.5 the default, 0.5 a closer target users may set in the config
 @pytest.mark.parametrize("seed", [1, 2, 3, 4])
-def test_trade_tracker_equals_the_research_simulator(seed):
+def test_trade_tracker_equals_the_research_simulator(seed, target_x):
     rng = np.random.default_rng(seed)
     n = 400
     t = START + np.arange(n, dtype=np.int64) * m.MIN1
@@ -191,7 +193,7 @@ def test_trade_tracker_equals_the_research_simulator(seed):
     l = np.minimum(o, c) * (1 - np.abs(rng.normal(0, 0.002, n)))
     fmap = [(int(t[0] + 37 * m.MIN1), 3e-4), (int(t[0] + 250 * m.MIN1), -2e-4)]
     S = m.Settings()
-    FS, C = S.flow, S.costs
+    FS, C = dataclasses.replace(S.flow, target_x=target_x), S.costs
 
     def fund(sym, a, b):
         return [(ft, r) for ft, r in fmap if a < ft <= b]
@@ -461,3 +463,46 @@ def test_report_command_shows_the_flow_signals(tmp_path, capsys):
     assert f"ort. {np.mean(rs):+.3f}R" in out and f"toplam {np.sum(rs):+.1f}R" in out
     assert "LONG" in out and "SHORT" in out and "stop 3" in out and "süre doldu 9" in out
     assert "saklı test beklentisi" in out and "Formasyon dedektörleri" in out
+
+
+def test_evidence_follows_the_configured_exit():
+    """A user who sets target_x 0.5 sees the holdout result of that exit, not the default's; an untested exit says so."""
+    S = m.Settings()
+    E, note = m.flow_evidence_for(S.flow)
+    assert note == "" and E is m.FLOW_EVIDENCE["live_rate"]
+    near = dataclasses.replace(S.flow, target_x=0.5)
+    E, note = m.flow_evidence_for(near)
+    assert E is m.FLOW_EVIDENCE["exits"]["3.0|0.5|24"] and "çıkış testi" in note
+    assert E["avg_r"] < 0 and E["win"] > m.FLOW_EVIDENCE["live_rate"]["win"]
+    txt = m.format_flow_signal(m.FlowTrade(id="x", symbol="SOLUSDT", d=-1, t=START, atr=0.006, ref=142.31, pred=-0.31,
+                                           thr=0.17, tick=0.01), near)
+    assert "Hedef: <code>141.03</code> (0.5× stop" in txt and "%64 kazanma" in txt and "-0.015R" in txt
+    assert "kâr kanıtı yok" in txt
+    odd = dataclasses.replace(S.flow, target_x=0.6)
+    E, note = m.flow_evidence_for(odd)
+    assert E is m.FLOW_EVIDENCE["live_rate"] and "test edilmedi" in note
+    assert "test edilmedi" in m.flow_evidence_line(odd) and "test edilmedi" in m.flow_startup_text(odd, 0.17, "x")
+    assert "0.75× stop" in m.format_flow_signal(m.FlowTrade(id="x", symbol="X", d=1, t=START, atr=0.006, ref=1.0,
+                                                             pred=0.3, thr=0.2), dataclasses.replace(S.flow, target_x=0.75))
+
+
+def test_report_splits_results_when_the_target_was_changed(tmp_path, capsys):
+    """Signals tracked with target 1.5x and later with 0.5x (config changed while running) are shown apart."""
+    db = tmp_path / "mix.sqlite3"
+    st = m.Storage(str(db))
+    S = m.Settings()
+    for i, (kt, r, why) in enumerate([(1.5, -1.05, "stop"), (1.5, 1.4, "hedef"), (1.5, 0.3, "süre doldu"),
+                                      (0.5, 0.45, "hedef"), (0.5, 0.45, "hedef"), (0.5, -1.05, "stop")]):
+        t = START + i * m.HOUR
+        tr = m.FlowTrade(id=f"FL-M{i}", symbol=f"M{i}USDT", d=1, t=t, atr=0.005, ref=1.0, pred=0.2, thr=0.17)
+        FS = dataclasses.replace(S.flow, target_x=kt)
+        assert m.flow_on_bar(tr, t, 1.0, 1.0, 1.0, 1.0, S.costs, FS) is False      # entry: sets the target
+        tr.state, tr.r, tr.reason, tr.exit_t = "CLOSED", r, why, t + m.HOUR
+        st.save_flow(tr)
+    rows = st.flow_since(0)
+    assert sorted(x["target_x"] for x in rows) == [0.5, 0.5, 0.5, 1.5, 1.5, 1.5]
+    st.close()
+    assert m.main(["report", "--db", str(db)]) == 0
+    out = capsys.readouterr().out
+    assert "hedef 1.5× stop ile: 3 kapanan · kazanma %67 · ort. +0.217R" in out
+    assert "hedef 0.5× stop ile: 3 kapanan · kazanma %67 · ort. -0.050R" in out
