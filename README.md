@@ -47,7 +47,35 @@ analiz platformu.
 
 > **Emir yok.** Dosyada Binance'e emir gönderen, kaldıraç değiştiren veya hesap okuyan **hiçbir kod yoktur**. Testte bu kontrol edilir: `test_no_order_placing_code`. Yalnızca halka açık piyasa verisi kullanılır. API anahtarı gerekmez ve hiçbir isteğe eklenmez.
 
-### En güncel: formasyonlar + akış modeli birleşimi — kâr kanıtı yok, canlı sistem değişmedi (2026-12-08)
+### En güncel: destek/direnç ve likidite seviyesinden giriş — benimsenmedi, kâr kanıtı yok (2026-12-08)
+
+Kullanıcının isteği: girişler canlı sinyal anında piyasa fiyatından değil, önemli bölgelerden verilsin (short için
+direnç veya üstteki likidite), hedefler de buna göre gerçekçi olsun. Aynı canlı sinyaller kullanıldı; yalnızca giriş
+ve çıkış değişti. Kurallar sonuçlardan önce commit edildi. Son kontrol, hiç kullanılmamış 2024-07 → 2024-12 döneminde
+bir kez yapıldı.
+
+- Rapor: [`reports/levels_research/report.md`](reports/levels_research/report.md)
+- Ön-kayıt: [`preregistration.md`](reports/levels_research/preregistration.md)
+- Kod: `tools/levels/`
+
+| İşlem başına net R | dev | H1 | H2 | H0 | **2024-H2** |
+|---|---|---|---|---|---|
+| Piyasa girişi, hedef 1.5× (canlı varsayılan) | +0.015 | −0.017 | −0.032 | −0.040 | **−0.059** |
+| Piyasa girişi, hedef 0.5× | −0.001 | −0.014 | −0.017 | −0.032 | **−0.049** |
+| Limit, en yakın salınım seviyesinde (hedef 1.5×) | +0.024 | −0.026 | −0.012 | −0.057 | −0.049 |
+| Limit, en yakın salınım seviyesinde (hedef 0.5×) | −0.011 | −0.022 | −0.014 | −0.038 | −0.036 |
+| Limit, 24 saatlik tepe/dip (likidite) | −0.071 | −0.051 | −0.101 | −0.193 | −0.114 |
+| Seviye + dar stop, hedef sinyal fiyatı | −0.063 | −0.084 | −0.099 | −0.098 | −0.106 |
+
+- **Gözlem doğru.** Piyasa girişinden sonra fiyat sinyallerin üçte ikisinde önce en az 1 ATR ters yöne gidiyor.
+- **Ama seviyede beklemek iyileştirmiyor (ters seçim).** Limit emir en çok zayıf sinyallerde doluyor.
+  - Seviye emri dolduğunda, aynı sinyalde piyasa girişi ortalama −0.21…−0.28R.
+  - Dolmadığında +0.38…+0.45R. Fiyat hemen doğru yöne gittiği için en iyi işlemler kaçıyor.
+- **Seçim yok.** Hiçbir varyant dört dönemin her birinde iki piyasa girişini de geçemedi. Canlı giriş değişmedi.
+- **Canlı modelin ikinci bağımsız testi de negatif:** 2024-07→12'de −0.059R [−0.085, −0.033] (0.5× hedef: −0.049R).
+  Mesajlar ve günlük rapor bu sonucu da gösterir.
+
+### Önceki: formasyonlar + akış modeli birleşimi — kâr kanıtı yok, canlı sistem değişmedi (2026-12-08)
 
 Kullanıcının isteği: etkili formasyonları akış (alıcı/satıcı, pozisyonlanma) modeliyle birleştirmek. Ön-kayıt
 sonuçlardan önce yapıldı. Hiç kullanılmamış bir dönem (2025-01 → 2025-06, H0) son kontrol için ayrıldı.
@@ -476,7 +504,7 @@ Gereksinim: Python ≥ 3.10 ve `numpy`. `certifi` isteğe bağlıdır; Android'd
 
 ### Testler (bu ortamda çalıştırıldı)
 
-`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 31/31 GEÇTİ. `pytest tests/test_stp5m_v2.py`: 18/18 GEÇTİ. `pytest tests/test_stp5m_adaptive.py`: 14/14 GEÇTİ. `pytest tests/test_stp5m_flow.py`: 23/23 GEÇTİ. Depodaki diğer testler: 86/86 GEÇTİ (toplam 172).
+`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 31/31 GEÇTİ. `pytest tests/test_stp5m_v2.py`: 18/18 GEÇTİ. `pytest tests/test_stp5m_adaptive.py`: 14/14 GEÇTİ. `pytest tests/test_stp5m_flow.py`: 24/24 GEÇTİ. Depodaki diğer testler: 86/86 GEÇTİ (toplam 173).
 
 | Kontrol | Ne doğrular |
 |---|---|

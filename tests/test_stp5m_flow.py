@@ -515,3 +515,12 @@ def test_messages_show_the_independent_h0_result():
     assert "bağımsız test 2025-01→06: -0.032R" in m.flow_evidence_line(dataclasses.replace(S.flow, target_x=0.5))
     assert "bağımsız test 2025-01→06" not in m.flow_evidence_line(dataclasses.replace(S.flow, target_x=0.75))
     assert any("bağımsız test (2025-01→06" in x for x in m.flow_report_lines([], FS=S.flow))
+
+
+def test_messages_show_the_second_independent_result():
+    """The 2024-07..12 check of the live model (level-entry study) is shown next to the 2025-01..06 one."""
+    S = m.Settings()
+    assert "bağımsız test 2025-01→06: -0.040R, 2024-07→12: -0.059R/işlem" in m.flow_evidence_line(S.flow)
+    assert "2024-07→12: -0.049R" in m.flow_evidence_line(dataclasses.replace(S.flow, target_x=0.5))
+    lines = m.flow_report_lines([], FS=S.flow)
+    assert any("bağımsız test (2024-07→12" in x and "[-0.085, -0.033]" in x for x in lines)

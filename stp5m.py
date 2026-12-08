@@ -5378,10 +5378,13 @@ FLOW_EVIDENCE: dict[str, Any] = {
                   "ci": [-0.044, -0.001], "h1_avg_r": -0.017, "h2_avg_r": -0.033,
                   # independent check of this exact model on 2025-01..06, a period no 5m model here had used
                   # (reports/combo_research/report.md): 34.9 signals/day, win 46.9%
-                  "h0_avg_r": -0.040, "h0_ci": [-0.068, -0.009]},
+                  "h0_avg_r": -0.040, "h0_ci": [-0.068, -0.009],
+                  # second independent check, 2024-07..12 (reports/levels_research/report.md): 48.8 signals/day, win 45.5%
+                  "y24_avg_r": -0.059, "y24_ci": [-0.085, -0.033]},
     "gross_avg_r": {"h1": 0.030, "h2": 0.014, "pooled": 0.025, "ci": [0.002, 0.047]},   # live rate, all costs = 0
     "fails": ["pooled mean -0.022R <= 0 (after costs)", "95% CI entirely below zero", "2025-H2 mean -0.017R",
-              "2026-09..11 mean -0.033R", "independent 2025-01..06: -0.040R, 95% CI [-0.068, -0.009]"],
+              "2026-09..11 mean -0.033R", "independent 2025-01..06: -0.040R, 95% CI [-0.068, -0.009]",
+              "independent 2024-07..12: -0.059R, 95% CI [-0.085, -0.033]"],
     # other exits for the same signals (tools/flow_research/exits.py, results_exits.json), keyed "stop_atr|target_x|
     # hold_bars", both holdouts pooled. Run after the holdout had been seen; none beat the default exit in dev, H1 and H2.
     "exits": {
@@ -5390,7 +5393,8 @@ FLOW_EVIDENCE: dict[str, Any] = {
         "3.0|0.75|24": {"trades": 10545, "signals_per_day": 38.3, "win": 0.551, "avg_r": -0.016, "ci": [-0.032, 0.000],
                         "h1_avg_r": -0.014, "h2_avg_r": -0.020},
         "3.0|0.5|24": {"trades": 11831, "signals_per_day": 43.0, "win": 0.635, "avg_r": -0.015, "ci": [-0.028, -0.001],
-                       "h1_avg_r": -0.014, "h2_avg_r": -0.017, "h0_avg_r": -0.032, "h0_ci": [-0.049, -0.014]},
+                       "h1_avg_r": -0.014, "h2_avg_r": -0.017, "h0_avg_r": -0.032, "h0_ci": [-0.049, -0.014],
+                       "y24_avg_r": -0.049, "y24_ci": [-0.065, -0.033]},
         "3.0|0.33|24": {"trades": 13760, "signals_per_day": 50.0, "win": 0.721, "avg_r": -0.022, "ci": [-0.032, -0.011],
                         "h1_avg_r": -0.022, "h2_avg_r": -0.021},
         "3.0|0.25|24": {"trades": 15436, "signals_per_day": 56.1, "win": 0.773, "avg_r": -0.023, "ci": [-0.032, -0.014],
@@ -5619,9 +5623,13 @@ def flow_evidence_for(FS: "FlowSettings | None" = None) -> tuple[dict[str, Any],
     return FLOW_EVIDENCE["live_rate"], "bu çıkış ayarı test edilmedi; varsayılan çıkışın (stop 3 ATR, hedef 1.5×, 120 dk) sonucu"
 
 
+INDEPENDENT_TESTS = (("h0", "2025-01→06"), ("y24", "2024-07→12"))   # periods first used for these checks
+
+
 def flow_evidence_line(FS: "FlowSettings | None" = None) -> str:
     E, note = flow_evidence_for(FS)
-    h0 = f" · bağımsız test 2025-01→06: {E['h0_avg_r']:+.3f}R/işlem" if "h0_avg_r" in E else ""
+    ind = [f"{lab}: {E[k + '_avg_r']:+.3f}R" for k, lab in INDEPENDENT_TESTS if k + "_avg_r" in E]
+    h0 = f" · bağımsız test {', '.join(ind)}/işlem" if ind else ""
     return (f"Saklı test (2025-07→12 ve 2026-09→11; ücret, kayma, funding dahil{'; ' + note if note else ''}): "
             f"{E['signals_per_day']:.0f} sinyal/gün · %{E['win'] * 100:.0f} kazanma · ort. {E['avg_r']:+.3f}R/işlem{h0} → "
             + ("<b>kanıtlı</b>" if FLOW_EVIDENCE.get("positive") else "<b>kâr kanıtı yok</b>"))
@@ -5717,9 +5725,10 @@ def flow_report_lines(rows: list[dict[str, Any]], recent_days: int = 14, FS: "Fl
                            f"toplam {r[k].sum():+.1f}R")
     out.append(f"  saklı test beklentisi{' (' + note + ')' if note else ''}: {E['signals_per_day']:.0f} sinyal/gün · "
                f"%{E['win'] * 100:.0f} kazanma · ort. {E['avg_r']:+.3f}R · %95 GA [{E['ci'][0]:+.3f}, {E['ci'][1]:+.3f}]")
-    if "h0_avg_r" in E:
-        out.append(f"  bağımsız test (2025-01→06, daha önce hiç kullanılmamış dönem): ort. {E['h0_avg_r']:+.3f}R · "
-                   f"%95 GA [{E['h0_ci'][0]:+.3f}, {E['h0_ci'][1]:+.3f}]")
+    for k, lab in INDEPENDENT_TESTS:
+        if k + "_avg_r" in E:
+            out.append(f"  bağımsız test ({lab}, daha önce hiç kullanılmamış dönem): ort. {E[k + '_avg_r']:+.3f}R · "
+                       f"%95 GA [{E[k + '_ci'][0]:+.3f}, {E[k + '_ci'][1]:+.3f}]")
     out.append("  İşlem başı R'nin dağılımı geniş (std ≈ 0.87R): 500 işlemde GA ±0.08R, 5000 işlemde ±0.02R olur. "
                "−0.02R ile 0'ı ayırmak için ~5000 işlem gerekir; 500 işlem yalnızca büyük farkları gösterir.")
     return out
