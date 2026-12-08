@@ -1,0 +1,102 @@
+{
+ "rule": "beats max(M, M05) mean R in each of dev, h1, h2, h0; >= 20 signals/day and >= 10 fills/day pooled; best pooled mean R",
+ "variants": {
+  "A1": {
+   "beats_both_baselines": {
+    "dev": true,
+    "h1": false,
+    "h2": false,
+    "h0": false
+   },
+   "signals_per_day": 33.4328125,
+   "trades_per_day": 19.9421875,
+   "pooled_avg_r": -0.020504944011614346,
+   "qualifies": false
+  },
+  "A1_05": {
+   "beats_both_baselines": {
+    "dev": false,
+    "h1": true,
+    "h2": false,
+    "h0": false
+   },
+   "signals_per_day": 38.403125,
+   "trades_per_day": 22.978125,
+   "pooled_avg_r": -0.01893638580893151,
+   "qualifies": false
+  },
+  "L1": {
+   "beats_both_baselines": {
+    "dev": true,
+    "h1": false,
+    "h2": true,
+    "h0": false
+   },
+   "signals_per_day": 28.925,
+   "trades_per_day": 19.059375,
+   "pooled_avg_r": -0.018701546386649573,
+   "qualifies": false
+  },
+  "L1_05": {
+   "beats_both_baselines": {
+    "dev": false,
+    "h1": false,
+    "h2": true,
+    "h0": false
+   },
+   "signals_per_day": 33.253125,
+   "trades_per_day": 21.853125,
+   "pooled_avg_r": -0.02220324507965283,
+   "qualifies": false
+  },
+  "L2": {
+   "beats_both_baselines": {
+    "dev": false,
+    "h1": false,
+    "h2": false,
+    "h0": false
+   },
+   "signals_per_day": 5.428125,
+   "trades_per_day": 3.21875,
+   "pooled_avg_r": -0.10665870688904933,
+   "qualifies": false
+  },
+  "L2_05": {
+   "beats_both_baselines": {
+    "dev": false,
+    "h1": false,
+    "h2": false,
+    "h0": false
+   },
+   "signals_per_day": 6.2015625,
+   "trades_per_day": 3.609375,
+   "pooled_avg_r": -0.06341772883923115,
+   "qualifies": false
+  },
+  "L1s": {
+   "beats_both_baselines": {
+    "dev": false,
+    "h1": false,
+    "h2": false,
+    "h0": false
+   },
+   "signals_per_day": 47.79375,
+   "trades_per_day": 32.446875,
+   "pooled_avg_r": -0.0838511382013118,
+   "qualifies": false
+  },
+  "L2s": {
+   "beats_both_baselines": {
+    "dev": false,
+    "h1": false,
+    "h2": false,
+    "h0": false
+   },
+   "signals_per_day": 7.3140625,
+   "trades_per_day": 4.478125,
+   "pooled_avg_r": -0.13541311840868864,
+   "qualifies": false
+  }
+ },
+ "chosen": null
+}
