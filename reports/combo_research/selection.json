@@ -1,0 +1,65 @@
+{
+ "selection": {
+  "V1|1.5": {
+   "pooled_avg_r": -0.02715796244772306,
+   "signals_per_day": 33.44444444444444,
+   "better_than_V0": {
+    "dev": true,
+    "h1": true,
+    "h2": true
+   },
+   "eligible": true
+  },
+  "V2|1.5": {
+   "pooled_avg_r": -0.04102539320681129,
+   "signals_per_day": 45.854030501089326,
+   "better_than_V0": {
+    "dev": false,
+    "h1": false,
+    "h2": false
+   },
+   "eligible": false
+  },
+  "V3|1.5": {
+   "pooled_avg_r": -0.041603594625433844,
+   "signals_per_day": 51.20043572984749,
+   "better_than_V0": {
+    "dev": false,
+    "h1": false,
+    "h2": true
+   },
+   "eligible": false
+  },
+  "V4": {
+   "pooled_avg_r": -0.1685343592769615,
+   "signals_per_day": 170.3986928104575,
+   "better_than_V0": {
+    "dev": false,
+    "h1": false,
+    "h2": false
+   },
+   "eligible": false
+  },
+  "V5": {
+   "pooled_avg_r": -0.0953027810115121,
+   "signals_per_day": 33.651416122004356,
+   "better_than_V0": {
+    "dev": false,
+    "h1": false,
+    "h2": false
+   },
+   "eligible": false
+  },
+  "V6": {
+   "pooled_avg_r": -0.1092465871639202,
+   "signals_per_day": 7.498910675381263,
+   "better_than_V0": {
+    "dev": false,
+    "h1": false,
+    "h2": true
+   },
+   "eligible": false
+  }
+ },
+ "chosen": "V1|1.5"
+}
