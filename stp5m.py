@@ -462,6 +462,7 @@ def load_settings(config: Path | str | None = None, dotenv: Path | str | None = 
     p = Path(config) if config else CONFIG_FILE
     if p.is_file():
         _apply(s, json.loads(p.read_text(encoding="utf-8")))
+        s.config_file = p.name
     elif config:
         raise FileNotFoundError(f"config file not found: {p}")
     for (sec, key) in _SECRET_ENV:
@@ -469,6 +470,33 @@ def load_settings(config: Path | str | None = None, dotenv: Path | str | None = 
         if val:
             setattr(getattr(s, sec), key, val)
     return s
+
+
+_SECRET_WORDS = ("token", "secret", "key", "chat_id", "password")
+
+
+def settings_diff(s: "Settings") -> list[str]:
+    """'section.name=value' for every setting that differs from the defaults. Credentials are never listed."""
+    base, out = Settings(), []
+    for f in dataclasses.fields(s):
+        cur, ref = getattr(s, f.name), getattr(base, f.name)
+        if not dataclasses.is_dataclass(cur):
+            continue
+        for g in dataclasses.fields(cur):
+            if (f.name, g.name) in _SECRET_ENV or any(w in g.name.lower() for w in _SECRET_WORDS):
+                continue
+            v, d = getattr(cur, g.name), getattr(ref, g.name)
+            if v != d:
+                out.append(f"{f.name}.{g.name}={v:g}" if isinstance(v, float) else f"{f.name}.{g.name}={v}")
+    return out
+
+
+def settings_line(s: "Settings") -> str:
+    """Which config file was read and what it changed, so a wrongly named file is visible at once."""
+    src = getattr(s, "config_file", None)
+    head = f"ayar dosyası: {src} okundu" if src else f"ayar dosyası yok ({CONFIG_FILE.name} bulunamadı): varsayılan ayarlar"
+    diffs = settings_diff(s)
+    return head + (" · varsayılandan farklı: " + ", ".join(diffs) if diffs else " · tüm ayarlar varsayılan")
 
 
 def mask(secret: str) -> str:
@@ -10273,6 +10301,7 @@ class LiveEngine:
             fthr, fn, fnd = self.flow_threshold(now // DAY * DAY)
             msg += flow_startup_text(self.S.flow, fthr, f"son {fnd} günün tahminleri" if fnd >= 2 and fn >= 1000
                                      else "araştırma başlangıç eşiği")
+            msg += "\n" + settings_line(self.S)
             log.info(msg)
             self.tg.admin(msg)
             jobs = [
@@ -10613,6 +10642,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     print(f"STP5M {VERSION}: ayar kontrolü (yalnızca okur; --send-test verilmedikçe mesaj göndermez)")
     print(f"  {sp.name:22s}: {'var' if sp.is_file() else 'yok'} ({sp})")
     print(f"  {ENV_FILE.name:22s}: {'var' if ENV_FILE.is_file() else 'yok'} ({ENV_FILE})")
+    print(f"  {settings_line(S)}")
     for label, sec, key in (("Telegram bot token", "telegram", "bot_token"), ("Telegram chat id", "telegram", "chat_id"),
                             ("Telegram admin chat id", "telegram", "admin_chat_id"), ("Binance API key", "binance", "api_key")):
         val = getattr(getattr(S, sec), key)

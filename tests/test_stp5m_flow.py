@@ -524,3 +524,21 @@ def test_messages_show_the_second_independent_result():
     assert "2024-07→12: -0.049R" in m.flow_evidence_line(dataclasses.replace(S.flow, target_x=0.5))
     lines = m.flow_report_lines([], FS=S.flow)
     assert any("bağımsız test (2024-07→12" in x and "[-0.085, -0.033]" in x for x in lines)
+
+
+def test_startup_shows_which_config_was_read(tmp_path):
+    """A config saved under the wrong name (e.g. .py) silently falls back to the defaults; the startup line shows it.
+    Credentials are never listed, even when they are written in the config file."""
+    cfg = tmp_path / "stp5m_config.json"
+    cfg.write_text(json.dumps({"universe": {"top_n": 30}, "quality": {"policy": "adaptive"},
+                               "flow": {"target_x": 0.5, "per_day_raw": 160},
+                               "telegram": {"bot_token": "123456:SECRET-TOKEN", "chat_id": "-100777"}}), encoding="utf-8")
+    S = m.load_settings(cfg, dotenv=None, secrets=None)
+    line = m.settings_line(S)
+    assert line.startswith("ayar dosyası: stp5m_config.json okundu")
+    assert "universe.top_n=30" in line and "quality.policy=adaptive" in line and "flow.target_x=0.5" in line
+    assert "per_day_raw" not in line                      # equal to the default: not listed
+    assert "SECRET" not in line and "-100777" not in line and "token" not in line and "chat_id" not in line
+    none = m.settings_line(m.Settings())
+    assert none.startswith("ayar dosyası yok (stp5m_config.json bulunamadı): varsayılan ayarlar")
+    assert none.endswith("tüm ayarlar varsayılan")

@@ -172,6 +172,7 @@ Kapanış yanıtı: `✅ SOLUSDT SHORT kapandı (hedef): net +1.43R ...`
 
 **Ayarlar** (`stp5m_config.json`; token, chat ID ve diğer ayarlar korunur)
 - Hazır dosya: [`stp5m_config.example.json`](stp5m_config.example.json). Telefonda `stp5m.py`'nin yanına `stp5m_config.json` adıyla koyun. Token ve chat ID bu dosyada **yoktur**; `secrets.json`/`.env`'den okunmaya devam eder.
+- Açılış mesajının son satırı hangi ayarların geçerli olduğunu gösterir: `ayar dosyası: stp5m_config.json okundu · varsayılandan farklı: …`. Dosya yanlış adla kaydedildiyse (ör. `.py`) `ayar dosyası yok … varsayılan ayarlar` yazar. Token, chat ID ve anahtarlar bu satırda hiçbir zaman gösterilmez. Aynı satır `python stp5m.py check` çıktısında da var.
 - `{"flow": {"per_day_raw": 160}}`: ham aday oranı. 120 → ~26/gün, 160 → ~34/gün.
 - `{"flow": {"publish": false}}`: sinyaller yalnızca SQLite'a yazılır, Telegram'a gitmez.
 - `{"flow": {"enabled": false}}`: akış motoru kapalı.
@@ -504,7 +505,7 @@ Gereksinim: Python ≥ 3.10 ve `numpy`. `certifi` isteğe bağlıdır; Android'd
 
 ### Testler (bu ortamda çalıştırıldı)
 
-`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 31/31 GEÇTİ. `pytest tests/test_stp5m_v2.py`: 18/18 GEÇTİ. `pytest tests/test_stp5m_adaptive.py`: 14/14 GEÇTİ. `pytest tests/test_stp5m_flow.py`: 24/24 GEÇTİ. Depodaki diğer testler: 86/86 GEÇTİ (toplam 173).
+`python stp5m.py selftest`: 12/12 GEÇTİ. `pytest tests/test_stp5m.py`: 31/31 GEÇTİ. `pytest tests/test_stp5m_v2.py`: 18/18 GEÇTİ. `pytest tests/test_stp5m_adaptive.py`: 14/14 GEÇTİ. `pytest tests/test_stp5m_flow.py`: 25/25 GEÇTİ. Depodaki diğer testler: 86/86 GEÇTİ (toplam 174).
 
 | Kontrol | Ne doğrular |
 |---|---|
